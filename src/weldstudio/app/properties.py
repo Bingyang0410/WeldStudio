@@ -60,6 +60,8 @@ class Properties(QScrollArea):
             self._setting(target if kind == "setting" else None, target if kind == "library" else target.kind)
         else:
             self._cell()
+        if self.window.station.kin and kind in ("weld", "cell"):
+            self._station()
         self.column.addStretch()
         previous = self.takeWidget()
         if previous:
@@ -107,15 +109,41 @@ class Properties(QScrollArea):
         def changed(value):
             setattr(obj, field, value)
             self.window.modified()
+            if field == "speed_mm_s":
+                self.window.station.sync_process(w for w in self.window.project.welds
+                                                 if w.settings["weld_process"] == obj.name)
             if physical:
                 self.window.invalidate()
+                if self.window.station.kin:
+                    self.window.station.edited(rebuild=obj is self.window.project.cell)
                 self.window.draw()
-                if self.status is not None:
+                if self.status is not None and not self.window.station.kin:
                     self.status.hide()
 
         box.valueChanged.connect(changed)
         self.fields[field] = box
         form.addRow(title, box)
+
+    def _station(self):
+        station = self.window.station
+        form = self._form("工作站  /  调整后自动重算")
+        for p in self.window.project.positioners:
+            for i, axis in enumerate(p.axes):
+                box = number(station.axes[p.id][i], *axis.limit, " °" if axis.kind == "revolute" else " mm")
+                box.setSingleStep(5.)
+                box.valueChanged.connect(partial(station.axis_changed, p.id, i))
+                form.addRow(f"{p.id}   轴 {i+1}", box)
+                self.fields[f"axis_{p.id}_{i}"] = box
+        if station.kin.dof > 1:
+            joint = station.kin.active[1]
+            if np.isfinite([joint.lower, joint.upper]).all():
+                lower = station.limits.get(joint.name, (joint.lower,))[0]
+                box = number(lower, joint.lower, joint.upper, " °" if joint.kind != "prismatic" else " mm")
+                box.setSingleStep(5.)
+                box.valueChanged.connect(partial(station.limit_changed, joint))
+                self.fields["j2_lower"] = box
+                form.addRow("J2 软下限", box)
+        self.column.addWidget(label("外轴目标及软限位仅用于本次模拟。"))
 
     def _cell(self):
         self.status = None
@@ -146,7 +174,9 @@ class Properties(QScrollArea):
     def _weld(self, w):
         win = self.window
         report = win.reports.get(w.id)
-        if report and report.conflicts:
+        if win.station.kin:
+            self.status = badge("整机模式", "#096757", "#dcf8eb")
+        elif report and report.conflicts:
             self.status = badge("碰撞  COLLISION", "#bc2439", "#ffe6e9")
         elif report:
             self.status = badge("安全  CLEAR", "#097450", "#dcf8eb")
@@ -170,11 +200,14 @@ class Properties(QScrollArea):
             combo.currentTextChanged.connect(partial(self._bind, w, k))
             form.addRow(title, combo)
             self.fields[k] = combo
-        self.column.addWidget(button("重新检测碰撞" if report else "运行碰撞检测", win.run_check, "primary"))
+        caption = "整机规划与扫描   F8" if win.station.kin else ("重新检测碰撞" if report else "运行碰撞检测")
+        self.column.addWidget(button(caption, win.run_check, "primary"))
 
     def _bind(self, w, k, name):
         w.settings[k] = name
         self.window.modified()
+        if k == "weld_process":
+            self.window.station.sync_process([w])
 
     def _part(self, p):
         win = self.window

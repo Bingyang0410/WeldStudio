@@ -56,6 +56,8 @@ class Viewport(QtInteractor):
         self.pick_mode = "edge"
         self.selection = None
         self.press = None
+        self.show_robot = True
+        self.robot_mode = False
         self.show_torch = True
         self.show_paths = True
         self.parts = {}
@@ -111,6 +113,8 @@ class Viewport(QtInteractor):
                          "top": ((0, 0, 1), (0, 1, 0)),
                          "front": ((0, -1, 0), (0, 0, 1)),
                          "end": ((1, 0, 0), (0, 0, 1))}[view]
+        if self.robot_mode and view == "iso":
+            direction = (1.62, -.97, 1.02)
         self.camera_position = (self.focus+self.span*np.array(direction)*3, self.focus, up)
         self.camera.parallel_projection = True
         self.camera.parallel_scale = self.span*max(.605, .69*self.height()/max(1, self.width()))
@@ -128,6 +132,7 @@ class Viewport(QtInteractor):
         actor.GetProperty().LightingOff()
         actor.PickableOff()
         self.overlay.AddActor(actor)
+        return actor
 
     def _path(self, weld, report, active):
         radius = self.span*(.005 if active else .0038)
@@ -167,6 +172,7 @@ class Viewport(QtInteractor):
                       line_width=3, color="#d6903b", render=False, pickable=False)
 
     def draw(self, project, geometry, active=None, reports=None, sample=None, reset=False):
+        self.robot_mode = False
         self.renderer.clear_actors()
         self.overlay.RemoveAllViewProps()
         self.parts.clear()

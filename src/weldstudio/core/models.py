@@ -1,7 +1,36 @@
-"""Plain project data. All coordinates in mm, angles in degrees, matrices row-major."""
+"""Pure project data, independent of the viewer, solver and storage backends.
+
+T_a_b maps column vectors in b into a. Matrices are right-handed rigid 4x4,
+flattened row-major. World = workpiece world, base = robot base, flange = tool
+mount, TCP = torch tip. Convert URDF metres/radians once at model import.
+All robot joint vectors follow base-to-flange movable-joint order (no fixed
+joints); positioner axes are ordered from parent to child.
+"""
+from collections import Counter
 from dataclasses import dataclass, field
+from hashlib import sha256
 from math import dist, hypot
+from typing import Literal
 from uuid import uuid4
+
+LENGTH_UNIT, ANGLE_UNIT = "mm", "deg"
+TRANSFORM_CHAIN = "T_world_base · T_base_robot · … · T_flange_tcp"
+PHASES = ("home", "approach", "weld", "retract", "transition", "park")
+
+PE_COLLISION = "PE_COLLISION"
+PE_JOINT_LIMIT = "PE_JOINT_LIMIT"
+PE_JOINT_FLIP = "PE_JOINT_FLIP"
+PE_JOINT_WRAP = "PE_JOINT_WRAP"
+PE_IK_UNREACHABLE = "PE_IK_UNREACHABLE"
+PE_IK_NO_CONVERGE = "PE_IK_NO_CONVERGE"
+PE_NOT_CHECKED = "PE_NOT_CHECKED"
+PE_SINGULARITY = "PE_SINGULARITY"
+PE_CHAIN_UNSUPPORTED = "PE_CHAIN_UNSUPPORTED"
+PE_URDF_INVALID = "PE_URDF_INVALID"
+PE_CODES = frozenset({
+    PE_COLLISION, PE_JOINT_LIMIT, PE_JOINT_FLIP, PE_JOINT_WRAP, PE_IK_UNREACHABLE,
+    PE_IK_NO_CONVERGE, PE_NOT_CHECKED, PE_SINGULARITY, PE_CHAIN_UNSUPPORTED, PE_URDF_INVALID,
+})
 
 KINDS = ("weld_process", "calibration", "robot_positioner", "workpiece_positioner")
 DEFAULT = "默认"
@@ -12,6 +41,7 @@ IDENTITY = (1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.)
 class WeldError(ValueError):
     def __init__(self, code, detail):
         self.code = code
+        self.detail = detail
         super().__init__(f"{code} · {detail}")
 
 
@@ -89,12 +119,96 @@ class RobotCell:
 
 
 @dataclass
+class RobotModel:
+    name: str
+    urdf_file: str
+    base_matrix: tuple[float, ...] = IDENTITY
+    joint_zeros: tuple[float, ...] = ()
+    id: str = field(default_factory=uid)
+
+
+@dataclass
+class PositionerAxis:
+    kind: Literal["revolute", "prismatic"]
+    axis_matrix: tuple[float, ...] = IDENTITY
+    limit: tuple[float, float] = (-180., 180.)  # degrees for rotary, mm for linear
+    home: float = 0.
+
+
+@dataclass
+class Positioner:
+    kind: Literal["turntable", "positioner_2axis", "linear_track"]
+    placement: tuple[float, ...]
+    parent: str | None = None  # robot base ID or world
+    axes: list[PositionerAxis] = field(default_factory=list)
+    id: str = field(default_factory=uid)
+
+
+@dataclass
+class Fixture:
+    name: str
+    holds: tuple[str, ...]
+    envelope: dict  # tagged JSON object: box, cylinder or mesh (not the held parts)
+    placement: tuple[float, ...] = IDENTITY
+    id: str = field(default_factory=uid)
+
+
+@dataclass(frozen=True)
+class AssetRecord:
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass
+class ProgramSegment:
+    phase: str
+    weld_id: str | None = None
+    joint_mode: Literal["ik", "explicit"] = "ik"
+    joints: tuple[float, ...] = ()
+    approach_mm: float = 30.
+    speed_mm_s: float = 100.
+    process: str | None = None
+    id: str = field(default_factory=uid)
+
+
+@dataclass
+class Program:
+    robot_id: str
+    segments: list[ProgramSegment]
+    home_joints: tuple[float, ...]
+    id: str = field(default_factory=uid)
+
+
+@dataclass(frozen=True)
+class CorrectionResult:
+    offset_matrix: tuple[float, ...]
+    method: Literal["manual", "touch", "icp"]
+    confidence: float
+
+
+@dataclass
 class Project:
     name: str = "未命名工程"
     parts: list[Workpiece] = field(default_factory=list)
     welds: list[WeldSeam] = field(default_factory=list)
     settings: list[WeldProcess] = field(default_factory=lambda: [WeldProcess(kind=k) for k in KINDS])
     cell: RobotCell = field(default_factory=RobotCell)
+    robots: list[RobotModel] = field(default_factory=list)
+    positioners: list[Positioner] = field(default_factory=list)
+    fixtures: list[Fixture] = field(default_factory=list)
+    programs: list[Program] = field(default_factory=list)
+    assets: dict[str, bytes] = field(default_factory=dict)
+
+    @property
+    def asset_records(self) -> list[AssetRecord]:
+        """Derive the manifest from owned bytes, never retain stale checksums."""
+        records = []
+        for path, data in self.assets.items():
+            if not isinstance(data, bytes) or not data:
+                raise WeldError("ERR_ASSET_SIZE", str(path))
+            records.append(AssetRecord(path, len(data), sha256(data).hexdigest()))
+        return records
 
     def names(self, kind):
         return [s.name for s in self.settings if s.kind == kind]
@@ -114,12 +228,27 @@ class Project:
 
 
 @dataclass(frozen=True)
+class Diagnostic:
+    code: str
+    detail: str | dict
+
+
+@dataclass(frozen=True)
 class CollisionSample:
     index: int
     xyz: Vec
     distance_mm: float
     matrix: tuple[float, ...]
     hits: tuple[str, ...]
+    joints: tuple[float, ...] | None = None
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+    @property
+    def codes(self):
+        codes = [d.code for d in self.diagnostics]
+        if self.hits and PE_COLLISION not in codes:
+            codes.append(PE_COLLISION)
+        return tuple(codes)
 
 
 @dataclass
@@ -129,8 +258,18 @@ class CollisionReport:
 
     @property
     def conflicts(self):
-        return [s for s in self.samples if s.hits]
+        return [s for s in self.samples if PE_COLLISION in s.codes]
+
+    @property
+    def code_counts(self):
+        return dict(Counter(code for sample in self.samples for code in sample.codes))
 
     @property
     def status(self):
-        return "COLLISION" if self.conflicts else "CLEAR"
+        counts = self.code_counts
+        if PE_COLLISION in counts:
+            return "COLLISION"
+        if not self.samples or counts.keys() & {PE_NOT_CHECKED, PE_IK_UNREACHABLE, PE_IK_NO_CONVERGE,
+                                                PE_CHAIN_UNSUPPORTED, PE_URDF_INVALID}:
+            return "NOT_CHECKED"
+        return "WARNING" if counts else "CLEAR"

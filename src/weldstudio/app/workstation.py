@@ -1,0 +1,258 @@
+"""Main-thread glue for a cell, program, background scan and inspected station."""
+from PySide6.QtCore import QObject, Qt, QTimer, Slot
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
+
+from weldstudio.core.models import PE_COLLISION, PE_JOINT_LIMIT, WeldError
+from weldstudio.robot.urdf_loader import load_urdf
+from weldstudio.trajectory.program import home_axes, make_program
+from .robot_view import RobotView
+from .scan_worker import ScanJobs
+from .timeline import PHASE
+
+
+def describe(event):
+    d = event.detail
+    if event.code == PE_COLLISION:
+        point = d["point_mm"]
+        where = "   @   "+", ".join(f"{x:.1f}" for x in point)+" mm" if point else ""
+        return "  /  ".join(d["names"])+where
+    if event.code == PE_JOINT_LIMIT:
+        return f'{d["joint"]} = {d["q"]:.1f}    允许范围 [{d["limit"][0]:g}, {d["limit"][1]:g}]'
+    return str(d)
+
+
+class Workstation(QObject):
+    def __init__(self, window):
+        super().__init__(window)
+        self.w = window
+        self.jobs = ScanJobs(self)
+        self.jobs.progress.connect(self.progress)
+        self.jobs.finished.connect(self.finished)
+        self.panel = window.timeline_panel
+        self.timeline = self.panel.timeline
+        self.timeline.posed.connect(self.pose)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(180)
+        self.timer.timeout.connect(lambda: window.guard(self.start))
+        self.kin = self.view = self.solved = None
+        self.busy = False
+        self.rows = []
+
+    @property
+    def program(self):
+        if self.kin:
+            return next((p for p in self.w.project.programs if p.robot_id == self.kin.model.id), None)
+
+    def install(self, kin):
+        self.kin, self.view = kin, None
+        self.axes, self.limits = home_axes(self.w.project), {}
+        self.panel.setVisible(bool(kin))
+        for step in self.w.steps:
+            step.setVisible(not kin)
+        self.w.actions_by_key["add_arm"].setEnabled(not kin)
+        for key in ("generate", "generate_one", "scan", "show_robot"):
+            self.w.actions_by_key[key].setEnabled(bool(kin))
+        self.w.actions_by_key["check"].setVisible(not kin)
+        self.w.actions_by_key["create"].setEnabled(not kin)
+        self.w.pick_mode.setVisible(not kin)
+        self.w.create_button.setVisible(not kin)
+        self.w.tabs.setTabText(1, "整机诊断" if kin else "碰撞诊断")
+        self.w.gap.setVisible(not kin)
+        self.w.gap_label.setVisible(not kin)
+        self.w.resizeDocks([self.w.bottom], [280 if kin else 212], Qt.Vertical)
+        table = self.w.table
+        table.setRowCount(0)
+        table.setColumnCount(6)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        if kin:
+            table.setHorizontalHeaderLabels(["错误码 / 状态", "阶段 / 段序", "站位", "时间", "关节角   J1 → J6  (°)", "冲突对象与详情"])
+            for i, width in enumerate((204, 134, 76, 86, 372)):
+                header.setSectionResizeMode(i, QHeaderView.Interactive)
+                table.setColumnWidth(i, width)
+            self.rebuild()
+        else:
+            table.setHorizontalHeaderLabels(["焊缝", "状态", "采样点", "路径位置", "TCP 坐标  (mm)", "干涉对象 / 位置"])
+
+    def rebuild(self):
+        self.view = RobotView(self.w.viewport, self.w.project, self.kin, self.w.geometry)
+
+    def clear(self):
+        self.timer.stop()
+        self.jobs.invalidate()
+        self.busy = False
+        self.w.actions_by_key["cancel_scan"].setEnabled(False)
+        self.solved = None
+        self.rows.clear()
+        self.w.table.setRowCount(0)
+        self.panel.load(self.program, None)
+        if self.view:
+            self.view.set_path(None)
+            self.view.update_home(self.axes)
+        self.w.summary.setText("待规划" if self.kin else "待检测")
+
+    def generate(self, welds=None):
+        project = self.w.project
+        old = self.program
+        home = old.home_joints if old else (self.kin.model.joint_zeros or (0.,)*self.kin.dof)
+        new = make_program(project, self.kin.model, project.welds if welds is None else welds, home_joints=home)
+        if old:
+            project.programs[project.programs.index(old)] = new
+        else:
+            project.programs.append(new)
+        self.clear()
+        self.w.modified()
+        self.w.refresh_tree()
+        self.w.log(f"已生成 {len(new.segments)} 段轨迹。点击整机规划与扫描进行验证。")
+
+    def sync_process(self, welds):
+        """Keep generated weld times current after editing a bound process."""
+        if not self.program:
+            return
+        names = {w.id: w.settings["weld_process"] for w in welds}
+        speeds = {s.name: s.speed_mm_s for s in self.w.project.settings if s.kind == "weld_process"}
+        changed = False
+        for seg in self.program.segments:
+            if seg.phase == "weld" and seg.weld_id in names:
+                name = names[seg.weld_id]
+                if (seg.process, seg.speed_mm_s) != (name, speeds[name]):
+                    seg.process, seg.speed_mm_s = name, speeds[name]
+                    changed = True
+        if changed:
+            self.edited()
+
+    def edited(self, rebuild=False):
+        self.clear()
+        if rebuild:
+            self.rebuild()
+        if self.program:
+            self.w.summary.setText("参数已更改，准备重算")
+            self.timer.start()
+
+    def axis_changed(self, uid, i, value):
+        q = list(self.axes[uid])
+        q[i] = value
+        self.axes[uid] = tuple(q)
+        self.edited()
+
+    def limit_changed(self, joint, value):
+        self.limits[joint.name] = (value, joint.upper)
+        self.edited()
+
+    def start(self):
+        if not self.kin:
+            return
+        if not self.program:
+            self.generate()
+        self.clear()
+        self.busy = True
+        self.w.actions_by_key["cancel_scan"].setEnabled(True)
+        self.w.summary.setText("整机扫描中…")
+        version = self.jobs.start(self.w.project, self.program, self.axes, self.limits)
+        self.w.log(f"任务 {version}    /    正在后台规划与检查碰撞")
+
+    def cancel(self):
+        if self.busy:
+            self.jobs.cancel()
+            self.w.summary.setText("正在取消…")
+
+    @Slot(int, int, int)
+    def progress(self, version, current, total):
+        if version == self.jobs.current_version:
+            self.w.summary.setText(f"整机扫描中    {current} / {total} 段")
+
+    @Slot(int, object)
+    def finished(self, version, result):
+        if version != self.jobs.current_version or not self.busy:
+            return
+        self.busy = False
+        self.w.actions_by_key["cancel_scan"].setEnabled(False)
+        if isinstance(result, Exception):
+            self.w.summary.setText("规划失败")
+            self.w.log(str(result))
+            return
+        if self.jobs.cancelling and not result.cancelled:
+            # The user cancelled between the final station and queued GUI delivery.
+            self.w.summary.setText("已取消 · PE_NOT_CHECKED")
+            self.w.log("已丢弃尚未显示的扫描结果")
+            return
+        self.solved = result
+        report = result.report
+        self.fill_table()
+        if not result.cancelled:
+            self.view.set_path(result)
+            self.panel.load(self.program, result)
+            if self.axes != home_axes(self.w.project):
+                # Inspect the requested table angle, not the initial home pose.
+                inspect = next((f for f in result.frames if f.phase == "weld" and f.status == "COLLISION"),
+                               next(f for f in result.frames if f.phase == "weld"))
+                self.timeline.seek(inspect.t_s)
+        count = len(report.conflicts)
+        state = "已取消 · PE_NOT_CHECKED" if result.cancelled else report.status
+        msg = f"{state}    /    {len(result.frames)} 站    ·    {count} 个干涉站    ·    {len(self.rows)} 条记录"
+        self.w.summary.setText(msg)
+        self.w.tabs.setCurrentIndex(1)
+        self.w.log(msg)
+        self.w.stage(4)
+
+    def fill_table(self):
+        table = self.w.table
+        rows = [(i, d) for i, f in enumerate(self.solved.frames) for d in f.diagnostics]
+        if not rows:
+            rows = [(i, None) for i, f in enumerate(self.solved.frames)
+                    if i == 0 or f.segment_index != self.solved.frames[i-1].segment_index]
+        self.rows = [i for i, _ in rows]
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(rows))
+            for row, (index, event) in enumerate(rows):
+                f = self.solved.frames[index]
+                code = event.code if event else f.status
+                angles = "    ".join(f"{v:+.1f}" for v in f.joints_deg or ()) or "—"
+                values = [code, f"{f.segment_index+1:02}   {PHASE[f.phase]}", f"#{index:03}",
+                          f"{f.t_s:.2f} s", angles, describe(event) if event else "该段已检采样站均通过"]
+                for col, text in enumerate(values):
+                    item = QTableWidgetItem("  "+text)
+                    item.setToolTip(str(event.detail) if event and col == 5 else text)
+                    if col == 0:
+                        color = {PE_COLLISION: "#cb2442", "CLEAR": "#007950"}.get(code, "#ab5107")
+                        item.setForeground(QColor(color))
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                    table.setItem(row, col, item)
+        finally:
+            table.setUpdatesEnabled(True)
+
+    def locate(self, row):
+        if self.timeline.solved is not None:
+            self.timeline.pause()
+            self.timeline.seek(self.solved.frames[self.rows[row]].t_s)
+
+    def pose(self, frame):
+        self.view.pose(frame)
+
+    def draw(self, reset=False):
+        if self.timeline.frame:
+            self.pose(self.timeline.frame)
+        else:
+            self.view.update_home(self.axes)
+        if reset:
+            self.w.viewport.orient()
+
+    def close(self):
+        self.timer.stop()
+        self.timeline.pause()
+        self.jobs.shutdown()
+
+
+def load_arm(project):
+    if not project.robots:
+        return None
+    arm = project.robots[0]
+    kin = load_urdf(arm, project.assets)
+    if not kin.dof:
+        raise WeldError("ERR_PROGRAM", "工作站需要可动关节")
+    return kin

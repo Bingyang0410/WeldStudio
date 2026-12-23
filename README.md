@@ -1,4 +1,4 @@
-# WeldStudio · MVP-1
+# WeldStudio · MVP-2 六轴焊接工作站
 
 Windows 桌面焊接离线编程原型。可导入 STEP 装配或 STL、创建和编辑焊缝、管理四类命名设置、检查简化焊枪与工件的干涉，并将原始 CAD 与设置一起保存为 `.weldproj`。代码、参数化示例、图标与测试数据均为独立实现。功能规格参考 [归档文档](docs/research/01-verbotics-weld-functional-analysis.md)。
 
@@ -9,10 +9,22 @@ Windows 桌面焊接离线编程原型。可导入 STEP 装配或 STL、创建�
 ```powershell
 Set-Location E:\Orca\WeldStudio
 $py = 'E:\Anaconda\envs\weld_olp\python.exe'
+& $py -m weldstudio --demo-robot
+# 兼容原来的 T 型接头示例
 & $py -m weldstudio --demo
 # 启动空白工程
 & $py -m weldstudio
 ```
+
+### 六轴工作站
+
+1. 用 `--demo-robot` 或“文件 → 载入机器人工作站示例”打开 `examples/demo_mvp2_cell.weldproj` 的工作副本。示例含一条 300 mm 的 W001、六轴臂、焊枪、A1 回转台、托座和固定限位柱。基座位于 (0, −520, 0) mm，偏航 +90°。也可从普通工程通过“工作站 → 向当前工程添加 weld6_demo”装入示例臂，核实基座与 TCP 后为选中焊缝生成轨迹。
+2. “生成轨迹”按工程焊缝顺序生成程序。“整机规划与扫描”（F8）后台求解。示例按 Home → Transition → Approach → Weld → Retract 执行，默认进退 30 mm，转场每步至多 5°，外轴同步插补。直连有干涉时尝试一次抬枪绕行，替代路线未通过就保留原冲突。可随时取消，未检站显示 `PE_NOT_CHECKED`。
+3. 点击播放、暂停、停止、单步或循环。色带按程序段排列，可点击跳段，滑块按实际时间定位。单击诊断行查看当站关节角及红色冲突部位。无解时隐藏不可确定的机械臂和枪姿。“视图 → 显示机器人”可切换显隐。
+4. 选 W001，保持行走角 0°。工作角 68° 时，A1 从 0° 调到 90° 再复位，预期为 CLEAR → 腕部自碰 → CLEAR。A1 保持 0°，把工作角改为 45°、J2 软下限调至 −45°，在第 030 站可同时看到一条限位与五条碰撞诊断。改参数后旧结果失效，程序将自动重算。
+5. 保存时只写入工程、设备资产和轨迹段。外轴模拟目标、软限位、检查报告、播放游标不入包。桌面模式使用首台机器人的首份标准程序。单转台示例将声明夹持关系的夹具及其工件挂载到转台，固定限位柱留在世界系。其他挂载关系可通过 `plan_program(..., mounts=...)` 明确指定。
+
+### 基础工件与焊缝
 
 1. `--demo` 打开 `examples/demo_project.weldproj` 的工作副本。首次保存会询问新路径。也可从空白工程导入 `examples/t_joint_assembly.step`，点击“识别角焊缝”（F6）。有两条 300 mm 的 90° 直焊缝。再次识别会跳过同部件同端点焊缝。
 2. 左键旋转，中键平移，滚轮缩放，F 复位。右上角切换拾取边或面，单击高亮。选择边后点击“从选中边创建”。面拾取用于检查面类型。焊缝与箭头在独立叠加层显示，可透视被遮挡的路径。在“视图”菜单切换焊缝或焊枪。
@@ -27,7 +39,26 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 - [12 列示例](examples/sample_welds.csv) 使用 UTF-8。按 Weld 名称聚合，至少两个不同点，方向归一化。空或 NaN 坡口角回退至 90°。空设置名绑定默认项，其他新名称在同类中建立。CSV 只携带表头所列字段，不保存 CAD 关联、角平分线、枪姿或设置参数。需要完整复现枪姿时请使用工程包。
 - 自动识别逐个可见 STEP 文件执行，支持同一装配中的多实体和平面共享直边。以 B-Rep 直边为候选，投影到两平面交线后按有限面裁切，通过实体四象限采样排除凸棱。默认贴合容差 0.5 mm，界面可调，函数 `detect_fillets(..., angle_range=(45, 135))` 可配置角度范围。分开导入的不同文件需先在 CAD 中组成装配才会跨部件找缝。STL 采用三角面和网格边，支持手工创建与干涉检查。曲边手动路径使用离散折线。
 - 沿路径以最多 10 mm 步长、至少 5 个姿态采样，折线角点检查入段和出段两个方向。对闭合喷嘴、鹅颈和枪体三角网格进行 R-tree 候选筛选、三角形分离轴相交和封闭网格包含检测。接触计为干涉。相邻任一采样点命中即标红对应区间。非封闭网格只能可靠检查表面相交。
-- **安全范围**　CLEAR 仅表示已采样枪姿未检出干涉。细小障碍可能落在采样间隙。未覆盖连续扫掠、整机运动学、机器人连杆、线缆、进退枪或控制器安全验证。禁止据此直接驱动设备。
+- **安全范围**　基础模式仅检查焊枪。整机模式检查已采样的机器人、焊枪、工件、夹具和平台，按明确的安装或夹持对豁免接触。CLEAR 只适用于已检查的采样站。帧间插值仅用于播放，未验证连续扫掠、线缆或真实控制器安全。模型为简化包络，接触深度未计算。禁止据此直接驱动设备。
+
+## MVP-2 工程兼容矩阵
+
+| 读取程序 | 四文档基础包（可含工件） | 带工作站或轨迹扩展的包 |
+| --- | --- | --- |
+| MVP-1 | 可读 | 拒绝未知条目，报 `ERR_PACKAGE`。请升级读取程序 |
+| MVP-2 | 可读，工作站与轨迹列表为空 | 可读，恢复设备、轨迹和全部资产字节 |
+
+`project.json` 的版本仍为 `weldstudio/1`。`welds.json`、`settings.json`、`cell.json` 和声明的 `parts/*` 沿用 MVP-1。焊缝仍用单个 `part_id`，`cell.json` 仅描述焊枪几何与 TCP。无设备、资产和轨迹时保存只写基础包。需保留扩展时请使用新程序，旧程序无法读取带扩展的工程。
+
+### 数据接口
+
+- `core/models.py` 定义工作站与唯一的 `Program` 数据模型。轨迹求解和时间轴求值在 `trajectory/` 中进行，均可脱离 Qt 调用。
+- `T_world_base · T_base_robot · … · T_flange_tcp` 采用行主序 4×4 右手刚体矩阵，`T_a_b` 左乘列向量，将 b 系点映到 a 系。工程单位为 mm、deg。URDF 原文按字节保留，后续装载运动学模型时才将 m、rad 一次性转换。关节向量按基座到法兰的活动关节顺序排列，外轴按父到子排列。旋转轴限位和零位用 deg，直线轴用 mm。
+- 有机器人、变位机、夹具或资产时，`robot.json` 使用 `robot-schema = weldstudio/robot/1`，包含 `robots`、`positioners`、`fixtures`、`assets` 四个数组。变位机 `parent` 省略或为空表示世界系，否则引用机器人 ID。夹具 `holds` 引用工件 ID，`envelope` 单独描述夹具本体。可用 `{"kind":"box","size_mm":[20,30,45]}`、`{"kind":"cylinder","radius_mm":7,"height_mm":8}`、`{"kind":"mesh","path":"assets/fixtures/jaw.stl"}`。
+- 有轨迹时，`program.json` 使用 `program-schema = weldstudio/program/1` 和 `programs` 数组。机器人引用必须存在。段的 `phase` 可取 `home / approach / weld / retract / transition / park`。段的 `weld_id`、`process` 可省略，非空焊缝 ID 必须存在。`joint_mode` 为 `ik` 时 `joints` 为空数组，为 `explicit` 时需给出与 `home_joints` 等长的非空向量。未知版本、缺少必需字段、悬空设备或焊缝引用分别报 `ERR_SCHEMA_VERSION`、`ERR_SCHEMA`、`ERR_REFERENCE`。
+- `Project.assets` 持有 ZIP 路径到原始 bytes 的映射。`Project.asset_records` 从字节生成路径、大小和 SHA-256，保存无需另传清单。资产使用 `assets/` 下的规范相对路径和正斜杠。`mesh filename` 以 `assets/` 开头时从 ZIP 根定位，否则相对 URDF 所在目录查找。禁止盘符、绝对路径、点段、外部 URI、DTD 和实体声明。XML 校验只检查包内引用，不加载网格到运动学引擎。
+- 读写均限制解包总量 1 GiB、每份文档 32 MiB，拒绝重复或未声明条目。资产错误细分为 `ERR_ASSET_PATH`、`ERR_DUPLICATE_ASSET`、`ERR_MISSING_ASSET`、`ERR_ASSET_SIZE`、`ERR_ASSET_HASH`。URDF 解析或实体声明错误报 `PE_URDF_INVALID`。ZIP 资产只读入内存，校验失败保留原工程。
+- `CollisionSample` 可附关节向量与多个 `Diagnostic`，`CollisionReport.code_counts` 汇总各码。无解、未收敛、取消或未检查的站位不能判为 CLEAR。诊断与碰撞报告只保留在内存中。
 
 ## 环境与复现
 
@@ -49,6 +80,13 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 Set-Location E:\Orca\WeldStudio
 $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 & $py -m pytest -q
+& $py -m pytest -q tests\test_trajectory.py tests\test_ui_mvp2.py
+& $py scripts\preflight.py
+& $py scripts\verify_ui_mvp2.py
+& $py scripts\bench_ik.py
+& $py scripts\bench_scene_collision.py
+# 按需重建独立的机器人示例包
+& $py scripts\build_demo_cell.py
 & $py -m pyflakes src scripts tests
 & $py scripts\verify_geometry.py
 & $py scripts\verify_ui.py
@@ -65,6 +103,16 @@ Qt 测试使用真实 Qt/VTK 控件和 `WA_DontShowOnScreen`。截图脚本驱�
 | `02_mvp1_collision_highlight.png` | 45° 碰撞高亮和诊断 |
 | `03_mvp1_adjusted_clear.png` | 68° 避碰端视图 |
 
+### MVP-2 本机验证
+
+全量 pytest 共 248 项通过。以下基准的工程配置和采样密度不同，均保存在 `outputs/mvp2_verification/`。
+
+| 阶段 | 实测与产物 |
+| --- | --- |
+| 运动学 | `bench_ik.json` 中代理链扰动初值收敛 200/200，全零初值 185/200。weld6_demo 热启动中位 0.957 ms、P95 1.195 ms |
+| 整机扫描 | `bench_scene.json` 中固定基准 300 站含加载与索引构建共 1.975 s。接入轨迹后的复测为 1.938 s，110 个冲突站，16 棵 R-tree 复用 |
+| 轨迹与界面 | `preflight.json` 中 10 mm 栅格 372/372 点有逆解，仅检查可达性。工作站示例默认整机 42 站 CLEAR，45° 时 51 站中有 12 个冲突站。原生窗口截图为 `01_mvp2_robot_cell_assembly.png`、`02_mvp2_timeline_playback.png`、`03_mvp2_pe_diagnostics.png` |
+
 ## 源码导航
 
 | 路径 | 职责 |
@@ -72,6 +120,8 @@ Qt 测试使用真实 Qt/VTK 控件和 `WA_DontShowOnScreen`。截图脚本驱�
 | `src/weldstudio/core/` | 纯数据模型、校验与工程包 |
 | `src/weldstudio/cad/` | STEP/STP 读入、面边拓扑与三角网格、STL |
 | `src/weldstudio/welds/` | 边建缝、变换、平面内角检测与 CSV |
-| `src/weldstudio/collision/` | 枪体包络、位姿、采样和干涉报告 |
-| `src/weldstudio/app/` | 主窗口、属性、原创图标及 VTK 拾取与高亮 |
+| `src/weldstudio/robot/` | 受限串联 URDF、ikpy 逆解、独立正解、限位与奇异判据 |
+| `src/weldstudio/collision/` | 焊枪包络、整机索引、站位扫描和多诊断报告 |
+| `src/weldstudio/trajectory/` | 段序、插补、转场重试、求解和纯函数时间轴 |
+| `src/weldstudio/app/` | Qt 界面、版本化 QThread 任务、时间轴及 VTK 增量矩阵更新 |
 | `scripts/`、`examples/`、`tests/` | 示例生成、实测、原创工件和回归测试 |

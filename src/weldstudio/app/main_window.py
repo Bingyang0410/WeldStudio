@@ -21,6 +21,8 @@ from weldstudio.welds.csv_io import read_csv, write_csv
 from weldstudio.welds.detector import detect_fillets
 from .style import icon, STYLE
 from .viewport import Viewport
+from .timeline import TimelinePanel, PHASE
+from .workstation import Workstation, load_arm
 from .properties import Properties, LABELS, label, button, edit_setting
 
 CHECKED = Qt.CheckState.Checked
@@ -52,9 +54,10 @@ class MainWindow(QMainWindow):
         self.left = self._dock("工程与特征", self.tree, Qt.LeftDockWidgetArea)
         self.right = self._dock("属性与工艺", self.properties, Qt.RightDockWidgetArea)
         self._diagnostics()
+        self.station = Workstation(self)
         self.resizeDocks([self.left, self.right], [258, 310], Qt.Horizontal)
         self.resizeDocks([self.bottom], [212], Qt.Vertical)
-        self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-1      mm   ·   deg     "))
+        self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-2      mm   ·   deg     "))
         self.set_project(self.project)
         self.log("工作台已就绪。可导入 STEP，或打开内置示例。")
 
@@ -96,6 +99,7 @@ class MainWindow(QMainWindow):
         action(file, "save", "保存", "save", self.save, "Ctrl+S")
         action(file, "saveas", "另存为", "save", lambda: self.save(True), "Ctrl+Shift+S", False)
         action(file, "demo", "内置示例", "play", self.demo)
+        action(file, "demo_robot", "载入机器人工作站示例", "robot", self.demo_robot)
         bar.addSeparator()
         action(file, "import", "导入 CAD", "cube", self.cad_dialog, "Ctrl+I")
         action(file, "csv", "导入 CSV", "csv", self.csv_dialog)
@@ -107,10 +111,18 @@ class MainWindow(QMainWindow):
         action(work, "delete", "删除焊缝", "trash", self.remove_weld, None, False)
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
+        robot = self.menuBar().addMenu("工作站")
+        action(robot, "add_arm", "向当前工程添加 weld6_demo", "robot", self.add_arm, toolbar=False)
+        action(robot, "generate_one", "仅为选中焊缝生成轨迹", "path",
+               lambda: self.station.generate([self.active()] if self.active() else []), toolbar=False)
+        action(robot, "generate", "生成轨迹", "path", lambda: self.station.generate())
+        scan = action(robot, "scan", "整机规划与扫描", "check", lambda: self.station.start(), "F8")
+        bar.widgetForAction(scan).setObjectName("run")
+        action(robot, "cancel_scan", "取消扫描", "stop", lambda: self.station.cancel())
         for key, title in [("iso", "适应窗口"), ("front", "正视"), ("top", "俯视"), ("end", "端视")]:
             action(view, key, title, "fit", lambda k=key: self.viewport.orient(k),
                    "F" if key == "iso" else None, False)
-        for key, title in [("show_paths", "显示焊缝"), ("show_torch", "显示焊枪")]:
+        for key, title in [("show_paths", "显示焊缝"), ("show_torch", "显示焊枪"), ("show_robot", "显示机器人")]:
             a = action(view, key, title, "view", partial(self.toggle_scene, key), None, False)
             a.setCheckable(True)
             a.setChecked(True)
@@ -166,6 +178,8 @@ class MainWindow(QMainWindow):
             steps.addWidget(b, 1)
             self.steps.append(b)
         column.addLayout(steps)
+        self.timeline_panel = TimelinePanel(container)
+        column.addWidget(self.timeline_panel)
         self.tabs = QTabWidget()
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
@@ -188,7 +202,8 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(2, 1, 15, 1)
         self.summary = label("")
         row.addWidget(self.summary)
-        row.addWidget(label("      贴合容差"))
+        self.gap_label = label("      贴合容差")
+        row.addWidget(self.gap_label)
         self.gap = QDoubleSpinBox()
         self.gap.setRange(0., 100.)
         self.gap.setValue(.5)
@@ -226,7 +241,10 @@ class MainWindow(QMainWindow):
 
     def set_project(self, project, path=None):
         geometry = {p.id: read_geometry(p) for p in project.parts}
+        kin = load_arm(project)
+        self.station.clear()
         self.project, self.path, self.geometry = project, path, geometry
+        self.station.install(kin)
         self.modified(False)
         self.clear_pick()
         self.invalidate()
@@ -242,6 +260,28 @@ class MainWindow(QMainWindow):
         if self.confirm():
             self.set_project(load_project(EXAMPLES/"demo_project.weldproj"))
             self.log("已加载内置 T 型接头。运行碰撞检测可查看挡板干涉。")
+
+    def demo_robot(self):
+        if self.confirm():
+            self.set_project(load_project(EXAMPLES/"demo_mvp2_cell.weldproj"))
+            self.log("已载入六轴工作站。按 F8 规划，工作角 45° 可复现干涉，68° 可避开挡板。")
+
+    def add_arm(self):
+        from weldstudio.core.models import IDENTITY
+        if self.project.robots:
+            raise WeldError("ERR_PROGRAM", "工程已包含机器人")
+        template = load_project(EXAMPLES/"demo_mvp2_cell.weldproj")
+        if any(k in self.project.assets and self.project.assets[k] != v for k, v in template.assets.items()):
+            raise WeldError("ERR_ASSET_PATH", "现有资产与示例机器人同名")
+        self.project.robots.append(template.robots[0])
+        self.project.assets.update(template.assets)
+        cell = self.project.cell
+        if tuple(cell.tcp_matrix) == IDENTITY:
+            cell.tcp_matrix = (1., 0., 0., -.09*cell.length_mm, 0., -1., 0., 0.,
+                               0., 0., -1., cell.length_mm+cell.stickout_clearance_mm, 0., 0., 0., 1.)
+        self.set_project(self.project, self.path)
+        self.modified()
+        self.log("已添加 weld6_demo 和法兰标定。请核对基座及 TCP 后生成轨迹。")
 
     def open_dialog(self):
         path = QFileDialog.getOpenFileName(self, "打开工程", "", "WeldStudio (*.weldproj)")[0]
@@ -278,6 +318,8 @@ class MainWindow(QMainWindow):
         self.project.parts.append(part)
         self.modified()
         self.invalidate()
+        if self.station.kin:
+            self.station.edited(rebuild=True)
         self.clear_pick()
         self.select("part", part, reset=True)
         self.stage(2)
@@ -311,6 +353,9 @@ class MainWindow(QMainWindow):
         self.clear_pick()
         self.modified()
         self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+            self.station.generate()
         self.select("weld", welds[0], reset=True)
         self.stage(3)
         self.log(f"新增 {len(welds)} 条焊缝    /    总长 {sum(w.length for w in welds):.2f} mm    /    可在右侧配置枪姿与工艺")
@@ -373,9 +418,14 @@ class MainWindow(QMainWindow):
 
     def remove_weld(self):
         if self.active():
+            uid = self.active().id
             self.project.welds.remove(self.active())
+            self.project.programs[:] = [p for p in self.project.programs
+                                       if not any(s.weld_id == uid for s in p.segments)]
             self.modified()
             self.invalidate()
+            if self.station.kin:
+                self.station.rebuild()
             self.first_weld()
             self.log("已删除所选焊缝")
 
@@ -383,11 +433,15 @@ class MainWindow(QMainWindow):
         s = self.guard(lambda: edit_setting(self.project, kind, self, existing, name))
         if s:
             self.modified()
+            if existing and kind == "weld_process":
+                self.station.sync_process(self.project.welds)
             self.select("setting", s)
 
     def drop_setting(self, s):
         self.project.change_setting(s)
         self.modified()
+        if s.kind == "weld_process":
+            self.station.sync_process(self.project.welds)
         self.select("library", s.kind)
 
     def visible(self, p, state):
@@ -403,11 +457,16 @@ class MainWindow(QMainWindow):
         self.draw()
 
     def draw(self, reset=False):
-        self.viewport.draw(self.project, self.geometry, self.active(), self.reports, self.sample, reset)
+        if self.station.kin:
+            self.station.draw(reset)
+        else:
+            self.viewport.draw(self.project, self.geometry, self.active(), self.reports, self.sample, reset)
 
     def geometry_changed(self, reset=False):
         self.modified()
         self.invalidate()
+        if self.station.kin:
+            self.station.edited(rebuild=True)
         self.draw(reset)
 
     def select(self, kind, target, reset=False, sample=None):
@@ -422,6 +481,12 @@ class MainWindow(QMainWindow):
         data = item.model_ref
         if data:
             self.clear_pick()
+            if data[0] == "segment":
+                t = self.station.timeline
+                if t.solved:
+                    t.pause()
+                    t.seek(next(f.t_s for f in t.solved.frames if f.segment_index == data[1]))
+                return
             self.selected, self.sample = data, None
             self.properties.show_object(data)
             self.draw()
@@ -469,6 +534,20 @@ class MainWindow(QMainWindow):
             title = f"{w.name}   {r.status}" if r else f"{w.name}   ·   {w.length:.1f} mm"
             it = node(groups[w.group], title, "seam", ("weld", w), color)
             it.setForeground(0, QColor(color))
+        if self.station.kin:
+            station = node(self.tree, "机器人工作站", "robot")
+            node(station, self.station.kin.model.name, "robot", ("cell", None))
+            for pos in self.project.positioners:
+                node(station, f"{pos.id}   ·   {pos.kind}", "flip", ("cell", None))
+            for fixture in self.project.fixtures:
+                node(station, fixture.name, "cube", ("cell", None))
+            program = self.station.program
+            segments = program.segments if program else []
+            root = node(self.tree, f"轨迹程序   ·   {len(segments)}", "path")
+            names = {w.id: w.name for w in self.project.welds}
+            for i, s in enumerate(segments):
+                node(root, f"{i+1:02}   {PHASE[s.phase]}   {names.get(s.weld_id, '')}",
+                     "play", ("segment", i))
         library = node(self.tree, "命名设置库", "settings")
         for k, name in LABELS.items():
             folder = node(library, name, "open", ("library", k))
@@ -476,18 +555,23 @@ class MainWindow(QMainWindow):
                 if s.kind == k:
                     node(folder, s.name, "settings", ("setting", s))
         self.tree.expandAll()
+        if self.station.kin:
+            library.setExpanded(False)
         self.tree.blockSignals(False)
 
     def invalidate(self):
+        self.station.clear()
         self.reports.clear()
         self.table.setRowCount(0)
         self.sample = None
         self.tabs.setCurrentIndex(0)
-        self.summary.setText("待检测")
+        self.summary.setText("待规划" if self.station.kin else "待检测")
         self.refresh_tree()
         self.stage(3 if self.project.welds else 2)
 
     def run_check(self):
+        if self.station.kin:
+            return self.guard(self.station.start)
         if not self.project.welds or not self.project.parts:
             self.log("请先添加工件与焊缝")
             return
@@ -523,11 +607,15 @@ class MainWindow(QMainWindow):
         self.log(f"检测完成    /    {count} 个干涉姿态，共 {total} 个采样点。单击诊断行定位焊枪。")
 
     def _locate(self, row, column):
+        if self.station.kin:
+            self.station.locate(row)
+            return
         w, index = self.rows[row]
         self.select("weld", w, sample=index)
 
     def closeEvent(self, event):
         if self.confirm():
+            self.station.close()
             self.viewport.close()
             event.accept()
         else:

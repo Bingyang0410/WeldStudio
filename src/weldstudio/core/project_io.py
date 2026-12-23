@@ -7,8 +7,15 @@ from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 from zlib import error as ZlibError
 
-from .models import Project, Workpiece, WeldPoint, WeldSeam, WeldProcess, RobotCell, WeldError
-from .schema import validate, SCHEMAS
+from .assets import validate_urdf
+from .models import (
+    ANGLE_UNIT, LENGTH_UNIT, Fixture, Positioner, PositionerAxis, Program, ProgramSegment,
+    Project, RobotCell, RobotModel, WeldError, WeldPoint, WeldProcess, WeldSeam, Workpiece,
+)
+from .schema import EXTENSIONS, PROGRAM_VERSION, ROBOT_VERSION, SCHEMAS, validate
+
+MAX_PACKAGE_BYTES = 1024**3
+MAX_JSON_BYTES = 32*1024**2
 
 
 def _unique(pairs):
@@ -29,7 +36,15 @@ def _decode(raw):
         raise WeldError("ERR_CORRUPT_JSON", str(exc)) from exc
 
 
-def save_project(project, path):
+def _check_sizes(sizes):
+    if sum(sizes.values()) > MAX_PACKAGE_BYTES:
+        raise WeldError("ERR_PACKAGE_SIZE", "解包数据超过 1 GiB")
+    for name in (*SCHEMAS, *EXTENSIONS):
+        if sizes.get(name, 0) > MAX_JSON_BYTES:
+            raise WeldError("ERR_DOCUMENT_SIZE", name)
+
+
+def _documents(project):
     parts = []
     for p in project.parts:
         if not p.data:
@@ -37,59 +52,134 @@ def save_project(project, path):
         parts.append(dict(id=p.id, name=p.name, format=p.format, visible=p.visible, matrix=p.matrix,
                           file=f"parts/{p.id}.{p.format}", sha256=sha256(p.data).hexdigest()))
     docs = {"project.json": dict(schema="weldstudio/1", name=project.name, parts=parts,
-                                 units="mm", angleUnits="deg"),
+                                 units=LENGTH_UNIT, angleUnits=ANGLE_UNIT),
             "welds.json": list(map(asdict, project.welds)),
             "settings.json": list(map(asdict, project.settings)), "cell.json": asdict(project.cell)}
-    raw = {k: json.dumps(v, ensure_ascii=False, indent=2).encode() for k, v in docs.items()}
-    validate({k: _decode(v) for k, v in raw.items()})
+    if project.robots or project.positioners or project.fixtures or project.assets:
+        docs["robot.json"] = {
+            "robot-schema": ROBOT_VERSION,
+            "robots": list(map(asdict, project.robots)),
+            "positioners": list(map(asdict, project.positioners)),
+            "fixtures": list(map(asdict, project.fixtures)),
+            "assets": list(map(asdict, project.asset_records)),
+        }
+    if project.programs:
+        docs["program.json"] = {"program-schema": PROGRAM_VERSION,
+                                "programs": list(map(asdict, project.programs))}
+    return docs
+
+
+def _check_urdfs(assets):
+    for name, data in assets.items():
+        if name.lower().endswith(".urdf"):
+            validate_urdf(name, data, assets)
+
+
+def save_project(project, path):
+    docs = _documents(project)
+    try:
+        files = {k: json.dumps(v, ensure_ascii=False, indent=2, allow_nan=False).encode()
+                 for k, v in docs.items()}
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise WeldError("ERR_CORRUPT_JSON", str(exc)) from exc
+    # Validate the on-wire representation, including JSON arrays for tuples.
+    validate({k: _decode(v) for k, v in files.items()})
+    for info, p in zip(docs["project.json"]["parts"], project.parts):
+        files[info["file"]] = p.data
+    files.update(project.assets)
+    _check_sizes({name: len(raw) for name, raw in files.items()})
+    _check_urdfs(project.assets)
+
     with NamedTemporaryFile(dir=Path(path).parent, delete=False) as tmp:
         temp = Path(tmp.name)
     try:
         with ZipFile(temp, "w", ZIP_DEFLATED) as z:
-            for k, data in raw.items():
+            for k, data in files.items():
                 z.writestr(k, data)
-            for info, p in zip(parts, project.parts):
-                z.writestr(info["file"], p.data)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
 
 
+def _read_package(z):
+    sizes = {}
+    for entry in z.infolist():
+        name = entry.filename
+        if name in sizes or name != entry.orig_filename:
+            raise WeldError("ERR_PACKAGE", f"重复或被截断的 ZIP 路径 {name}")
+        sizes[name] = entry.file_size
+    _check_sizes(sizes)
+    docs = {k: _decode(z.read(k)) for k in (*SCHEMAS, *EXTENSIONS) if k in sizes}
+    validate(docs)
+    expected = set(docs)
+    for p in docs["project.json"]["parts"]:
+        name = p["file"]
+        if name not in sizes:
+            raise WeldError("ERR_MISSING_PART", name)
+        expected.add(name)
+    records = docs.get("robot.json", {}).get("assets", [])
+    for record in records:
+        name = record["path"]
+        if name not in sizes:
+            raise WeldError("ERR_MISSING_ASSET", name)
+        if sizes[name] != record["size"]:
+            raise WeldError("ERR_ASSET_SIZE", name)
+        expected.add(name)
+    if sizes.keys() != expected:
+        raise WeldError("ERR_PACKAGE", "工程含未声明条目")
+
+    assets = {}
+    for record in records:
+        name = record["path"]
+        data = z.read(name)
+        if len(data) != record["size"]:
+            raise WeldError("ERR_ASSET_SIZE", name)
+        if sha256(data).hexdigest() != record["sha256"]:
+            raise WeldError("ERR_ASSET_HASH", name)
+        assets[name] = data
+    _check_urdfs(assets)
+
+    parts = []
+    for p in docs["project.json"]["parts"]:
+        name = p.pop("file")
+        data = z.read(name)
+        if not data or sha256(data).hexdigest() != p.pop("sha256"):
+            raise WeldError("ERR_CORRUPT_PART", name)
+        p["matrix"] = tuple(p["matrix"])
+        parts.append(Workpiece(data=data, **p))
+    return _restore(docs, parts, assets)
+
+
+def _tuples(values, *fields):
+    return {**values, **{key: tuple(values[key]) for key in fields}}
+
+
+def _restore(docs, parts, assets):
+    """Restore only validated revision-1 records. Missing extension = legacy defaults."""
+    project = Project(docs["project.json"]["name"], parts=parts, assets=assets,
+                      cell=RobotCell(**_tuples(docs["cell.json"], "tcp_matrix")),
+                      settings=[WeldProcess(**s) for s in docs["settings.json"]])
+    for w in docs["welds.json"]:
+        w["points"] = [WeldPoint(**_tuples(p, "xyz", "direction")) for p in w["points"]]
+        project.welds.append(WeldSeam(**_tuples(w, "approach_dir")))
+    if "robot.json" in docs:
+        station = docs["robot.json"]
+        project.robots = [RobotModel(**_tuples(r, "base_matrix", "joint_zeros"))
+                          for r in station["robots"]]
+        for pos in station["positioners"]:
+            pos["axes"] = [PositionerAxis(**_tuples(ax, "axis_matrix", "limit")) for ax in pos["axes"]]
+            project.positioners.append(Positioner(**_tuples(pos, "placement")))
+        project.fixtures = [Fixture(**_tuples(f, "holds", "placement")) for f in station["fixtures"]]
+    if "program.json" in docs:
+        for prog in docs["program.json"]["programs"]:
+            prog["segments"] = [ProgramSegment(**_tuples(s, "joints")) for s in prog["segments"]]
+            project.programs.append(Program(**_tuples(prog, "home_joints")))
+    return project
+
+
 def load_project(path):
     try:
         with ZipFile(path) as z:
-            entries = z.infolist()
-            names = set(z.namelist())
-            if len(names) != len(entries) or sum(i.file_size for i in entries) > 1024**3:
-                raise WeldError("ERR_PACKAGE", "重复文件或工程超过 1 GiB")
-            docs = {}
-            for k in SCHEMAS:
-                if k not in names or z.getinfo(k).file_size > 32*1024**2:
-                    raise WeldError("ERR_CORRUPT_JSON", k)
-                docs[k] = _decode(z.read(k))
-            validate(docs)
-            manifest = docs["project.json"]
-            project = Project(manifest["name"], cell=RobotCell(**docs["cell.json"]),
-                              settings=[WeldProcess(**s) for s in docs["settings.json"]])
-            project.cell.tcp_matrix = tuple(project.cell.tcp_matrix)
-            expected = set(SCHEMAS)
-            for p in manifest["parts"]:
-                filename = p.pop("file")
-                expected.add(filename)
-                if filename not in names:
-                    raise WeldError("ERR_MISSING_PART", filename)
-                data = z.read(filename)
-                if not data or sha256(data).hexdigest() != p.pop("sha256"):
-                    raise WeldError("ERR_CORRUPT_PART", filename)
-                p["matrix"] = tuple(p["matrix"])
-                project.parts.append(Workpiece(data=data, **p))
-            if names != expected:
-                raise WeldError("ERR_PACKAGE", "工程含未声明条目")
-            for w in docs["welds.json"]:
-                w["points"] = [WeldPoint(tuple(p["xyz"]), tuple(p["direction"]), p["groove_angle_deg"])
-                               for p in w["points"]]
-                w["approach_dir"] = tuple(w["approach_dir"])
-                project.welds.append(WeldSeam(**w))
-            return project
-    except (BadZipFile, RuntimeError, ZlibError, EOFError) as exc:
+            return _read_package(z)
+    except (BadZipFile, RuntimeError, ZlibError, EOFError, UnicodeError) as exc:
         raise WeldError("ERR_PACKAGE", str(exc)) from exc

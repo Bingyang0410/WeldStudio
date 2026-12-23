@@ -1,0 +1,26 @@
+{
+  "name": "weld6_demo",
+  "urdf_file": "assets/robots/weld6_demo/weld6_demo.urdf",
+  "base_link": "base_link",
+  "flange": "tool_flange",
+  "joint_names": [
+    "J1",
+    "J2",
+    "J3",
+    "J4",
+    "J5",
+    "J6"
+  ],
+  "joint_zeros": [
+    0.0,
+    -55.0,
+    90.0,
+    20.0,
+    -40.0,
+    15.0
+  ],
+  "shoulder_height_mm": 230,
+  "reach_from_shoulder_mm": 825,
+  "nominal_payload_kg": 5,
+  "simulation_only": true
+}

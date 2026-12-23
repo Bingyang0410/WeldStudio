@@ -1,0 +1,146 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="weld6_demo">
+  <link name="base_link">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/base_link.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/base_link.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="waist">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/waist.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/waist.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="upper_arm">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/upper_arm.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/upper_arm.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="forearm">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/forearm.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/forearm.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="wrist_roll">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/wrist_roll.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/wrist_roll.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="wrist_pitch">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/wrist_pitch.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/wrist_pitch.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="wrist_tool">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/wrist_tool.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/wrist_tool.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="tool_flange">
+    <visual>
+      <geometry>
+        <mesh filename="meshes/tool_flange.stl" />
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="meshes/tool_flange.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="J1" type="continuous">
+    <parent link="base_link" />
+    <child link="waist" />
+    <origin xyz="0 0 0.105" rpy="0 0 0" />
+    <axis xyz="0 0 1" />
+    <limit effort="50" velocity="3.141592653589793" />
+  </joint>
+  <joint name="J2" type="revolute">
+    <parent link="waist" />
+    <child link="upper_arm" />
+    <origin xyz="0 0 0.125" rpy="0 0 0" />
+    <axis xyz="0 1 0" />
+    <limit effort="50" velocity="3.141592653589793" lower="-2.6179938779914944" upper="2.6179938779914944" />
+  </joint>
+  <joint name="J3" type="revolute">
+    <parent link="upper_arm" />
+    <child link="forearm" />
+    <origin xyz="0.36 0 0" rpy="0 0 0" />
+    <axis xyz="0 1 0" />
+    <limit effort="50" velocity="3.141592653589793" lower="-2.792526803190927" upper="2.792526803190927" />
+  </joint>
+  <joint name="J4" type="revolute">
+    <parent link="forearm" />
+    <child link="wrist_roll" />
+    <origin xyz="0.3 0 0" rpy="0 0 0" />
+    <axis xyz="1 0 0" />
+    <limit effort="50" velocity="3.141592653589793" lower="-3.141592653589793" upper="3.141592653589793" />
+  </joint>
+  <joint name="J5" type="revolute">
+    <parent link="wrist_roll" />
+    <child link="wrist_pitch" />
+    <origin xyz="0.05 0 0" rpy="0 0 0" />
+    <axis xyz="0 1 0" />
+    <limit effort="50" velocity="3.141592653589793" lower="-2.356194490192345" upper="2.356194490192345" />
+  </joint>
+  <joint name="J6" type="revolute">
+    <parent link="wrist_pitch" />
+    <child link="wrist_tool" />
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <axis xyz="1 0 0" />
+    <limit effort="50" velocity="3.141592653589793" lower="-6.283185307179586" upper="6.283185307179586" />
+  </joint>
+  <joint name="mount" type="fixed">
+    <parent link="wrist_tool" />
+    <child link="tool_flange" />
+    <origin xyz="0.115 0 0" rpy="0 1.5707963267948966 0" />
+  </joint>
+</robot>

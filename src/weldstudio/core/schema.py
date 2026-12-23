@@ -4,11 +4,13 @@ from numbers import Real
 
 from jsonschema import Draft202012Validator
 
-from .models import KINDS, DEFAULT, WeldError
+from .assets import asset_path, require_asset
+from .models import ANGLE_UNIT, LENGTH_UNIT, KINDS, DEFAULT, PHASES, WeldError
 
 
-def obj(**fields):
-    return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+def obj(*, optional=(), **fields):
+    return dict(type="object", properties=fields, required=[k for k in fields if k not in optional],
+                additionalProperties=False)
 
 
 def array(item, n=0, limit=1000000):
@@ -34,12 +36,46 @@ weld = obj(id=key, name=text, group=text, points=array(point, 2), approach_dir=v
 process = obj(name=text, kind=dict(enum=list(KINDS)), voltage_v=num(0), current_a=num(0),
               speed_mm_s=num(.001), arc_start_s=num(0), arc_end_s=num(0), weave=boolean)
 SCHEMAS = {
-    "project.json": obj(schema=dict(const="weldstudio/1"), name=text, units=dict(const="mm"),
-                        angleUnits=dict(const="deg"), parts=array(part, limit=1000)),
+    "project.json": obj(schema=dict(const="weldstudio/1"), name=text, units=dict(const=LENGTH_UNIT),
+                        angleUnits=dict(const=ANGLE_UNIT), parts=array(part, limit=1000)),
     "welds.json": array(weld), "settings.json": array(process),
     "cell.json": obj(length_mm=num(40, 2000), nozzle_radius_mm=num(.1, 200),
                      body_radius_mm=num(.1, 300), stickout_clearance_mm=num(0, 300),
                      work_angle_deg=work, travel_angle_deg=travel, tcp_matrix=matrix)
+}
+
+
+# SCHEMAS intentionally contains only the four required MVP-1 documents.
+ROBOT_VERSION = "weldstudio/robot/1"
+PROGRAM_VERSION = "weldstudio/program/1"
+nullable_id = {"anyOf": [key, dict(type="null")]}
+positive = dict(type="number", exclusiveMinimum=0, maximum=1e9)
+asset = obj(path=text, size=dict(type="integer", minimum=1),
+            sha256=dict(type="string", pattern="^[a-f0-9]{64}$"))
+robot = obj(id=key, name=text, urdf_file=text, base_matrix=matrix, joint_zeros=array(num()))
+axis = obj(kind=dict(enum=["revolute", "prismatic"]), axis_matrix=matrix,
+           limit=array(num(), 2, 2), home=num())
+positioner = obj(id=key, kind=dict(enum=["turntable", "positioner_2axis", "linear_track"]),
+                 placement=matrix, parent=nullable_id, axes=array(axis, 1), optional=("parent",))
+envelope = {"oneOf": [
+    obj(kind=dict(const="box"), size_mm=array(positive, 3, 3)),
+    obj(kind=dict(const="cylinder"), radius_mm=positive, height_mm=positive),
+    obj(kind=dict(const="mesh"), path=text),
+]}
+fixture = obj(id=key, name=text, holds=dict(array(key), uniqueItems=True),
+              placement=matrix, envelope=envelope)
+segment = obj(id=key, phase=dict(enum=list(PHASES)), weld_id=nullable_id,
+              joint_mode=dict(enum=["ik", "explicit"]), joints=array(num()),
+              approach_mm=num(0), speed_mm_s=positive, process={"anyOf": [text, dict(type="null")]},
+              optional=("weld_id", "process"))
+program = obj(id=key, robot_id=key, home_joints=array(num()), segments=array(segment))
+
+ROBOT_SCHEMA = obj(**{"robot-schema": dict(const=ROBOT_VERSION)}, robots=array(robot),
+                   positioners=array(positioner), fixtures=array(fixture), assets=array(asset))
+PROGRAM_SCHEMA = obj(**{"program-schema": dict(const=PROGRAM_VERSION)}, programs=array(program))
+EXTENSIONS = {
+    "robot.json": ("robot-schema", {ROBOT_VERSION: ROBOT_SCHEMA}),
+    "program.json": ("program-schema", {PROGRAM_VERSION: PROGRAM_SCHEMA}),
 }
 
 
@@ -58,12 +94,99 @@ def check_matrix(m):
         raise WeldError("ERR_INVALID_MATRIX", "旋转块必须为正交右手系")
 
 
+def _check_document(file, data, schema):
+    error = next(Draft202012Validator(schema).iter_errors(data), None)
+    if error:
+        matrices = {"matrix", "tcp_matrix", "base_matrix", "axis_matrix", "placement"}
+        code = "ERR_INVALID_MATRIX" if matrices.intersection(error.path) else "ERR_SCHEMA"
+        raise WeldError(code, f"{file} {error.json_path} {error.message[:150]}")
+
+
+def _extension(file, data):
+    # Validate the source revision before migration. Both initial revisions are
+    # native. Never treat a missing field or a future version as an empty v1.
+    version_key, revisions = EXTENSIONS[file]
+    if not isinstance(data, dict) or version_key not in data:
+        raise WeldError("ERR_SCHEMA", f"{file} 缺少 {version_key}")
+    version = data[version_key]
+    if not isinstance(version, str) or version not in revisions:
+        raise WeldError("ERR_SCHEMA_VERSION", f"{file} · {version!r}")
+    _check_document(file, data, revisions[version])
+
+
+def _unique_ids(items, label):
+    seen = set()
+    for item in items:
+        if item["id"] in seen:
+            raise WeldError("ERR_SCHEMA", f"{label} 重复 ID {item['id']}")
+        seen.add(item["id"])
+
+
+def _reference(value, targets, field):
+    if value not in targets:
+        raise WeldError("ERR_REFERENCE", f"{field} · {value}")
+
+
+def _validate_station(station, part_ids):
+    assets = set()
+    for record in station["assets"]:
+        path = asset_path(record["path"])
+        if path in assets:
+            raise WeldError("ERR_DUPLICATE_ASSET", path)
+        assets.add(path)
+    for label in ("robots", "positioners", "fixtures"):
+        _unique_ids(station[label], label)
+    robots = {}
+    for r in station["robots"]:
+        check_matrix(r["base_matrix"])
+        require_asset(r["urdf_file"], assets)
+        if not r["urdf_file"].lower().endswith(".urdf"):
+            raise WeldError("ERR_ASSET_PATH", "urdf_file 必须指向 .urdf")
+        robots[r["id"]] = len(r["joint_zeros"])
+    for pos in station["positioners"]:
+        check_matrix(pos["placement"])
+        if pos.get("parent") is not None:
+            _reference(pos["parent"], robots, "positioner.parent")
+        for ax in pos["axes"]:
+            check_matrix(ax["axis_matrix"])
+            lo, hi = ax["limit"]
+            if not lo <= ax["home"] <= hi:
+                raise WeldError("ERR_SCHEMA", "变位机零位或轴限位无效")
+    for f in station["fixtures"]:
+        check_matrix(f["placement"])
+        for pid in f["holds"]:
+            _reference(pid, part_ids, "fixture.holds")
+        if f["envelope"]["kind"] == "mesh":
+            require_asset(f["envelope"]["path"], assets)
+    return robots
+
+
+def _validate_programs(programs, robots, weld_ids):
+    _unique_ids(programs, "programs")
+    for prog in programs:
+        _reference(prog["robot_id"], robots, "program.robot_id")
+        degrees = robots[prog["robot_id"]]
+        if degrees and len(prog["home_joints"]) != degrees:
+            raise WeldError("ERR_SCHEMA", "home_joints 与 joint_zeros 长度不符")
+        _unique_ids(prog["segments"], "segments")
+        for s in prog["segments"]:
+            if s.get("weld_id") is not None:
+                _reference(s["weld_id"], weld_ids, "segment.weld_id")
+            if s["joint_mode"] == "explicit":
+                if not s["joints"] or len(s["joints"]) != len(prog["home_joints"]):
+                    raise WeldError("ERR_SCHEMA", "显式关节向量与 home_joints 长度不符")
+            elif s["joints"]:
+                raise WeldError("ERR_SCHEMA", "ik 段不能指定显式关节向量")
+
+
 def validate(docs):
     for file, schema in SCHEMAS.items():
-        error = next(Draft202012Validator(schema).iter_errors(docs[file]), None)
-        if error:
-            code = "ERR_INVALID_MATRIX" if {"matrix", "tcp_matrix"} & set(error.path) else "ERR_SCHEMA"
-            raise WeldError(code, f"{file} {error.json_path} {error.message[:150]}")
+        if file not in docs:
+            raise WeldError("ERR_CORRUPT_JSON", file)
+        _check_document(file, docs[file], schema)
+    for file in EXTENSIONS:
+        if file in docs:
+            _extension(file, docs[file])
     check_matrix(docs["cell.json"]["tcp_matrix"])
     parts = set()
     for p in docs["project.json"]["parts"]:
@@ -86,3 +209,6 @@ def validate(docs):
             raise WeldError("ERR_SCHEMA", "零长焊段")
         if any(abs(hypot(*v)-1) > 1e-6 for v in [w["approach_dir"], *(p["direction"] for p in pts)]):
             raise WeldError("ERR_DIRECTION", w["name"])
+    robots = _validate_station(docs["robot.json"], parts) if "robot.json" in docs else {}
+    if "program.json" in docs:
+        _validate_programs(docs["program.json"]["programs"], robots, ids)
