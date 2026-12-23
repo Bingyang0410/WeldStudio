@@ -3,6 +3,8 @@ from xml.parsers import expat
 
 from .models import PE_URDF_INVALID, WeldError
 
+MAX_COMPONENT_BYTES = 192 * 1024**2
+
 
 def _relative(path):
     # Inspect the original spelling before any path normalization. No URI decoding.

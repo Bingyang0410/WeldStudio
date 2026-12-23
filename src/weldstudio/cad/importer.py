@@ -11,6 +11,7 @@ from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.GeomAbs import GeomAbs_Plane, GeomAbs_Line
 from OCP.IFSelect import IFSelect_RetDone
+from OCP.IGESControl import IGESControl_Reader
 from OCP.STEPControl import STEPControl_Reader
 from OCP.TopAbs import TopAbs_FACE, TopAbs_EDGE, TopAbs_SOLID, TopAbs_REVERSED
 from OCP.TopExp import TopExp, TopExp_Explorer
@@ -18,8 +19,10 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
+from weldstudio.core.assets import MAX_COMPONENT_BYTES
 from weldstudio.core.models import Workpiece, WeldError
 from weldstudio.core.schema import check_matrix
+from .hecz import HeczKinematics, read_component
 
 
 @dataclass
@@ -49,6 +52,7 @@ class Geometry:
     solids: list = field(default_factory=list)
     shape: object = None
     skipped_faces: int = 0
+    kinematics: HeczKinematics | None = None
 
     def world_mesh(self, part):
         check_matrix(part.matrix)
@@ -72,7 +76,7 @@ def _mesh_params(face_count, tolerance=None):
     return .15, .25, 65
 
 
-def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None):
+def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, source_format="STEP"):
     face_map = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_FACE, face_map)
     tol, def_ang, def_samples = _mesh_params(face_map.Extent(), tolerance)
@@ -80,7 +84,7 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None):
     samples = def_samples if curve_samples is None else curve_samples
     mesher = BRepMesh_IncrementalMesh(shape, tol, False, ang, True)
     if not mesher.IsDone():
-        raise WeldError("ERR_CAD", "STEP 三角化失败")
+        raise WeldError("ERR_CAD", f"{source_format} 三角化失败")
     index = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_EDGE, index)
     edges, faces = {}, {}
@@ -124,7 +128,7 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None):
         cell_blocks.append(cells + vert_offset)
         vert_offset += len(nodes)
     if not ids:
-        raise WeldError("ERR_CAD", "STEP 无有效曲面")
+        raise WeldError("ERR_CAD", f"{source_format} 无有效曲面")
     mesh = trimesh.Trimesh(np.vstack(vert_blocks), np.vstack(cell_blocks), process=False)
     if len(ids) <= 200_000:
         mesh.merge_vertices()
@@ -134,21 +138,34 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None):
 
 def read_geometry(part):
     try:
+        if part.format in ("hecz", "hemz"):
+            mesh, info = read_component(part.data)
+            # Match the viewport's edge budget without materializing a large edge table.
+            edges = {}
+            if len(mesh.faces) <= 16_666 and len(mesh.edges_unique) <= 25_000:
+                edges = {i: Edge(i, mesh.vertices[e], True) for i, e in enumerate(mesh.edges_unique, 1)}
+            return Geometry(mesh, np.arange(1, len(mesh.faces)+1), edges, kinematics=info)
         if part.format == "stl":
             mesh = trimesh.load_mesh(BytesIO(part.data), file_type="stl")
             if mesh.is_empty or not np.isfinite(mesh.vertices).all():
                 raise ValueError("无有效 STL 三角形")
             edges = {i: Edge(i, mesh.vertices[e], True) for i, e in enumerate(mesh.edges_unique, 1)}
             return Geometry(mesh, np.arange(1, len(mesh.faces)+1), edges)
-        if part.format not in ("step", "stp"):
-            raise ValueError("仅支持 STEP / STP / STL")
-        reader = STEPControl_Reader()
+        if part.format in ("step", "stp"):
+            reader, kind = STEPControl_Reader(), "STEP"
+        elif part.format in ("igs", "iges"):
+            reader, kind = IGESControl_Reader(), "IGES"
+        else:
+            raise ValueError("仅支持 STEP / STP / IGES / IGS / STL / HECZ / HEMZ")
         with TemporaryDirectory() as folder:
-            filename = Path(folder)/"source.step"
+            filename = Path(folder)/f"source.{kind.lower()}"
             filename.write_bytes(part.data)
             if reader.ReadFile(str(filename)) != IFSelect_RetDone or not reader.TransferRoots():
-                raise ValueError("STEP 读取失败")
-        return tessellate(reader.OneShape())
+                raise ValueError(f"{kind} 读取失败")
+        geometry = tessellate(reader.OneShape(), source_format=kind)
+        if not np.isfinite(geometry.mesh.vertices).all():
+            raise ValueError(f"{kind} 顶点含非有限数值")
+        return geometry
     except WeldError:
         raise
     except Exception as exc:
@@ -157,7 +174,10 @@ def read_geometry(part):
 
 def import_part(filename):
     path = Path(filename)
-    part = Workpiece(path.name, path.suffix.lower().lstrip("."), path.read_bytes())
+    fmt = path.suffix.lower().lstrip(".")
+    with path.open("rb") as source:
+        data = source.read(MAX_COMPONENT_BYTES+1) if fmt in ("hecz", "hemz") else source.read()
+    part = Workpiece(path.name, fmt, data)
     return part, read_geometry(part)
 
 

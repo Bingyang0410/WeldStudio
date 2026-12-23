@@ -11,3 +11,6 @@ outputs/
 *.log
 .vscode/
 .idea/
+
+# Local IAII-CAS research assets. Keep third_party/.gitattributes in source control.
+/assets/third_party/iaii_cas/

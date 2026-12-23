@@ -105,7 +105,8 @@ class PhaseStrip(QWidget):
 
     def mousePressEvent(self, event):
         if self.timeline.solved:
-            i = int(event.position().x()*len(self.program.segments)/self.width())
+            count = len(self.program.segments)
+            i = max(0, min(count-1, int(event.position().x()*count/self.width())))
             self.timeline.pause()
             self.timeline.seek(next(f.t_s for f in self.timeline.solved.frames if f.segment_index == i))
 
@@ -148,7 +149,8 @@ class TimelinePanel(QWidget):
         t.playing.connect(lambda playing: self.play.setText("播放中" if playing else "播放"))
         self.load(None, None)
 
-    def load(self, program, solved):
+    def load(self, program, solved, *, preview=False):
+        self.preview = preview
         self.strip.program = program
         self.timeline.load(solved)
         self.strip.update()
@@ -156,7 +158,7 @@ class TimelinePanel(QWidget):
             control.setEnabled(solved is not None)
         if not solved:
             self.joints.setText("—")
-            self.clock.setText("等待规划")
+            self.clock.setText("请在右侧生成演示轨迹" if preview else "等待规划")
             self.slider.setValue(0)
 
     def scrub(self, value):
@@ -166,8 +168,11 @@ class TimelinePanel(QWidget):
 
     def update_frame(self, frame):
         duration = self.timeline.solved.duration_s
-        self.clock.setText(f"  {frame.t_s:06.2f} / {duration:.2f} s     {PHASE[frame.phase]}   ·   {frame.status}")
-        self.joints.setText("    ".join(f"J{i} {v:+6.1f}°" for i, v in enumerate(frame.joints_deg or (), 1))
+        state = "演示 · 未做碰撞检测" if self.preview else frame.status
+        self.clock.setText(f"  {frame.t_s:06.2f} / {duration:.2f} s     {PHASE[frame.phase]}   ·   {state}")
+        joints = self.timeline.solved.kin.active
+        self.joints.setText("    ".join(f"J{i} {v:+6.1f}{' mm' if joints[i-1].kind == 'prismatic' else '°'}"
+                                        for i, v in enumerate(frame.joints_deg or (), 1))
                             or "无有效关节解")
         with QSignalBlocker(self.slider):
             self.slider.setValue(round(frame.t_s/duration*self.slider.maximum()))

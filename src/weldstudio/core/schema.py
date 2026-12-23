@@ -27,7 +27,7 @@ boolean = dict(type="boolean")
 vec = array(num(), 3, 3)
 matrix = array(num(), 16, 16)
 work, travel = num(0, 90), num(-85, 85)
-part = obj(id=key, name=text, format=dict(enum=["step", "stp", "stl"]), matrix=matrix,
+part = obj(id=key, name=text, format=dict(enum=["step", "stp", "stl", "igs", "iges", "hecz", "hemz"]), matrix=matrix,
            visible=boolean, file=text, sha256=dict(type="string", pattern="^[a-f0-9]{64}$"))
 point = obj(xyz=vec, direction=vec, groove_angle_deg=num(0, 180), approach_dir=vec,
             optional=("approach_dir",))

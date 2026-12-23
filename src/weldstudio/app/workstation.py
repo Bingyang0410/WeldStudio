@@ -94,7 +94,11 @@ class Workstation(QObject):
         self.solved = None
         self.rows.clear()
         self.w.table.setRowCount(0)
-        self.panel.load(self.program, None)
+        if self.w.hecz_preview.part:
+            self.w.hecz_preview.clear_demo()
+            self.panel.load(None, None, preview=True)
+        else:
+            self.panel.load(self.program, None)
         if self.view:
             self.view.set_path(None)
             self.view.update_home(self.axes)
@@ -102,6 +106,8 @@ class Workstation(QObject):
         self.w.summary.setText("待规划" if self.kin else "待检测")
 
     def generate(self, welds=None):
+        if self.w.hecz_preview.part:
+            self.w.select("cell", None)
         project = self.w.project
         old = self.program
         home = old.home_joints if old else (self.kin.model.joint_zeros or (0.,)*self.kin.dof)
@@ -141,6 +147,9 @@ class Workstation(QObject):
 
     def edited(self, rebuild=False):
         self.clear()
+        if self.w.hecz_preview.part:
+            self.w.summary.setText("组件预览 · 返回工作站后请重新扫描")
+            return
         if rebuild:
             self.rebuild()
         if self.program:
@@ -160,6 +169,8 @@ class Workstation(QObject):
     def start(self, *, optimize_id=None):
         if not self.kin:
             return
+        if self.w.hecz_preview.part:
+            self.w.select("cell", None)
         if not self.program:
             self.generate()
         self.pending_program = deepcopy(self.program)
@@ -247,6 +258,8 @@ class Workstation(QObject):
             self.w.project.programs[index] = result.program
             self.w.modified()
             self.w.refresh_tree()
+        if self.w.hecz_preview.part:
+            self.w.select("cell", None)
         self.solved = result
         report = result.report
         self.fill_table()
@@ -301,12 +314,15 @@ class Workstation(QObject):
             table.setUpdatesEnabled(True)
 
     def locate(self, row):
+        if self.w.hecz_preview.part:
+            self.w.select("cell", None)
         if self.timeline.solved is not None:
             self.timeline.pause()
             self.timeline.seek(self.solved.frames[self.rows[row]].t_s)
 
     def pose(self, frame):
-        self.view.pose(frame)
+        if self.view and not self.panel.preview:
+            self.view.pose(frame)
 
     def draw(self, reset=False):
         if self.timeline.frame:

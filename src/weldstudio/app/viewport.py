@@ -61,6 +61,8 @@ class Viewport(QtInteractor):
         self.show_torch = True
         self.show_paths = True
         self.parts = {}
+        self.articulated_id = None
+        self.motion_points = None
         self.tools = []
         self.focus = np.zeros(3)
         self.span = 300.
@@ -80,8 +82,9 @@ class Viewport(QtInteractor):
         picker = vtkCellPicker()
         picker.PickFromListOn()
         picker.SetTolerance(.0005)
-        for surface, _, _ in self.parts.values():
-            picker.AddPickList(surface)
+        for pid, (surface, _, _) in self.parts.items():
+            if pid != self.articulated_id:
+                picker.AddPickList(surface)
         if not picker.Pick(x, y, 0, self.renderer):
             self.selection = None
             return
@@ -117,6 +120,8 @@ class Viewport(QtInteractor):
                          "end": ((1, 0, 0), (0, 0, 1))}[view]
         if self.robot_mode and view == "iso":
             direction = (1.62, -.97, 1.02)
+        elif view == "iso" and any("material" in data.cell_data for _, data, _ in self.parts.values()):
+            direction = (0.66, -1.5, .68)
         self.camera_position = (self.focus+self.span*np.array(direction)*3, self.focus, up)
         self.camera.parallel_projection = True
         self.camera.parallel_scale = self.span*max(.605, .69*self.height()/max(1, self.width()))
@@ -128,8 +133,24 @@ class Viewport(QtInteractor):
             projection = np.column_stack((right*self.height()/max(1, self.width()), np.cross(right, forward)))
             fitted = max(abs((data.points-self.focus) @ projection).max() for _, data, _ in self.parts.values())
             self.camera.parallel_scale = max(self.camera.parallel_scale, 1.08*fitted)
+            if self.motion_points is not None:
+                self.fit_motion()
         self.renderer.ResetCameraClippingRange()
         self.render()
+
+    def fit_motion(self):
+        """Fit the entire TCP sweep once, keeping the viewing direction fixed."""
+        forward = np.asarray(self.camera.direction)
+        right = np.cross(forward, self.camera.up)
+        right /= np.linalg.norm(right)
+        axes = np.column_stack((right, np.cross(right, forward)))
+        points = np.vstack([self.motion_points, *(data.points for _, data, _ in self.parts.values())])
+        xy = (points-self.focus) @ axes
+        center = self.focus + axes @ ((xy.max(0)+xy.min(0))*.5)
+        distance = self.camera.distance
+        self.camera_position = (center-forward*distance, center, self.camera.up)
+        width, height = np.ptp(xy, axis=0)
+        self.camera.parallel_scale = .59*max(height, width*self.height()/max(1, self.width()))
 
     def _annotation(self, data, color, opacity=1.):
         mapper = vtkPolyDataMapper()
@@ -188,8 +209,11 @@ class Viewport(QtInteractor):
         self.add_mesh(line([matrix[:3, 3], matrix[:3, 3]+matrix[:3, 2]*project.cell.stickout_clearance_mm]),
                       line_width=3, color="#d6903b", render=False, pickable=False)
 
-    def draw(self, project, geometry, active=None, reports=None, sample=None, reset=False):
+    def draw(self, project, geometry, active=None, reports=None, sample=None, reset=False,
+             *, preview=None):
         self.robot_mode = False
+        self.articulated_id = preview.part.id if preview else None
+        self.motion_points = None
         self.renderer.clear_actors()
         self.overlay.RemoveAllViewProps()
         self.parts.clear()
@@ -206,7 +230,17 @@ class Viewport(QtInteractor):
             data = poly(geo.world_mesh(p))
             bounds.extend((data.points.min(0), data.points.max(0)))
             data.cell_data["face_id"] = geo.face_ids
-            actor = self.add_mesh(data, color="#95abc1", ambient=.37, diffuse=.68, specular=.15,
+            if p.format in ("hecz", "hemz"):
+                data.cell_data["material"] = geo.mesh.visual.face_colors[:, :3]
+                if p.id == self.articulated_id:
+                    # Keep the full CAD dataset for fit/inspection. Its static face
+                    # IDs cannot be picked against the moving link surfaces.
+                    self.parts[p.id] = preview.attach(p), data, None
+                    continue
+                style = dict(scalars="material", rgb=True, preference="cell")
+            else:
+                style = dict(color="#95abc1")
+            actor = self.add_mesh(data, **style, ambient=.37, diffuse=.68, specular=.15,
                                   pickable=True, render=False, reset_camera=False)
             edges = None
             if geo.edges and draw_edges:
@@ -228,7 +262,9 @@ class Viewport(QtInteractor):
                             j_size=self.span*2.5, i_resolution=30, j_resolution=30)
             self.add_mesh(grid, style="wireframe", color="#7992ad", opacity=.23, lighting=False,
                           pickable=False, render=False)
-        if self.selection and self.selection[0] in self.parts:
+        if preview:
+            preview.annotate()
+        if self.selection and self.selection[0] in self.parts and self.selection[0] != self.articulated_id:
             pid, kind, key = self.selection
             _, data, edges = self.parts[pid]
             if kind == "face":

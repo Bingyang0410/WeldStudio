@@ -25,6 +25,7 @@ from . import export_dialog
 from .style import icon, STYLE
 from .viewport import Viewport
 from .timeline import TimelinePanel, PHASE
+from .hecz_view import HeczPreview
 from .workstation import Workstation, load_arm
 from .properties import Properties, LABELS, label, button, edit_setting
 
@@ -58,6 +59,7 @@ class MainWindow(QMainWindow):
         self.right = self._dock("属性与工艺", self.properties, Qt.RightDockWidgetArea)
         self._diagnostics()
         self.station = Workstation(self)
+        self.hecz_preview = HeczPreview(self)
         self.resizeDocks([self.left, self.right], [258, 310], Qt.Horizontal)
         self.resizeDocks([self.bottom], [212], Qt.Vertical)
         self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-3      mm   ·   deg     "))
@@ -106,6 +108,7 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         action(file, "import", "导入 CAD", "cube", self.cad_dialog, "Ctrl+I")
         action(file, "xcaf", "导入 XCAF 装配体 (STEP)…", "cube", self.xcaf_dialog, toolbar=False)
+        lib_action = action(file, "model_library", "模型库", "library", self.open_library, "Ctrl+L")
         action(file, "csv", "导入 CSV", "csv", self.csv_dialog)
         action(file, "export", "导出 CSV", "csv", self.export_dialog)
         bar.addSeparator()
@@ -117,6 +120,8 @@ class MainWindow(QMainWindow):
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
+        robot.addAction(lib_action)
+        robot.addSeparator()
         for key, title, fn in (
             ("export_robot", "导出机器人程序 (.ls / 骨架)…", export_dialog.program_dialog),
             ("export_report", "导出工艺报表 (.md / .json / .csv)…", export_dialog.report_dialog),
@@ -174,8 +179,14 @@ class MainWindow(QMainWindow):
         self.viewport.picked.connect(self._picked)
         legend = QHBoxLayout()
         legend.setContentsMargins(13, 6, 13, 6)
-        for txt, color in [("选中", "#0063dc"), ("安全", "#07855e"), ("碰撞", "#d12740")]:
-            legend.addWidget(QLabel(f'<font color="{color}">●</font> {txt}   '))
+        self.cad_legend = QLabel('　'.join(f'<font color="{color}">●</font> {txt}'
+                                         for txt, color in [("选中", "#0063dc"), ("安全", "#07855e"),
+                                                            ("碰撞", "#d12740")]))
+        legend.addWidget(self.cad_legend)
+        self.motion_legend = QLabel('<font color="#0064df">━━</font> TCP 轨迹　'
+                                    '<font color="#dd2666">●</font> 当前 TCP')
+        self.motion_legend.hide()
+        legend.addWidget(self.motion_legend)
         legend.addStretch()
         legend.addWidget(label("左键旋转   ·   中键平移   ·   滚轮缩放"))
         layout.addLayout(legend)
@@ -262,6 +273,7 @@ class MainWindow(QMainWindow):
     def set_project(self, project, path=None):
         geometry = {p.id: read_geometry(p) for p in project.parts}
         kin = load_arm(project)
+        self.hecz_preview.select(None)
         self.station.clear()
         self.correction = self.correction_weld_ids = None
         self.operation_note.clear()
@@ -329,7 +341,8 @@ class MainWindow(QMainWindow):
         return True
 
     def cad_dialog(self):
-        path = QFileDialog.getOpenFileName(self, "导入工件", "", "工件 (*.step *.stp *.stl)")[0]
+        path = QFileDialog.getOpenFileName(
+            self, "导入工件", "", "工件 (*.step *.stp *.stl *.igs *.iges *.hecz *.hemz)")[0]
         if path:
             self.add_part(path)
 
@@ -346,10 +359,24 @@ class MainWindow(QMainWindow):
         self.modified()
         self.invalidate()
         if self.station.kin:
-            self.station.edited(rebuild=True)
+            if geo.kinematics:
+                self.station.rebuild()
+                self.log("组件预览不参与整机规划。返回工作站后请重新扫描。")
+            else:
+                self.station.edited(rebuild=True)
         self.clear_pick()
+        if part.format in ("hecz", "hemz") and not geo.edges:
+            self.pick_mode.setCurrentIndex(1)
         self.select("part", part, reset=True)
         self.stage(2)
+        if part.format in ("hecz", "hemz"):
+            mesh = geo.mesh
+            dims = " × ".join(f"{d:,.1f}" for d in mesh.extents)
+            kind = f"{geo.kinematics.dof} 轴机器人" if self.hecz_preview.part is part else "静态装配"
+            self.log(f"已导入 {part.name}    /    {kind}    {mesh.metadata['mesh_count']} 组网格")
+            self.log(f"包围盒 {dims} mm    /    {len(mesh.vertices):,} 顶点    {len(mesh.faces):,} 三角面")
+            self.tabs.setCurrentWidget(self.log_box)
+            return
         note = f"（跳过 {geo.skipped_faces} 个退化面）" if geo.skipped_faces else ""
         self.log(f"已导入 {part.name}    /    {len(geo.solids)} 实体    {len(geo.faces)} 曲面    {len(geo.edges)} 边{note}")
 
@@ -357,6 +384,10 @@ class MainWindow(QMainWindow):
         path = QFileDialog.getOpenFileName(self, "导入 XCAF 装配体", "", "STEP (*.step *.stp)")[0]
         if path:
             self.import_xcaf_assembly(path)
+
+    def open_library(self):
+        from .library_dialog import open_library_dialog
+        return open_library_dialog(self)
 
     def import_xcaf_assembly(self, path):
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -518,7 +549,7 @@ class MainWindow(QMainWindow):
         self.select("part", part)
         geo = self.geometry[pid]
         info = (f"边 E{key}" if kind == "edge" else
-                f"面 F{key} · {geo.faces[key].kind if geo.faces else 'STL 三角形'}")
+                f"面 F{key} · {geo.faces[key].kind if geo.faces else '网格三角形'}")
         self.log(f"{part.name}   /   选中{info}")
 
     def create_selected(self):
@@ -585,6 +616,8 @@ class MainWindow(QMainWindow):
         self.clear_pick()
         self.modified()
         self.refresh_tree()
+        if self.selected == ("part", p):
+            self.properties.show_object(self.selected)
         self.draw()
         self.log("显隐只影响视图，隐藏部件仍参与碰撞检测")
 
@@ -592,15 +625,32 @@ class MainWindow(QMainWindow):
         setattr(self.viewport, key, self.actions_by_key[key].isChecked())
         self.draw()
 
+    def set_hecz_joints(self, values):
+        return self.hecz_preview.set_joints(values)
+
+    def generate_hecz_demo(self, mode="joint"):
+        return self.hecz_preview.generate(mode)
+
+    def seek_hecz_demo(self, t_s):
+        if not self.hecz_preview.solved:
+            raise WeldError("ERR_PROGRAM", "请先生成演示轨迹")
+        timeline = self.timeline_panel.timeline
+        timeline.seek(t_s)
+        return timeline.frame
+
     def draw(self, reset=False):
-        if self.station.kin:
+        preview = self.hecz_preview if self.hecz_preview.part else None
+        self.cad_legend.setVisible(not preview)
+        self.motion_legend.setVisible(bool(preview))
+        if self.station.kin and not preview:
             self.station.draw(reset)
         else:
             project = self.display_project()
             active = self.active()
             if active and self.correction:
                 active = next(w for w in project.welds if w.id == active.id)
-            self.viewport.draw(project, self.geometry, active, self.reports, self.sample, reset)
+            self.viewport.draw(project, self.geometry, active, self.reports, self.sample, reset,
+                               preview=preview)
 
     def geometry_changed(self, reset=False):
         self.modified()
@@ -622,6 +672,8 @@ class MainWindow(QMainWindow):
         if data:
             self.clear_pick()
             if data[0] == "segment":
+                if self.hecz_preview.part:
+                    self.select("cell", None)
                 t = self.station.timeline
                 if t.solved:
                     t.pause()
@@ -637,9 +689,9 @@ class MainWindow(QMainWindow):
             p.visible = item.checkState(0) == CHECKED
             self.clear_pick()
             self.modified()
-            self.draw()
             if self.selected == ("part", p):
                 self.properties.show_object(self.selected)
+            self.draw()
 
     def refresh_tree(self):
         self.tree.blockSignals(True)

@@ -1,6 +1,6 @@
 # WeldStudio · MVP-3 六轴焊接离线工作站
 
-Windows 桌面焊接离线编程原型。可导入 STEP 装配或 STL、创建和编辑焊缝、管理四类命名设置、检查简化焊枪与工件的干涉，并将原始 CAD 与设置一起保存为 `.weldproj`。代码、参数化示例、图标与测试数据均为独立实现。功能规格参考 [归档文档](docs/research/01-verbotics-weld-functional-analysis.md)。
+Windows 桌面焊接离线编程原型。可导入 STEP 装配、IGES（`.igs` / `.iges`）或 STL，创建和编辑焊缝，管理四类命名设置，检查简化焊枪与工件的干涉，并将原始 CAD 与设置一起保存为 `.weldproj`。核心代码、参数化示例和图标均为独立实现。功能规格参考 [归档文档](docs/research/01-verbotics-weld-functional-analysis.md)。
 
 ## 运行与演示
 
@@ -15,6 +15,14 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 # 启动空白工程
 & $py -m weldstudio
 ```
+
+### 模型库与机器人预览
+
+按 **Ctrl+L** 打开模型库，可浏览资产、管理个人模型并将模型导入 3D 视口。也可用“导入 CAD”直接打开 `.hecz` 或 `.hemz`，查看带原始材质颜色的装配网格。
+
+选中具有有效关节链的机器人后，在右侧拖动滑块调整姿态、查看世界 TCP 位姿，或生成关节演示、IK 示教轨迹并用底部时间轴回放。本机已验证 162 台机器人。演示轨迹未做碰撞检测，仅供预览，不写入焊接程序。
+
+`assets/third_party/iaii_cas/` 仅存放本地授权的离线研究资产。Git 忽略整个目录，核心源码仓不提交或分发这些文件。没有该目录时仍可使用内置示例和个人模型库。
 
 ### MVP-3 离线操作
 
@@ -92,6 +100,8 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 
 ## 自检
 
+在纯源码环境中，pytest 仅跳过依赖本地 IAII-CAS 原件的用例。目录存在时会运行完整回归，缺件或哈希不符将导致校验失败。
+
 ```powershell
 Set-Location E:\Orca\WeldStudio
 $py = 'E:\Anaconda\envs\weld_olp\python.exe'
@@ -144,7 +154,7 @@ Qt 测试使用真实 Qt/VTK 控件和 `WA_DontShowOnScreen`。截图脚本驱�
 | 路径 | 职责 |
 | --- | --- |
 | `src/weldstudio/core/` | 纯数据模型、校验与工程包 |
-| `src/weldstudio/cad/` | STEP/STP 读入、面边拓扑与三角网格、STL |
+| `src/weldstudio/cad/` | STEP、IGES、STL 导入，面边拓扑与三角网格，HECZ / HEMZ 网格与关节链读取 |
 | `src/weldstudio/welds/` | 边建缝、变换、平面内角检测与 CSV |
 | `src/weldstudio/robot/` | 受限串联 URDF、ikpy 逆解、独立正解、限位与奇异判据 |
 | `src/weldstudio/collision/` | 焊枪包络、整机索引、站位扫描和多诊断报告 |

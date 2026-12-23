@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 from zlib import error as ZlibError
 
-from .assets import validate_urdf
+from .assets import MAX_COMPONENT_BYTES, validate_urdf
 from .models import (
     ANGLE_UNIT, LENGTH_UNIT, Fixture, PassSpec, Positioner, PositionerAxis, Program, ProgramSegment,
     Project, RobotCell, RobotModel, WeldError, WeldPoint, WeldProcess, WeldSeam, Workpiece,
@@ -39,6 +39,9 @@ def _decode(raw):
 def _check_sizes(sizes):
     if sum(sizes.values()) > MAX_PACKAGE_BYTES:
         raise WeldError("ERR_PACKAGE_SIZE", "解包数据超过 1 GiB")
+    for name, size in sizes.items():
+        if name.startswith("parts/") and name.endswith((".hecz", ".hemz")) and size > MAX_COMPONENT_BYTES:
+            raise WeldError("ERR_PACKAGE", f"组件压缩包过大 · {name}")
     for name in (*SCHEMAS, *EXTENSIONS):
         if sizes.get(name, 0) > MAX_JSON_BYTES:
             raise WeldError("ERR_DOCUMENT_SIZE", name)

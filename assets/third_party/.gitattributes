@@ -1,0 +1,6 @@
+# Preserve original bytes and hashes, including mixed line endings in vendor scripts.
+iaii_cas/robot_scripts/** binary
+iaii_cas/layouts/** binary
+iaii_cas/rl_data/** binary
+iaii_cas/cad_samples/** binary
+iaii_cas/components/** binary

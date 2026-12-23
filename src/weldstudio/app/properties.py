@@ -53,6 +53,7 @@ class Properties(QScrollArea):
         self.column.setSpacing(9)
         self.fields = {}
         kind, target = item
+        self.window.hecz_preview.select(target if kind == "part" else None)
         if kind == "weld":
             self._weld(target)
         elif kind == "part":
@@ -234,8 +235,20 @@ class Properties(QScrollArea):
     def _part(self, p):
         win = self.window
         geo = win.geometry[p.id]
-        self.column.addWidget(label("CAD 部件", "title"))
-        self.column.addWidget(label(f"{len(geo.solids)} 实体    {len(geo.faces)} 面    {len(geo.edges)} 边"))
+        if win.hecz_preview.part is p:
+            from .hecz_view import JointPanel
+            win.hecz_preview.panel = JointPanel(win.hecz_preview)
+            self.column.addWidget(win.hecz_preview.panel)
+        elif p.format in ("hecz", "hemz"):
+            mesh = geo.mesh
+            self.column.addWidget(label(f"{p.format.upper()} 静态装配", "title"))
+            self.column.addWidget(label(f"{mesh.metadata['mesh_count']} 组网格    "
+                                        f"{len(mesh.vertices):,} 顶点    {len(mesh.faces):,} 三角面"))
+            dimensions = " × ".join(f"{d:,.1f}" for d in mesh.extents)
+            self.column.addWidget(label(f"包围盒    {dimensions} mm"))
+        else:
+            self.column.addWidget(label("CAD 部件", "title"))
+            self.column.addWidget(label(f"{len(geo.solids)} 实体    {len(geo.faces)} 面    {len(geo.edges)} 边"))
         check = QCheckBox("显示部件")
         check.setChecked(p.visible)
         check.toggled.connect(lambda state: win.visible(p, state))
