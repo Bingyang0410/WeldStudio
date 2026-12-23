@@ -1,0 +1,247 @@
+from functools import partial
+import numpy as np
+from scipy.spatial.transform import Rotation
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
+                               QLineEdit, QDoubleSpinBox, QPushButton, QCheckBox, QComboBox,
+                               QScrollArea, QInputDialog)
+
+from weldstudio.core.models import DEFAULT, KINDS, WeldProcess, WeldError
+from weldstudio.welds.creator import move_part
+from .style import badge, icon
+
+LABELS = dict(zip(KINDS, ["焊接工艺", "标定", "机器人变位机", "工件变位机"]))
+
+
+def label(text, name="hint"):
+    widget = QLabel(text)
+    widget.setObjectName(name)
+    return widget
+
+
+def button(text, callback, name="", glyph=None):
+    b = QPushButton(text)
+    b.setObjectName(name)
+    if glyph:
+        b.setIcon(icon(glyph))
+    b.clicked.connect(lambda checked=False: callback())
+    return b
+
+
+def number(value, lo, hi, suffix="", digits=1):
+    box = QDoubleSpinBox()
+    box.setRange(lo, hi)
+    box.setDecimals(digits)
+    box.setSuffix(suffix)
+    box.setValue(value)
+    box.setKeyboardTracking(False)
+    return box
+
+
+class Properties(QScrollArea):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.setWidgetResizable(True)
+        self.setMinimumWidth(290)
+
+    def show_object(self, item):
+        page = QWidget()
+        page.setObjectName("panel")
+        self.column = QVBoxLayout(page)
+        self.column.setContentsMargins(15, 13, 15, 14)
+        self.column.setSpacing(9)
+        self.fields = {}
+        kind, target = item
+        if kind == "weld":
+            self._weld(target)
+        elif kind == "part":
+            self._part(target)
+        elif kind in ("setting", "library"):
+            self._setting(target if kind == "setting" else None, target if kind == "library" else target.kind)
+        else:
+            self._cell()
+        self.column.addStretch()
+        previous = self.takeWidget()
+        if previous:
+            previous.deleteLater()
+        self.setWidget(page)
+
+    def _form(self, title):
+        self.column.addWidget(label(title, "label"))
+        form = QFormLayout()
+        form.setVerticalSpacing(7)
+        form.setHorizontalSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.column.addLayout(form)
+        return form
+
+    def _row(self, *widgets):
+        row = QHBoxLayout()
+        for widget in widgets:
+            row.addWidget(widget)
+        self.column.addLayout(row)
+
+    def _text(self, form, title, obj, field):
+        box = QLineEdit(getattr(obj, field))
+        box.setMaxLength(256)
+
+        def edit():
+            value = box.text().strip() or getattr(obj, field)
+            if field == "name" and any(w != obj and w.name == value for w in self.window.project.welds):
+                box.setText(obj.name)
+                self.window.log("名称重复，保留原名称")
+                return
+            setattr(obj, field, value)
+            box.setText(value)
+            self.window.refresh_tree()
+            self.window.modified()
+
+        box.editingFinished.connect(edit)
+        form.addRow(title, box)
+        self.fields[field] = box
+
+    def _number(self, form, title, obj, field, lo, hi, suffix, physical=False):
+        box = number(getattr(obj, field), lo, hi, suffix, 2)
+        box.setObjectName(field)
+
+        def changed(value):
+            setattr(obj, field, value)
+            self.window.modified()
+            if physical:
+                self.window.invalidate()
+                self.window.draw()
+                if self.status is not None:
+                    self.status.hide()
+
+        box.valueChanged.connect(changed)
+        self.fields[field] = box
+        form.addRow(title, box)
+
+    def _cell(self):
+        self.status = None
+        cell = self.window.project.cell
+        self.column.addWidget(label("工作单元  /  焊枪", "title"))
+        form = self._form("包络尺寸")
+        for key, title, lo, hi in [("length_mm", "焊枪长度", 40, 2000),
+                                   ("nozzle_radius_mm", "喷嘴半径", .1, 200),
+                                   ("body_radius_mm", "枪体半径", .1, 300),
+                                   ("stickout_clearance_mm", "干伸余量", 0, 300)]:
+            self._number(form, title, cell, key, lo, hi, " mm", True)
+        form = self._form("新焊缝默认姿态")
+        self._number(form, "工作角", cell, "work_angle_deg", 0, 90, " °")
+        self._number(form, "行走角", cell, "travel_angle_deg", -85, 85, " °")
+        form = self._form("TCP 局部偏移")
+        for i, axis in enumerate("XYZ"):
+            offset = number(cell.tcp_matrix[4*i+3], -10000, 10000, " mm", 3)
+            offset.valueChanged.connect(partial(self._offset, 4*i+3))
+            form.addRow(axis, offset)
+
+    def _offset(self, index, value):
+        cell = self.window.project.cell
+        matrix = list(cell.tcp_matrix)
+        matrix[index] = value
+        cell.tcp_matrix = tuple(matrix)
+        self.window.geometry_changed()
+
+    def _weld(self, w):
+        win = self.window
+        report = win.reports.get(w.id)
+        if report and report.conflicts:
+            self.status = badge("碰撞  COLLISION", "#bc2439", "#ffe6e9")
+        elif report:
+            self.status = badge("安全  CLEAR", "#097450", "#dcf8eb")
+        else:
+            self.status = badge("待检测", "#3a6d9e", "#e9f2ff")
+        self._row(label(f"{w.name}  /  焊缝", "title"), self.status)
+        self.column.addWidget(label(f"长度  {w.length:.2f} mm    ·    坡口角  {w.points[0].groove_angle_deg:.1f}°"))
+        form = self._form("标识与分组")
+        self._text(form, "名称", w, "name")
+        self._text(form, "组别", w, "group")
+        form = self._form("焊枪姿态")
+        self._number(form, "工作角", w, "work_angle_deg", 0, 90, " °", True)
+        self._number(form, "行走角", w, "travel_angle_deg", -85, 85, " °", True)
+        self._row(button("翻转方向", win.flip, glyph="flip"),
+                  button("删除", win.remove_weld, "danger", "trash"))
+        form = self._form("命名设置")
+        for k, title in LABELS.items():
+            combo = QComboBox()
+            combo.addItems(win.project.names(k))
+            combo.setCurrentText(w.settings[k])
+            combo.currentTextChanged.connect(partial(self._bind, w, k))
+            form.addRow(title, combo)
+            self.fields[k] = combo
+        self.column.addWidget(button("重新检测碰撞" if report else "运行碰撞检测", win.run_check, "primary"))
+
+    def _bind(self, w, k, name):
+        w.settings[k] = name
+        self.window.modified()
+
+    def _part(self, p):
+        win = self.window
+        geo = win.geometry[p.id]
+        self.column.addWidget(label("CAD 部件", "title"))
+        self.column.addWidget(label(f"{len(geo.solids)} 实体    {len(geo.faces)} 面    {len(geo.edges)} 边"))
+        check = QCheckBox("显示部件")
+        check.setChecked(p.visible)
+        check.toggled.connect(lambda state: win.visible(p, state))
+        self.column.addWidget(check)
+        matrix = np.reshape(p.matrix, (4, 4))
+        xyz = matrix[:3, 3]
+        angles = Rotation.from_matrix(matrix[:3, :3]).as_euler("xyz", degrees=True)
+        form = self._form("世界坐标位姿")
+        boxes = []
+        for i, value in enumerate([*xyz, *angles]):
+            box = number(value, -1e6, 1e6, " mm" if i < 3 else " °", 4)
+            boxes.append(box)
+            form.addRow(("X", "Y", "Z", "Rx", "Ry", "Rz")[i], box)
+
+        def apply():
+            values = [box.value() for box in boxes]
+            m = np.eye(4)
+            m[:3, 3] = values[:3]
+            m[:3, :3] = Rotation.from_euler("xyz", values[3:], degrees=True).as_matrix()
+            move_part(win.project, p, tuple(m.ravel().tolist()))
+            win.geometry_changed(reset=True)
+
+        self.column.addWidget(button("应用变换", apply, "primary"))
+        self.column.addWidget(label("关联焊缝同步移动，CSV 焊缝保持世界坐标。"))
+
+    def _setting(self, s, kind):
+        win = self.window
+        self.column.addWidget(label(LABELS[kind], "title"))
+        self.column.addWidget(button("＋  新建命名设置", lambda: win.new_setting(kind)))
+        if s is None:
+            return
+        self.column.addWidget(label(s.name, "title"))
+        if kind == "weld_process":
+            form = self._form("焊接参数")
+            for title, field, suffix in [("电压", "voltage_v", " V"), ("电流", "current_a", " A"),
+                                         ("焊速", "speed_mm_s", " mm/s"), ("起弧", "arc_start_s", " s"),
+                                         ("收弧", "arc_end_s", " s")]:
+                self._number(form, title, s, field, .01 if field == "speed_mm_s" else 0, 1e6, suffix)
+            weave = QCheckBox("启用摆动")
+            weave.setChecked(s.weave)
+            weave.toggled.connect(lambda yes: (setattr(s, "weave", yes), win.modified()))
+            self.column.addWidget(weave)
+            self.fields["weave"] = weave
+        if s.name != DEFAULT:
+            self._row(button("重命名", lambda: win.new_setting(kind, s)),
+                      button("删除并回退默认", lambda: win.drop_setting(s), "danger"))
+
+
+def edit_setting(project, kind, parent, existing=None, name=None):
+    if name is None:
+        name, ok = QInputDialog.getText(parent, LABELS[kind], "设置名称", text=existing.name if existing else "")
+        if not ok:
+            return
+    name = name.strip()
+    if not name or len(name) > 256:
+        raise WeldError("ERR_SETTING", "名称应为 1–256 个字符")
+    if existing:
+        project.change_setting(existing, name)
+        return existing
+    if name in project.names(kind):
+        raise WeldError("ERR_SETTING", "名称重复")
+    setting = WeldProcess(name, kind)
+    project.settings.append(setting)
+    return setting

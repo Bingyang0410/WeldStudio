@@ -1,0 +1,225 @@
+"""VTK workpiece scene and a synchronized depth-independent inspection layer."""
+import numpy as np
+import pyvista as pv
+from pyvistaqt import QtInteractor
+from PySide6.QtCore import Signal, Qt
+from vtkmodules.vtkRenderingCore import vtkRenderer, vtkActor, vtkPolyDataMapper, vtkCellPicker
+
+from weldstudio.collision.torch import envelopes, pose, stations, work_frame
+
+RED, GREEN, BLUE, GOLD = "#ef3545", "#05ad79", "#0063dc", "#eb8a08"
+
+
+def poly(mesh):
+    cells = np.column_stack([np.full(len(mesh.faces), 3), mesh.faces])
+    return pv.PolyData(np.array(mesh.vertices), cells)
+
+
+def line(points):
+    data = pv.PolyData()
+    data.points = np.asarray(points, dtype=float)
+    data.lines = np.r_[len(points), np.arange(len(points))]
+    return data
+
+
+def edge_data(geo, matrix):
+    """One polyline cell per topological edge; IDs survive rendering."""
+    pts, ids, cells, size = [], [], [], 0
+    for i, edge in geo.edges.items():
+        n = len(edge.points)
+        pts.append(edge.points)
+        cells.extend([n, *range(size, size+n)])
+        ids.append(i)
+        size += n
+    data = pv.PolyData()
+    data.points = np.vstack(pts) @ matrix[:3, :3].T + matrix[:3, 3]
+    data.lines = np.array(cells)
+    data.cell_data["edge_id"] = np.asarray(ids)
+    return data
+
+
+class Viewport(QtInteractor):
+    picked = Signal(str, str, int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent=parent, auto_update=False, multi_samples=4)
+        self.setMinimumSize(360, 300)
+        self.set_background("#c6d4e4", top="#f4f7fb")
+        self.ren_win.SetNumberOfLayers(max(3, self.ren_win.GetNumberOfLayers()))
+        self.overlay = vtkRenderer()
+        self.overlay.SetLayer(1)
+        self.overlay.InteractiveOff()
+        self.overlay.SetActiveCamera(self.renderer.GetActiveCamera())
+        self.ren_win.AddRenderer(self.overlay)
+        self.add_axes(line_width=3, viewport=(0, 0, .14, .19))
+        self.camera.parallel_projection = True
+        self.pick_mode = "edge"
+        self.selection = None
+        self.press = None
+        self.show_torch = True
+        self.show_paths = True
+        self.parts = {}
+        self.tools = []
+        self.focus = np.zeros(3)
+        self.span = 300.
+
+    def mousePressEvent(self, event):
+        self.press = event.position() if event.button() == Qt.LeftButton else None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if self.press is not None and (event.position()-self.press).manhattanLength() < 4:
+            s = self.devicePixelRatioF()
+            self.pick_at(round(event.position().x()*s), round((self.height()-event.position().y())*s)-1)
+        self.press = None
+
+    def pick_at(self, x, y):
+        picker = vtkCellPicker()
+        picker.PickFromListOn()
+        picker.SetTolerance(.0005)
+        for surface, _, _ in self.parts.values():
+            picker.AddPickList(surface)
+        if not picker.Pick(x, y, 0, self.renderer):
+            self.selection = None
+            return
+        for pid, (surface, data, edges) in self.parts.items():
+            if surface != picker.GetActor():
+                continue
+            fid = int(data.cell_data["face_id"][picker.GetCellId()])
+            if self.pick_mode == "edge":
+                # Distance to the actual B-Rep boundary on the visible picked face.
+                target = np.asarray(picker.GetPickPosition())
+                best = (float("inf"), None)
+                face = self.geometry[pid].faces.get(fid)
+                indexes = self.edge_cells[pid]
+                for eid in (face.edge_ids if face else self.triangle_edges[pid][fid-1]):
+                    pts = np.asarray(edges.get_cell(indexes[eid]).points)
+                    a, d = pts[:-1], np.diff(pts, axis=0)
+                    weight = np.sum((target-a)*d, axis=1)/np.maximum(np.sum(d*d, axis=1), 1e-14)
+                    distance = np.linalg.norm(a+d*np.clip(weight[:, None], 0, 1)-target, axis=1)
+                    best = min(best, (distance.min(), eid))
+                if best[0] > self.camera.parallel_scale*32/max(self.height(), 1):
+                    return
+                fid = int(best[1])
+            self.selection = (pid, self.pick_mode, fid)
+            self.picked.emit(*self.selection)
+            return
+
+    def orient(self, view="iso"):
+        direction, up = {"iso": ((.88, -1.18, 2.58), (0, 0, 1)),
+                         "top": ((0, 0, 1), (0, 1, 0)),
+                         "front": ((0, -1, 0), (0, 0, 1)),
+                         "end": ((1, 0, 0), (0, 0, 1))}[view]
+        self.camera_position = (self.focus+self.span*np.array(direction)*3, self.focus, up)
+        self.camera.parallel_projection = True
+        self.camera.parallel_scale = self.span*max(.605, .69*self.height()/max(1, self.width()))
+        self.renderer.ResetCameraClippingRange()
+        self.render()
+
+    def _annotation(self, data, color, opacity=1.):
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(data)
+        mapper.ScalarVisibilityOff()
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(*pv.Color(color).float_rgb)
+        actor.GetProperty().SetOpacity(opacity)
+        actor.GetProperty().LightingOff()
+        actor.PickableOff()
+        self.overlay.AddActor(actor)
+
+    def _path(self, weld, report, active):
+        radius = self.span*(.005 if active else .0038)
+        coords = np.array([p.xyz for p in weld.points])
+        base = GREEN if report else (BLUE if active else "#009fbd")
+        self._annotation(line(coords).tube(radius=radius, n_sides=12), base)
+        if report:
+            for a, b in zip(report.samples, report.samples[1:]):
+                if (a.hits or b.hits) and a.xyz != b.xyz:
+                    self._annotation(line([a.xyz, b.xyz]).tube(radius=radius*1.3), RED)
+        for i in [0, -1]:
+            self._annotation(pv.Sphere(radius=radius*1.65, center=coords[i]), base)
+        t = np.diff(coords, axis=0)
+        i = np.argmax(np.linalg.norm(t, axis=1))
+        length = min(np.linalg.norm(t[i])*.28, self.span*.096)
+        self._annotation(pv.Arrow(start=coords[i]+t[i]*(.76 if active else .10), direction=t[i],
+                                  tip_length=.56, tip_radius=.20, shaft_radius=.058, scale=length), base)
+
+    def _preview(self, project, weld, report, selected_index):
+        if report:
+            sample = report.samples[selected_index] if selected_index is not None else (
+                report.conflicts[len(report.conflicts)//2] if report.conflicts
+                else report.samples[len(report.samples)//2])
+            matrix = np.reshape(sample.matrix, (4, 4))
+            color = RED if sample.hits else GREEN
+        else:
+            points = list(stations(weld, max(weld.length/10, .1)))
+            _, xyz, tangent = points[len(points)//2]
+            matrix = pose(project.cell, weld, xyz, tangent, work_frame(project, weld))
+            color = "#275580"
+        for i, shape in enumerate(envelopes(project.cell).values()):
+            data = poly(shape.apply_transform(matrix))
+            self.tools.append(self.add_mesh(data, color=color if report or i != 1 else "#7890ac",
+                                            smooth_shading=True, split_sharp_edges=True,
+                                            specular=.34, ambient=.32, pickable=False, render=False))
+        self.add_mesh(line([matrix[:3, 3], matrix[:3, 3]+matrix[:3, 2]*project.cell.stickout_clearance_mm]),
+                      line_width=3, color="#d6903b", render=False, pickable=False)
+
+    def draw(self, project, geometry, active=None, reports=None, sample=None, reset=False):
+        self.renderer.clear_actors()
+        self.overlay.RemoveAllViewProps()
+        self.parts.clear()
+        self.tools.clear()
+        self.edge_cells, self.triangle_edges = {}, {}
+        self.geometry = geometry
+        bounds = []
+        for p in project.parts:
+            if not p.visible:
+                continue
+            geo = geometry[p.id]
+            data = poly(geo.world_mesh(p))
+            bounds.extend((data.points.min(0), data.points.max(0)))
+            data.cell_data["face_id"] = geo.face_ids
+            actor = self.add_mesh(data, color="#95abc1", ambient=.37, diffuse=.68, specular=.15,
+                                  pickable=True, render=False, reset_camera=False)
+            edges = None
+            if geo.edges:
+                edges = edge_data(geo, np.reshape(p.matrix, (4, 4)))
+                self.edge_cells[p.id] = {key: i for i, key in enumerate(geo.edges)}
+                if geo.shape is None:
+                    self.triangle_edges[p.id] = geo.mesh.edges_unique_inverse.reshape(-1, 3)+1
+                self.add_mesh(edges, color="#354d68", line_width=1.4, pickable=False,
+                              opacity=.84 if geo.shape is not None else .18, render=False)
+            self.parts[p.id] = actor, data, edges
+
+        for w in project.welds:
+            bounds.extend(p.xyz for p in w.points)
+        if bounds:
+            lo, hi = np.min(bounds, axis=0), np.max(bounds, axis=0)
+            self.focus = (lo+hi)/2
+            self.span = max(1., max(hi-lo))
+            grid = pv.Plane(center=(*self.focus[:2], lo[2]-self.span*.055), i_size=self.span*2.5,
+                            j_size=self.span*2.5, i_resolution=30, j_resolution=30)
+            self.add_mesh(grid, style="wireframe", color="#7992ad", opacity=.23, lighting=False,
+                          pickable=False, render=False)
+        if self.selection and self.selection[0] in self.parts:
+            pid, kind, key = self.selection
+            _, data, edges = self.parts[pid]
+            if kind == "face":
+                face = data.extract_cells(np.flatnonzero(geometry[pid].face_ids == key))
+                self._annotation(face.extract_surface(algorithm="dataset_surface"), GOLD, .56)
+            else:
+                pts = edges.get_cell(self.edge_cells[pid][key]).points
+                self._annotation(line(pts).tube(radius=self.span*.0065), GOLD)
+        reports = reports or {}
+        for w in project.welds:
+            if self.show_paths:
+                self._path(w, reports.get(w.id), w is active)
+            if self.show_torch and w is active:
+                self._preview(project, w, reports.get(w.id), sample)
+        if reset:
+            self.orient()
+        else:
+            self.renderer.ResetCameraClippingRange()
+            self.render()

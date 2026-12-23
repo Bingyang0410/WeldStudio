@@ -1,0 +1,5 @@
+﻿Weld,X,Y,Z,Direction X,Direction Y,Direction Z,Groove Angle,Process Settings Name,Calibration Settings Name,Manipulator Positioner Settings Name,Workpiece Positioner Settings Name
+W001,-150.0,-5.0,0.0,1.0,0.0,0.0,90.0,默认,默认,默认,默认
+W001,150.0,-5.0,0.0,1.0,0.0,0.0,90.0,默认,默认,默认,默认
+W002,-150.0,5.0,0.0,1.0,0.0,0.0,90.0,默认,默认,默认,默认
+W002,150.0,5.0,0.0,1.0,0.0,0.0,90.0,默认,默认,默认,默认
