@@ -1,31 +1,9 @@
 """ASCII TP listing for offline review. No TP compilation or device protocols."""
-from datetime import datetime, timezone
 from math import floor
 
 from weldstudio.core.models import WeldError
-from .common import draft_lines, identifier, result
-
-
-def _date(value):
-    if value is None:
-        value = datetime(2000, 1, 1)  # deterministic offline listing stamp
-    if isinstance(value, str):
-        try:
-            value = datetime.fromisoformat(value)
-        except ValueError as exc:
-            raise WeldError("ERR_EXPORT_OPTION", "timestamp 应为 ISO 日期时间") from exc
-    if not isinstance(value, datetime):
-        raise WeldError("ERR_EXPORT_OPTION", "timestamp 应为 datetime 或 ISO 日期时间")
-    if value.tzinfo:
-        value = value.astimezone(timezone.utc)
-    return value.strftime("DATE %y-%m-%d  TIME %H:%M:%S")
-
-
-def _number(v):
-    n = f"{v:.6f}".rstrip("0").rstrip(".")
-    if v != 0 and float(n) == 0:
-        raise WeldError("ERR_EXPORT_OPTION", "数值超出输出精度")
-    return n
+from .common import (draft_lines, external_values, identifier, number as _number,
+                     process_numbers, result, timestamp_utc)
 
 
 def _joint_fields(values, units):
@@ -46,7 +24,7 @@ def _position(ir, point, mode):
     lines = [f"P[{point.index}]{{", "   GP1:"]
     lines.extend("    "+s+("," if i < len(fields)-1 else "") for i, s in enumerate(fields))
     if ir.external_units:
-        values = [v for key in ir.external_units for v in point.positioner_joints[key]]
+        values = external_values(ir, point)
         units = [u for group in ir.external_units.values() for u in group]
         fields = _joint_fields(values, units)
         lines.extend(["   GP2:", "    UF : 0, UT : 0,"])
@@ -105,10 +83,8 @@ class FanucLS:
         if ir.dof != 6 or ir.joint_units != ("deg",)*6 or sum(map(len, ir.external_units.values())) > 9:
             raise WeldError("ERR_EXPORT_OPTION", "首发 LS 支持六旋转轴和最多九个 GP2 外轴")
         name = identifier(ir.program_name, 8)
-        date = _date(timestamp)
-        schedules = {}
-        for w in ir.weld_summaries:
-            schedules.setdefault(w.process, len(schedules)+1)
+        date = timestamp_utc(timestamp).strftime("DATE %y-%m-%d  TIME %H:%M:%S")
+        schedules = process_numbers(ir)
         instructions = list(_instructions(ir, schedules))
         group = "1,1,*,*,*" if ir.external_units else "1,*,*,*,*"
         title = "UNSAFE DRAFT" if ir.unsafe else "WeldStudio simulation"

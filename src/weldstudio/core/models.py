@@ -158,6 +158,13 @@ class PositionerAxis:
     axis_matrix: tuple[float, ...] = IDENTITY
     limit: tuple[float, float] = (-180., 180.)  # degrees for rotary, mm for linear
     home: float = 0.
+    soft_limit: tuple[float, float] | None = None
+
+    @property
+    def operating_limit(self):
+        if self.soft_limit is None:
+            return self.limit
+        return max(self.limit[0], self.soft_limit[0]), min(self.limit[1], self.soft_limit[1])
 
 
 @dataclass
@@ -167,6 +174,7 @@ class Positioner:
     parent: str | None = None  # robot base ID or world
     axes: list[PositionerAxis] = field(default_factory=list)
     id: str = field(default_factory=uid)
+    name: str | None = None
 
 
 @dataclass

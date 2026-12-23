@@ -210,16 +210,16 @@ def test_nonzero_positioner_and_weld_only_fields():
 
 
 @pytest.mark.parametrize("plugin,suffix,tokens", [
-    ("abb_rapid", ".mod", ("MODULE ", "robtarget", "jointtarget", "PROC main()", "MoveJ", "MoveL",
+    ("abb_rapid", ".mod", ("MODULE ", "robtarget", "jointtarget", "PROC main()", "MoveAbsJ", "MoveL",
                            "ArcLStart", "ArcLEnd", "ENDPROC", "ENDMODULE")),
     ("yaskawa_inform", ".jbi", ("/JOB", "//NAME", "//POS", "//INST", "NOP", "MOVJ", "MOVL",
                                  "ARCON", "ARCOF", "END")),
 ])
-def test_skeletons_not_complete(clear, plugin, suffix, tokens):
+def test_complete_offline_formats(clear, plugin, suffix, tokens):
     result = export_program(plugin, *clear)
-    assert not result.is_complete and result.filename.endswith(suffix)
-    assert "SKELETON / NOT FOR PRODUCTION" in result.text
-    assert any("骨架" in message for message in result.warnings)
+    assert result.is_complete and result.filename.endswith(suffix)
+    assert "SKELETON" not in result.text and "DO NOT RUN" in result.text
+    assert any("严禁直接上机" in message for message in result.warnings)
     assert all(t in result.text for t in tokens)
 
 
@@ -315,9 +315,9 @@ def test_ui_nonblocking_exports_and_refusals(qtbot, tmp_path, monkeypatch):
     assert w.tabs.currentIndex() == 0
     chooser = ProgramOptions(w)
     assert chooser.plugins.currentData() == "fanuc_ls"
-    assert "骨架" in chooser.plugins.itemText(1) and "骨架" in chooser.plugins.itemText(2)
+    assert all("骨架" not in chooser.plugins.itemText(i) for i in (1, 2))
     chooser.plugins.setCurrentIndex(1)
-    assert not chooser.mode.isEnabled()
+    assert chooser.mode.isEnabled() and "ROBTARGET" in chooser.mode.currentText()
     monkeypatch.setattr(ProgramOptions, "exec", lambda self: 1)
     menu_file = tmp_path/"menu.ls"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(menu_file), ""))

@@ -110,6 +110,11 @@ class Obstacle:
         if candidates:
             tri = vertices[mesh.faces]
             lower, upper = tri.min(1), tri.max(1)
+            # Industrial links can have tens of thousands of triangles. Narrow
+            # the other side of the same AABB test before forming pair batches.
+            if len(tri) > 256:
+                mask = ((lower <= self.bounds[1]+1e-7) & (upper >= self.bounds[0]-1e-7)).all(1)
+                tri, lower, upper = tri[mask], lower[mask], upper[mask]
             for start in range(0, len(candidates), 128):
                 other = self.mesh.triangles[candidates[start:start+128]]
                 i, j = np.where(((lower[:, None] <= other.max(1)+1e-7) &

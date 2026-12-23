@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -16,11 +17,15 @@ from weldstudio.cad.importer import import_assembly, import_part, read_geometry
 from weldstudio.correction import apply_correction
 from weldstudio.correction.common import parameters
 from weldstudio.collision.checker import check_project
-from weldstudio.core.models import Project, WeldError
+from weldstudio.core.assets import MAX_COMPONENT_BYTES
+from weldstudio.core.models import DEFAULT, PassSpec, Project, WeldError
+from weldstudio.core.schema import validate_pass
 from weldstudio.core.project_io import save_project, load_project
+from weldstudio.robot.mount import component_station, replace_arm, torch_mount
 from weldstudio.welds.creator import from_edge
 from weldstudio.welds.csv_io import read_csv, write_csv
 from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
+from weldstudio.welds.editor import split_weld, trim_weld, join_welds
 from . import export_dialog
 from .style import icon, STYLE
 from .viewport import Viewport
@@ -116,20 +121,29 @@ class MainWindow(QMainWindow):
         action(work, "advanced", "识别曲面/跨件焊缝", "auto", self.detect_advanced_seams, "Shift+F6", False)
         action(work, "create", "从选中边创建", "seam", self.create_selected, "Ctrl+Return", False)
         action(work, "flip", "翻转方向", "flip", self.flip, None, False)
+        from .weld_dialog import edit_weld
+        for key, title in (("split", "拆分 (Split)"), ("trim", "端剪 (Trim)"), ("join", "合并 (Join)")):
+            action(work, key, title+"…", "seam", partial(edit_weld, self, key), toolbar=False)
         action(work, "delete", "删除焊缝", "trash", self.remove_weld, None, False)
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
         robot.addAction(lib_action)
+        action(robot, "cell_builder", "工作站搭建与配置…", "settings", self.cell_builder_dialog, toolbar=False)
         robot.addSeparator()
         for key, title, fn in (
-            ("export_robot", "导出机器人程序 (.ls / 骨架)…", export_dialog.program_dialog),
+            ("export_robot", "导出机器人程序 (.ls / .mod / .jbi)…", export_dialog.program_dialog),
             ("export_report", "导出工艺报表 (.md / .json / .csv)…", export_dialog.report_dialog),
         ):
             a = action(file, key, title, "csv", partial(fn, self), toolbar=False)
             robot.addAction(a)
         robot.addSeparator()
         action(robot, "add_arm", "向当前工程添加 weld6_demo", "robot", self.add_arm, toolbar=False)
+        action(robot, "load_component", "从文件加载机器人 (.hecz/.hemz)…", "robot",
+               self.robot_file_dialog, toolbar=False)
+        action(robot, "promote_arm", "设为当前工作站机器人并挂载焊枪", "robot",
+               lambda: self.promote_part_to_workstation_robot(self.hecz_preview.part), toolbar=False)
+        action(robot, "switch_demo", "切换回 weld6_demo", "robot", self.switch_to_demo_arm, toolbar=False)
         action(robot, "generate_one", "仅为选中焊缝生成轨迹", "path",
                lambda: self.station.generate([self.active()] if self.active() else []), toolbar=False)
         action(robot, "generate", "生成轨迹", "path", lambda: self.station.generate())
@@ -270,9 +284,9 @@ class MainWindow(QMainWindow):
                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
         return answer == QMessageBox.Discard or (answer == QMessageBox.Save and bool(self.guard(self.save)))
 
-    def set_project(self, project, path=None):
+    def set_project(self, project, path=None, *, prepared_kin=None):
         geometry = {p.id: read_geometry(p) for p in project.parts}
-        kin = load_arm(project)
+        kin = prepared_kin if prepared_kin is not None else load_arm(project)
         self.hecz_preview.select(None)
         self.station.clear()
         self.correction = self.correction_weld_ids = None
@@ -302,21 +316,60 @@ class MainWindow(QMainWindow):
             self.log("已载入六轴工作站。按 F8 规划，工作角 45° 可复现干涉，68° 可避开挡板。")
 
     def add_arm(self):
-        from weldstudio.core.models import IDENTITY
         if self.project.robots:
             raise WeldError("ERR_PROGRAM", "工程已包含机器人")
+        self.switch_to_demo_arm()
+
+    def switch_to_demo_arm(self):
+        from weldstudio.core.models import IDENTITY
         template = load_project(EXAMPLES/"demo_mvp2_cell.weldproj")
-        if any(k in self.project.assets and self.project.assets[k] != v for k, v in template.assets.items()):
-            raise WeldError("ERR_ASSET_PATH", "现有资产与示例机器人同名")
-        self.project.robots.append(template.robots[0])
-        self.project.assets.update(template.assets)
         cell = self.project.cell
-        if tuple(cell.tcp_matrix) == IDENTITY:
-            cell.tcp_matrix = (1., 0., 0., -.09*cell.length_mm, 0., -1., 0., 0.,
-                               0., 0., -1., cell.length_mm+cell.stickout_clearance_mm, 0., 0., 0., 1.)
-        self.set_project(self.project, self.path)
+        tcp = torch_mount(cell) if self.project.robots or tuple(cell.tcp_matrix) == IDENTITY else cell.tcp_matrix
+        project = replace_arm(self.project, template.robots[0], template.assets, tcp)
+        self.set_project(project, self.path)
         self.modified()
-        self.log("已添加 weld6_demo 和法兰标定。请核对基座及 TCP 后生成轨迹。")
+        self.log("已装配 weld6_demo。请核对基座及 TCP 后重新生成轨迹。")
+
+    def cell_builder_dialog(self):
+        from .cell_builder import CellBuilderDialog
+        CellBuilderDialog(self).exec()
+
+    def robot_file_dialog(self):
+        path = QFileDialog.getOpenFileName(self, "加载工作站机器人", "", "机器人 (*.hecz *.hemz)")[0]
+        if path:
+            self.set_workstation_robot_from_hecz(path)
+
+    def set_workstation_robot_from_hecz(self, path, *, base_matrix=None, tcp_matrix=None):
+        with Path(path).open("rb") as stream:
+            data = stream.read(MAX_COMPONENT_BYTES+1)
+        if len(data) > MAX_COMPONENT_BYTES:
+            raise WeldError("ERR_PACKAGE", "机器人组件压缩包过大")
+        # An already selected preview of these same bytes must not become a
+        # second, stationary copy of the arm in its own collision scene.
+        selected = self.hecz_preview.part
+        if selected and selected.data == data:
+            return self.promote_part_to_workstation_robot(
+                selected, base_matrix=base_matrix, tcp_matrix=tcp_matrix)
+        return self._mount_component(path, data, base_matrix=base_matrix, tcp_matrix=tcp_matrix)
+
+    def promote_part_to_workstation_robot(self, part, *, base_matrix=None, tcp_matrix=None):
+        if part is None or not any(p is part for p in self.project.parts):
+            raise WeldError("ERR_REFERENCE", "请先选择机器人部件")
+        return self._mount_component(part.name, part.data, part=part, info=self.geometry[part.id].kinematics,
+                                     base_matrix=base_matrix, tcp_matrix=tcp_matrix)
+
+    def _mount_component(self, path, data, **options):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            project, kin = component_station(self.project, path, data, **options)
+            self.set_project(project, self.path, prepared_kin=kin)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.modified()
+        xyz = " / ".join(f"{x:.1f}" for x in kin.model.base_matrix[3:12:4])
+        self.log(f"工作站已装配 {kin.model.name} 和焊枪    ·    基座 XYZ {xyz} mm。"
+                 "请核对基座、Home 与法兰 TCP，按 F8 重新生成并检查轨迹。")
+        return kin
 
     def open_dialog(self):
         path = QFileDialog.getOpenFileName(self, "打开工程", "", "WeldStudio (*.weldproj)")[0]
@@ -572,6 +625,51 @@ class MainWindow(QMainWindow):
             self.select("cell", None)
         self.stage(3)
 
+    def _edited_welds(self, originals, replacements):
+        ids = {w.id for w in originals}
+        others = [w for w in self.project.welds if w.id not in ids]
+        names = {w.name for w in others}
+        for weld in replacements:
+            if weld.name in names:
+                raise WeldError("ERR_WELD_EDIT", "焊缝名称重复，请先修改名称")
+            names.add(weld.name)
+        index = next(i for i, w in enumerate(self.project.welds) if w.id in ids)
+        others[index:index] = replacements
+        self.project.welds[:] = others
+        self.project.programs[:] = [p for p in self.project.programs if not any(
+            s.weld_id in ids for s in p.segments)]
+        if ids.intersection(self.correction_weld_ids or ()):
+            self.correction = self.correction_weld_ids = None
+            self.log("目标焊缝已替换，已清除局部纠偏。")
+        self.modified()
+        self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+        self.select("weld", replacements[0])
+        self.log("更新焊缝    "+"    /    ".join(f"{w.name}   {w.length:.3f} mm" for w in replacements))
+
+    def split_selected_weld(self, distance_mm=None, *, fraction=None, names=None):
+        weld = self.active()
+        pair = split_weld(weld, distance_mm, fraction=fraction, names=names)
+        self._edited_welds([weld], pair)
+        return pair
+
+    def trim_selected_weld(self, start_mm=0., end_mm=0.):
+        weld = self.active()
+        trimmed = trim_weld(weld, start_mm, end_mm)
+        self._edited_welds([weld], [trimmed])
+        return trimmed
+
+    def join_selected_welds(self, second, *, max_gap_mm=5., max_angle_deg=35., name=None):
+        weld = self.active()
+        if isinstance(second, str):
+            second = next((s for s in self.project.welds if s.id == second or s.name == second), None)
+        if not any(second is s for s in self.project.welds):
+            raise WeldError("ERR_WELD_EDIT", "请选择同一工程的另一条焊缝")
+        joined = join_welds(weld, second, max_gap_mm=max_gap_mm, max_angle_deg=max_angle_deg, name=name)
+        self._edited_welds([weld, second], [joined])
+        return joined
+
     def flip(self):
         if self.active():
             self.active().flip()
@@ -596,6 +694,26 @@ class MainWindow(QMainWindow):
             self.first_weld()
             self.log("已删除所选焊缝")
 
+    def set_process_passes(self, setting, passes):
+        if not any(s is setting and s.kind == "weld_process" for s in self.project.settings):
+            raise WeldError("ERR_SETTING", "请选择当前工程的焊接工艺")
+        specs = tuple(passes)
+        bound = [w for w in self.project.welds if w.settings["weld_process"] == setting.name]
+        for spec in specs:
+            if not isinstance(spec, PassSpec):
+                raise WeldError("ERR_SCHEMA", "需要 PassSpec 道次")
+            for target in bound or [self.project.cell]:
+                validate_pass(asdict(spec), target.work_angle_deg, target.travel_angle_deg)
+        if specs != setting.passes:
+            setting.passes = specs
+            self.modified()
+            self.station.sync_process(bound, passes_changed=True)
+            editor = self.properties.pass_editor
+            if editor and editor.setting is setting:
+                editor.refresh(max(0, editor.table.currentRow()))
+            self.log(f"{setting.name}    ·    {len(specs) or 1} 道焊    ·    {len(bound)} 条关联焊缝")
+        return specs
+
     def new_setting(self, kind, existing=None, name=None):
         s = self.guard(lambda: edit_setting(self.project, kind, self, existing, name))
         if s:
@@ -605,10 +723,16 @@ class MainWindow(QMainWindow):
             self.select("setting", s)
 
     def drop_setting(self, s):
+        affected = [w for w in self.project.welds if w.settings[s.kind] == s.name]
+        if s.kind == "weld_process":
+            default = next(p for p in self.project.settings if p.kind == s.kind and p.name == DEFAULT)
+            for weld in affected:
+                for spec in default.passes:
+                    validate_pass(asdict(spec), weld.work_angle_deg, weld.travel_angle_deg)
         self.project.change_setting(s)
         self.modified()
         if s.kind == "weld_process":
-            self.station.sync_process(self.project.welds)
+            self.station.sync_process(affected, passes_changed=True)
         self.select("library", s.kind)
 
     def visible(self, p, state):
@@ -640,6 +764,10 @@ class MainWindow(QMainWindow):
 
     def draw(self, reset=False):
         preview = self.hecz_preview if self.hecz_preview.part else None
+        for key in ("split", "trim", "join"):
+            self.actions_by_key[key].setEnabled(bool(self.active()) and (key != "join" or len(self.project.welds) > 1))
+        self.actions_by_key["promote_arm"].setEnabled(bool(preview))
+        self.actions_by_key["switch_demo"].setEnabled(bool(self.station.kin))
         self.cad_legend.setVisible(not preview)
         self.motion_legend.setVisible(bool(preview))
         if self.station.kin and not preview:
@@ -730,7 +858,7 @@ class MainWindow(QMainWindow):
             station = node(self.tree, "机器人工作站", "robot")
             node(station, self.station.kin.model.name, "robot", ("cell", None))
             for pos in self.project.positioners:
-                node(station, f"{pos.id}   ·   {pos.kind}", "flip", ("cell", None))
+                node(station, f"{pos.id}   ·   {pos.name or pos.kind}", "flip", ("cell", None))
             for fixture in self.project.fixtures:
                 node(station, fixture.name, "cube", ("cell", None))
             program = self.station.program
@@ -738,7 +866,8 @@ class MainWindow(QMainWindow):
             root = node(self.tree, f"轨迹程序   ·   {len(segments)}", "path")
             names = {w.id: w.name for w in self.project.welds}
             for i, s in enumerate(segments):
-                node(root, f"{i+1:02}   {PHASE[s.phase]}   {names.get(s.weld_id, '')}",
+                prefix = f"道 {s.pass_index+1}   " if s.pass_index is not None else ""
+                node(root, f"{i+1:02}   {prefix}{PHASE[s.phase]}   {names.get(s.weld_id, '')}",
                      "play", ("segment", i))
         library = node(self.tree, "命名设置库", "settings")
         for k, name in LABELS.items():

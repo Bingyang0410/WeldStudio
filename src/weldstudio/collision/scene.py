@@ -75,7 +75,7 @@ def _positioner_pose(pos, parent, values):
 def declared_contacts(project, kin):
     """Materialize named exemptions. check_world never infers exemptions by proximity."""
     pairs = {_pair("link:"+j.parent, "link:"+j.child) for j in kin.joints}
-    pairs.add(_pair("link:tool_flange", "torch:枪体"))
+    pairs.add(_pair("link:"+kin.flange_mount_link, "torch:枪体"))
     pairs.update(_pair("torch:"+x, "torch:"+y) for x, y in combinations(("喷嘴", "鹅颈", "枪体"), 2))
     pairs.update(_pair("fixture:"+f.id, "part:"+pid) for f in project.fixtures for pid in f.holds)
     return frozenset(pairs)
@@ -86,6 +86,18 @@ def _configuration(project, robot):
     parts = [(p.id, p.name, p.format, p.matrix, p.data) for p in project.parts]
     return (robot, project.robots, project.cell, parts, project.fixtures,
             project.positioners, project.assets)
+
+
+def _indexed_surface(mesh):
+    """Join only identical CAD seam vertices within one material group.
+
+    Retain every triangle and its winding. Never edit the render mesh or
+    connect separate submeshes just because their surfaces touch.
+    """
+    vertices, inverse = np.unique(np.asarray(mesh.vertices), axis=0, return_inverse=True)
+    if len(vertices) == len(mesh.vertices):
+        return mesh
+    return trimesh.Trimesh(vertices, inverse.ravel()[mesh.faces], process=False)
 
 
 class StaticScene:
@@ -124,6 +136,11 @@ class StaticScene:
 
         for link in kin.links:
             meshes = kin.collision_meshes[link]
+            if kin.flange_mount_link != "tool_flange":
+                if link == "tool_flange" and not meshes:
+                    # Virtual frame only. Its physical face is in the last wrist mesh.
+                    continue
+                meshes = tuple(_indexed_surface(m) for m in meshes)
             if not meshes:
                 self.missing_links.append(link)
                 continue
@@ -175,9 +192,9 @@ class StaticScene:
                 values = supplied[uid]
                 frame = _positioner_pose(pos, self.parents[pos.parent], values)
                 for index, (value, axis) in enumerate(zip(values, pos.axes)):
-                    if not axis.limit[0] <= value <= axis.limit[1]:
+                    if not axis.operating_limit[0] <= value <= axis.operating_limit[1]:
                         diagnostics.append(Diagnostic(PE_JOINT_LIMIT, dict(
-                            joint=f"{uid}/{index}", q=float(value), limit=list(axis.limit))))
+                            joint=f"{uid}/{index}", q=float(value), limit=list(axis.operating_limit))))
                 deltas[uid] = frame @ np.linalg.inv(home)
             else:
                 frame, deltas[uid] = home, np.eye(4)

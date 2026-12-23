@@ -7,7 +7,7 @@ from time import perf_counter
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 
 from weldstudio.correction import apply_correction
-from weldstudio.robot.urdf_loader import load_urdf
+from weldstudio.robot import load_robot
 from weldstudio.trajectory.optimize import optimize_torch_angles
 from weldstudio.trajectory.plan import plan_program
 
@@ -40,7 +40,7 @@ class ScanWorker(QObject):
         try:
             project, program, axes, limits, correction, targets, optimize_id = self.snapshot
             model = next(r for r in project.robots if r.id == program.robot_id)
-            kin = load_urdf(model, project.assets)
+            kin = load_robot(model, project.assets)
             welds = {w.id: w for w in project.welds}
             ordered = [welds[s.weld_id] for s in program.segments
                        if s.phase == "weld" and s.pass_index in (None, 0)]

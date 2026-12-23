@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 from zlib import error as ZlibError
 
-from .assets import MAX_COMPONENT_BYTES, validate_urdf
+from .assets import COMPONENT_FORMATS, MAX_COMPONENT_BYTES, validate_urdf
 from .models import (
     ANGLE_UNIT, LENGTH_UNIT, Fixture, PassSpec, Positioner, PositionerAxis, Program, ProgramSegment,
     Project, RobotCell, RobotModel, WeldError, WeldPoint, WeldProcess, WeldSeam, Workpiece,
@@ -40,7 +40,7 @@ def _check_sizes(sizes):
     if sum(sizes.values()) > MAX_PACKAGE_BYTES:
         raise WeldError("ERR_PACKAGE_SIZE", "解包数据超过 1 GiB")
     for name, size in sizes.items():
-        if name.startswith("parts/") and name.endswith((".hecz", ".hemz")) and size > MAX_COMPONENT_BYTES:
+        if name.lower().endswith(COMPONENT_FORMATS) and size > MAX_COMPONENT_BYTES:
             raise WeldError("ERR_PACKAGE", f"组件压缩包过大 · {name}")
     for name in (*SCHEMAS, *EXTENSIONS):
         if sizes.get(name, 0) > MAX_JSON_BYTES:
@@ -78,6 +78,12 @@ def _documents(project):
             "fixtures": list(map(asdict, project.fixtures)),
             "assets": list(map(asdict, project.asset_records)),
         }
+        for pos in docs["robot.json"]["positioners"]:
+            if pos["name"] is None:
+                del pos["name"]
+            for axis in pos["axes"]:
+                if axis["soft_limit"] is None:
+                    del axis["soft_limit"]
     if project.programs:
         docs["program.json"] = {"program-schema": PROGRAM_VERSION,
                                 "programs": list(map(asdict, project.programs))}
@@ -88,13 +94,20 @@ def _documents(project):
     return docs
 
 
-def _check_urdfs(assets):
-    for name, data in assets.items():
+def _check_robots(project):
+    from weldstudio.robot import load_robot
+    for name, data in project.assets.items():
         if name.lower().endswith(".urdf"):
-            validate_urdf(name, data, assets)
+            validate_urdf(name, data, project.assets)
+    for model in project.robots:
+        if model.urdf_file.lower().endswith(COMPONENT_FORMATS):
+            kin = load_robot(model, project.assets)
+            for program in project.programs:
+                if program.robot_id == model.id and len(program.home_joints) != kin.dof:
+                    raise WeldError("ERR_SCHEMA", "程序关节数与机器人自由度不符")
 
 
-def save_project(project, path):
+def _validated_documents(project):
     docs = _documents(project)
     try:
         files = {k: json.dumps(v, ensure_ascii=False, indent=2, allow_nan=False).encode()
@@ -103,11 +116,21 @@ def save_project(project, path):
         raise WeldError("ERR_CORRUPT_JSON", str(exc)) from exc
     # Validate the on-wire representation, including JSON arrays for tuples.
     validate({k: _decode(v) for k, v in files.items()})
+    return docs, files
+
+
+def validate_project(project):
+    """Check unsaved edits against the same JSON and reference constraints as save."""
+    _validated_documents(project)
+
+
+def save_project(project, path):
+    docs, files = _validated_documents(project)
     for info, p in zip(docs["project.json"]["parts"], project.parts):
         files[info["file"]] = p.data
     files.update(project.assets)
     _check_sizes({name: len(raw) for name, raw in files.items()})
-    _check_urdfs(project.assets)
+    _check_robots(project)
 
     with NamedTemporaryFile(dir=Path(path).parent, delete=False) as tmp:
         temp = Path(tmp.name)
@@ -156,7 +179,6 @@ def _read_package(z):
         if sha256(data).hexdigest() != record["sha256"]:
             raise WeldError("ERR_ASSET_HASH", name)
         assets[name] = data
-    _check_urdfs(assets)
 
     parts = []
     for p in docs["project.json"]["parts"]:
@@ -166,7 +188,9 @@ def _read_package(z):
             raise WeldError("ERR_CORRUPT_PART", name)
         p["matrix"] = tuple(p["matrix"])
         parts.append(Workpiece(data=data, **p))
-    return _restore(docs, parts, assets)
+    project = _restore(docs, parts, assets)
+    _check_robots(project)
+    return project
 
 
 def _tuples(values, *fields):
@@ -191,7 +215,11 @@ def _restore(docs, parts, assets):
         project.robots = [RobotModel(**_tuples(r, "base_matrix", "joint_zeros"))
                           for r in station["robots"]]
         for pos in station["positioners"]:
-            pos["axes"] = [PositionerAxis(**_tuples(ax, "axis_matrix", "limit")) for ax in pos["axes"]]
+            axes = []
+            for ax in pos["axes"]:
+                fields = ("axis_matrix", "limit", "soft_limit") if "soft_limit" in ax else ("axis_matrix", "limit")
+                axes.append(PositionerAxis(**_tuples(ax, *fields)))
+            pos["axes"] = axes
             project.positioners.append(Positioner(**_tuples(pos, "placement")))
         project.fixtures = [Fixture(**_tuples(f, "holds", "placement")) for f in station["fixtures"]]
     if "program.json" in docs:

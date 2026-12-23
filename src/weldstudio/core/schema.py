@@ -4,7 +4,7 @@ from numbers import Real
 
 from jsonschema import Draft202012Validator
 
-from .assets import asset_path, require_asset
+from .assets import COMPONENT_FORMATS, asset_path, require_asset
 from .models import ANGLE_UNIT, LENGTH_UNIT, KINDS, DEFAULT, PHASES, WeldError
 
 
@@ -64,9 +64,9 @@ asset = obj(path=text, size=dict(type="integer", minimum=1),
             sha256=dict(type="string", pattern="^[a-f0-9]{64}$"))
 robot = obj(id=key, name=text, urdf_file=text, base_matrix=matrix, joint_zeros=array(num()))
 axis = obj(kind=dict(enum=["revolute", "prismatic"]), axis_matrix=matrix,
-           limit=array(num(), 2, 2), home=num())
+           limit=array(num(), 2, 2), home=num(), soft_limit=array(num(), 2, 2), optional=("soft_limit",))
 positioner = obj(id=key, kind=dict(enum=["turntable", "positioner_2axis", "linear_track"]),
-                 placement=matrix, parent=nullable_id, axes=array(axis, 1), optional=("parent",))
+                 placement=matrix, parent=nullable_id, axes=array(axis, 1), name=text, optional=("parent", "name"))
 envelope = {"oneOf": [
     obj(kind=dict(const="box"), size_mm=array(positive, 3, 3)),
     obj(kind=dict(const="cylinder"), radius_mm=positive, height_mm=positive),
@@ -150,8 +150,8 @@ def _validate_station(station, part_ids):
     for r in station["robots"]:
         check_matrix(r["base_matrix"])
         require_asset(r["urdf_file"], assets)
-        if not r["urdf_file"].lower().endswith(".urdf"):
-            raise WeldError("ERR_ASSET_PATH", "urdf_file 必须指向 .urdf")
+        if not r["urdf_file"].lower().endswith((".urdf", *COMPONENT_FORMATS)):
+            raise WeldError("ERR_ASSET_PATH", "机器人文件必须为 .urdf / .hecz / .hemz")
         robots[r["id"]] = len(r["joint_zeros"])
     for pos in station["positioners"]:
         check_matrix(pos["placement"])
@@ -160,7 +160,8 @@ def _validate_station(station, part_ids):
         for ax in pos["axes"]:
             check_matrix(ax["axis_matrix"])
             lo, hi = ax["limit"]
-            if not lo <= ax["home"] <= hi:
+            low, high = ax.get("soft_limit", (lo, hi))
+            if not lo <= low <= ax["home"] <= high <= hi:
                 raise WeldError("ERR_SCHEMA", "变位机零位或轴限位无效")
     for f in station["fixtures"]:
         check_matrix(f["placement"])

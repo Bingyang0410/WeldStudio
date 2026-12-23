@@ -177,6 +177,10 @@ class LibraryDialog(QDialog):
         self.btn_asset_save_user.clicked.connect(self._collect_asset_to_user_lib)
         actions.addWidget(self.btn_asset_save_user)
         dl.addLayout(actions)
+        self.btn_asset_robot = QPushButton("作为工作站机器人加载")
+        self.btn_asset_robot.setEnabled(False)
+        self.btn_asset_robot.clicked.connect(self._load_station_robot)
+        dl.addWidget(self.btn_asset_robot)
 
         splitter.addWidget(detail)
         splitter.setSizes([560, 480])
@@ -215,6 +219,9 @@ class LibraryDialog(QDialog):
 
         # 2. Robot component library by brand
         robots = list_robot_components(self.component_root)
+        # Candidate status comes from the index, not an arbitrary folder name.
+        # The main chain is validated on load, never decoded while browsing.
+        self._arm_candidates = {path for paths in robots.values() for path in paths}
         robot_total = sum(len(v) for v in robots.values())
         robot_root = group(
             self.asset_tree,
@@ -241,6 +248,7 @@ class LibraryDialog(QDialog):
 
         # 4. Layouts / local RobotLib templates
         templates = discover_robot_templates(self.robot_lib_root)
+        self._arm_candidates.update(templates)
         layout_assets = default_layout_assets()
         extra_archives = []
         if layout_assets["archive"].is_file():
@@ -333,6 +341,7 @@ class LibraryDialog(QDialog):
 
     def _on_asset_selected(self, current, _prev=None):
         payload = current.data(0, Qt.UserRole) if current is not None else None
+        self.btn_asset_robot.setEnabled(False)
         self.btn_asset_import.setEnabled(False)
         self.btn_asset_xcaf.setEnabled(False)
         self.btn_asset_save_user.setEnabled(False)
@@ -365,6 +374,7 @@ class LibraryDialog(QDialog):
             valid, members, thumb, err = self._inspect_cached(path)
             if valid:
                 self._set_badge("容器头校验通过 · 可导入 3D 视口", "#087755", "#e2f7f0")
+                self.btn_asset_robot.setEnabled(path in self._arm_candidates)
                 self.btn_asset_import.setEnabled(True)
                 self.btn_asset_save_user.setEnabled(True)
                 _set_preview(self.asset_preview, thumb, "容器内无 picture.bmp 缩略图")
@@ -375,9 +385,10 @@ class LibraryDialog(QDialog):
                     f"容器成员 ({len(members)})：{', '.join(members)}",
                     "",
                     "双击导入已装配的三角网格，也可收录到自主三维模型库。"
-                    "选中含有效关节链的机器人后，可在右侧调节姿态、生成轨迹并回放。"
-                    "演示仅供预览，焊接规划与碰撞扫描仍需配置工作站。",
+                    "选中含有效关节链的机器人后，可在右侧调节姿态、生成轨迹并回放。",
                 ]
+                if self.btn_asset_robot.isEnabled():
+                    lines.append("作为工作站机器人加载时会检查关节链，替换当前机械臂、挂载焊枪并清除旧臂程序。")
                 self.asset_info.setPlainText("\n".join(lines))
             else:
                 self._set_badge("容器损坏 / 截断 · 已拦截", "#ba1f37", "#fde8ec")
@@ -574,6 +585,13 @@ class LibraryDialog(QDialog):
         )
         if files:
             self._add_files_to_user_lib(files)
+
+    def _load_station_robot(self):
+        selected = self._selected_asset()
+        if selected and selected[0] == "component" and self.btn_asset_robot.isEnabled():
+            win = self.main_window
+            if win.guard(lambda: win.set_workstation_robot_from_hecz(selected[1])):
+                self.accept()
 
     def _add_files_to_user_lib(self, files: list[str]):
         dlg = _AddModelDialog(self, files)

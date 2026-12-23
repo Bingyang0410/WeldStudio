@@ -24,6 +24,21 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 
 `assets/third_party/iaii_cas/` 仅存放本地授权的离线研究资产。Git 忽略整个目录，核心源码仓不提交或分发这些文件。没有该目录时仍可使用内置示例和个人模型库。
 
+### 将组件机器人装入焊接工作站
+
+1. 导入 `examples/t_joint_assembly.step`，按 **F6** 识缝。在 **Ctrl+L** 的机器人组件库选中 ABB IRB 2600 或 Fanuc ARCMate，点击“作为工作站机器人加载”。也可通过“工作站 → 从文件加载机器人”选择 `.hecz` / `.hemz`，或选中已导入的机器人部件后点击“设为当前工作站机器人并挂载焊枪”。
+2. 工作站将预览部件移出工件列表。替换首台机械臂会清除该臂的旧轨迹程序。基座与 Home 为初始建议值，点击左树机器人名称可核对基座 XYZ、枪体尺寸与 TCP。工作站用机械法兰乘以工程的 `cell.tcp_matrix` 得到 TCP，组件自带的 `tool_frame` 仅用于预览。
+3. 选择 W001，执行“工作站 → 仅为选中焊缝生成轨迹”。按 **F8** 扫描，点击诊断行定位碰撞。按 **F9** 寻优，检查完整程序通过后再回放和导出。验证示例只规划 W001，另一侧 W002 需要单独检查。
+
+`.weldproj` 沿用 `weldstudio/robot/1`，`urdf_file` 指向包内 URDF 或组件原件。含组件的工程可离线重开，分享前请核对原件授权。FANUC `.ls` 仅供离线格式验证，不能在 ABB 上直接使用。
+
+### 编辑焊缝、工艺和工作站
+
+- **拆分、端剪、合并**　在焊缝属性栏或“焊接”菜单中操作。拆分位置和两端裁剪量均沿焊缝量取。合并会自动选向，默认最大间距 5 mm、最大夹角 35°。间隙以直线连接，合并后沿用所选焊缝的工艺。编辑会移除引用旧焊缝的程序，按 F8 重新生成并检查。
+- **多道焊**　在左树展开“命名设置库 → 焊接工艺”，选中具体设置。双击表格编辑道次，焊速、电压、电流留空时继承基准值。可填充 Root / Fill / Cap 三道示例。变更会同步更新引用该工艺的标准程序，请重新扫描后再导出。
+- **工作站搭建**　从“工作站 → 工作站搭建与配置”编辑夹具、变位机、机器人基座和焊枪 TCP。夹持勾选只豁免指定工件与该夹具的接触。变位机 Home 须在软限位内，软限位不能超出硬限位。配置在点击“应用配置”后生效，会清除旧扫描与临时纠偏。名称及可选软限位随工程保存。
+- **外部点云**　在传感纠偏窗口选“ICP 外部点云文件”，指定测量工件和文件单位 mm 或 m，载入世界系点云。支持顶点在前的 ASCII / 二进制 PLY、ASCII / 未压缩二进制 PCD 和 XYZ 文本。PCD 会滤除非有限回波，至少需 12 个有效点。核对包围盒、矩阵、RMS 和内点率后再应用。原始点云和本次偏移不写入标称工程。
+
 ### MVP-3 离线操作
 
 | 功能 | 操作与验证 |
@@ -32,7 +47,19 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 | 多道焊 | 工艺的 `PassSpec` 定义每道横向、高度、工作角、行走角、焊速和工艺覆盖。运行 3c 验证脚本后可打开 `outputs/mvp3_verification/three_pass_3c.weldproj`，按 F8 检查打底、填充、盖面共 13 段。 |
 | 寻优与绕障 | 机器人示例中先将 W001 工作角改到 45°，等待碰撞结果，再按 F9。后台检查候选姿态、进退枪和完整程序，只有整机 CLEAR 才回填。F8 默认依次尝试关节直连、抬枪、双向 RRT-Connect、视线剪枝和边上短接。 |
 | 传感纠偏 | 用“工作站 → 传感纠偏 (手动 / 触测 / ICP)…”。手动模式可导入导出偏置表。触测和 ICP 模式中的六个输入仅用于生成仿真测量，按“求解与预览”检查矩阵、残差和置信度，再应用并重算。可清除纠偏回到标称工程。 |
-| 离线导出 | 通过整机扫描后，从“文件”或“工作站”导出 FANUC ASCII 列表和 Markdown、JSON、CSV 工艺报表。ABB RAPID、Yaskawa INFORM 仅为骨架。未检、取消、过期和非 CLEAR 结果会被桌面端拦截。 |
+| 离线导出 | 按 F8 得到 CLEAR 后，在“文件”或“工作站”选择“导出机器人程序 (.ls / .mod / .jbi)…”，也可导出 Markdown、JSON、CSV 工艺报表。工作站、焊缝、工艺或纠偏发生变化后需重新规划。 |
+
+### 三品牌离线后处理
+
+三种内置后处理器共用同一份六轴采样轨迹。选择品牌后，点位模式和校准提示随之更新。输出保留单道或多道的工艺编号、焊速、起收弧、摆动和变位机轴顺序。
+
+| 格式 | 可选点位 | 复核重点 |
+| --- | --- | --- |
+| FANUC LS `.ls` | XYZWPR / JOINT | 核对 UF、UT、CONFIG 圈数、GP2 与焊接计划表。 |
+| ABB RAPID `.mod` | ROBTARGET / JOINTTARGET | 工具系和工件系使用标量在前的单位四元数。关节模式的非焊段使用 MoveAbsJ，弧焊段保留 ArcL 系列插补。核对估算构型、工具负载、外轴和 Arc 设备数据。 |
+| Yaskawa INFORM `.jbi` | RECTAN / PULSE | 核对 BASE、RCONF、ST1 和工艺文件。脉冲默认按 1000 pulse/deg 换算，需用实机标定值替换。桌面端可设置六轴共同比例，离线 API 支持逐轴输入。 |
+
+桌面仅允许导出当前有效的 CLEAR 结果。Python API 显式指定 `allow_unsafe=True` 时会写入 `!!! UNSAFE DRAFT !!!`。取消、缺解和过期的结果仍会被拒绝。
 
 **纠偏约定**　世界系左乘，旋转为外旋 XYZ（Rz Ry Rx），平移 mm，角度 deg。手动表头为 `target,dx_mm,dy_mm,dz_mm,rx_deg,ry_deg,rz_deg`，可加末列 `confidence`。目标使用唯一焊缝名或全局 `*`。批量载入后每次选择一行应用，共用部件的焊缝与其关联工件整体移动。夹具与机器人基座固定。纠偏只应用于当前仿真副本，保存工程保留标称坐标，工艺报表保留实际使用的矩阵。触测按网格射线首个命中记录，遇到遮挡、脱靶、退化或有效点不足会拒绝或降低置信度。ICP 使用独立表面采样、截尾最近邻、Kabsch 正旋转与点到面精配准，对初值和几何可观性敏感。置信度是基于有效测量和拟合残差的启发式指标。
 
@@ -113,6 +140,12 @@ $py = 'E:\Anaconda\envs\weld_olp\python.exe'
 & $py scripts\verify_cad_welds_3c.py
 & $py scripts\verify_correction_3d.py
 & $py scripts\verify_ui_mvp3.py
+# 需本机离线组件，生成工作站截图、核验 JSON、工程包、程序和报表
+& $py scripts\verify_m2_hecz_workstation.py
+# 仅用内置示例，验证多道焊、外部点云、工作站配置和焊缝编辑
+& $py scripts\verify_m3_ui_closure.py
+# 回读三品牌程序和三道焊样例。本机存在 IRB 2600 时追加组件机器人验证
+& $py scripts\verify_m4_postprocessors.py
 & $py scripts\preflight.py
 & $py scripts\verify_ui_mvp2.py
 & $py scripts\bench_ik.py
@@ -137,6 +170,8 @@ Qt 测试使用真实 Qt/VTK 控件和 `WA_DontShowOnScreen`。截图脚本驱�
 
 ### MVP-3 验证输出
 
+M4 在 `outputs/mvp3_verification/` 生成 `M4_*` 离线样例、`verify_m4_postprocessors.json` 及 `01_m4_multibrand_export.png`。核验包括文件反读、逐点位姿、外轴同步、脉冲量化误差与起收弧配对。文本往返精度只衡量数值表示，现场精度还取决于机型、标定和控制器。
+
 `outputs/mvp3_verification/` 包含 3a 的程序与报表、3b 的 `bench_planning_3b.json`、3c 的 `verify_cad_welds_3c.json` 及 3d 的 `verify_correction_3d.json`。3d 验证使用 T 型件，触测使用六自由度偏移，ICP 默认 1500 个测量点、0.15 mm 高斯噪声及 10% 离群点。窗口脚本保存 1860×1220 的 `01_mvp3_pipe_plate_curved_seam.png`、`02_mvp3_angle_opt_and_rrt_clear.png`、`03_mvp3_correction_and_export.png`。
 
 ### MVP-2 本机验证
@@ -156,7 +191,7 @@ Qt 测试使用真实 Qt/VTK 控件和 `WA_DontShowOnScreen`。截图脚本驱�
 | `src/weldstudio/core/` | 纯数据模型、校验与工程包 |
 | `src/weldstudio/cad/` | STEP、IGES、STL 导入，面边拓扑与三角网格，HECZ / HEMZ 网格与关节链读取 |
 | `src/weldstudio/welds/` | 边建缝、变换、平面内角检测与 CSV |
-| `src/weldstudio/robot/` | 受限串联 URDF、ikpy 逆解、独立正解、限位与奇异判据 |
+| `src/weldstudio/robot/` | URDF 与 HECZ / HEMZ 串联机器人装载、ikpy 逆解、独立正解、限位与奇异判据 |
 | `src/weldstudio/collision/` | 焊枪包络、整机索引、站位扫描和多诊断报告 |
 | `src/weldstudio/trajectory/` | 段序、多道焊展开、插补、姿态寻优、RRT-Connect 和时间轴 |
 | `src/weldstudio/correction/` | 手动、触测及 ICP 纠偏和工程副本变换 |

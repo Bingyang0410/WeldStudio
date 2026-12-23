@@ -4,6 +4,7 @@ from xml.parsers import expat
 from .models import PE_URDF_INVALID, WeldError
 
 MAX_COMPONENT_BYTES = 192 * 1024**2
+COMPONENT_FORMATS = (".hecz", ".hemz")
 
 
 def _relative(path):

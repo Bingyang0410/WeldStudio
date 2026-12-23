@@ -5,10 +5,10 @@ from .base import (
 )
 from .ir import IRFrameRef, IRPoint, IRProcess, TrajectoryIR, build_ir
 from .plugins.fanuc_ls import FanucLS
-from .plugins.rapid_stub import RapidStub
-from .plugins.yaskawa_stub import YaskawaStub
+from .plugins.abb_rapid import AbbRapid
+from .plugins.yaskawa_inform import YaskawaInform
 
-for _processor in (FanucLS, RapidStub, YaskawaStub):
+for _processor in (FanucLS, AbbRapid, YaskawaInform):
     register_plugin(_processor)
 
 __all__ = ["IRFrameRef", "IRPoint", "IRProcess", "TrajectoryIR", "build_ir",

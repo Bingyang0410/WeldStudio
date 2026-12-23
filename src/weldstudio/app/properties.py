@@ -1,12 +1,17 @@
+from dataclasses import asdict
 from functools import partial
+from PySide6.QtCore import Qt, QSignalBlocker
 import numpy as np
 from scipy.spatial.transform import Rotation
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
                                QLineEdit, QDoubleSpinBox, QPushButton, QCheckBox, QComboBox,
                                QScrollArea, QInputDialog)
 
+from weldstudio.core.assets import COMPONENT_FORMATS
 from weldstudio.core.models import DEFAULT, KINDS, WeldProcess, WeldError
+from weldstudio.core.schema import validate_pass
 from weldstudio.correction.common import parameters
+from weldstudio.trajectory.program import process_for
 from weldstudio.welds.creator import move_part
 from .style import badge, icon
 
@@ -52,7 +57,16 @@ class Properties(QScrollArea):
         self.column.setContentsMargins(15, 13, 15, 14)
         self.column.setSpacing(9)
         self.fields = {}
+        self.pass_editor = None
         kind, target = item
+        editing_passes = kind == "setting" and target.kind == "weld_process"
+        win = self.window
+        if editing_passes and not hasattr(self, "_previous_width"):
+            self._previous_width = win.right.width()
+            win.resizeDocks([win.right], [min(750, int(win.width()*.43))], Qt.Horizontal)
+        elif not editing_passes and hasattr(self, "_previous_width"):
+            win.resizeDocks([win.right], [self._previous_width], Qt.Horizontal)
+            del self._previous_width
         self.window.hecz_preview.select(target if kind == "part" else None)
         if kind == "weld":
             self._weld(target)
@@ -109,9 +123,17 @@ class Properties(QScrollArea):
         box.setObjectName(field)
 
         def changed(value):
+            if obj is self.window.active() and field in ("work_angle_deg", "travel_angle_deg"):
+                spec = process_for(self.window.project, obj)
+                work = value if field == "work_angle_deg" else obj.work_angle_deg
+                travel = value if field == "travel_angle_deg" else obj.travel_angle_deg
+                if not self._valid_angles(spec, work, travel):
+                    with QSignalBlocker(box):
+                        box.setValue(getattr(obj, field))
+                    return
             setattr(obj, field, value)
             self.window.modified()
-            if field == "speed_mm_s":
+            if isinstance(obj, WeldProcess):
                 self.window.station.sync_process(w for w in self.window.project.welds
                                                  if w.settings["weld_process"] == obj.name)
             if physical:
@@ -131,7 +153,7 @@ class Properties(QScrollArea):
         form = self._form("工作站  /  调整后自动重算")
         for p in self.window.project.positioners:
             for i, axis in enumerate(p.axes):
-                box = number(station.axes[p.id][i], *axis.limit, " °" if axis.kind == "revolute" else " mm")
+                box = number(station.axes[p.id][i], *axis.operating_limit, " °" if axis.kind == "revolute" else " mm")
                 box.setSingleStep(5.)
                 box.valueChanged.connect(partial(station.axis_changed, p.id, i))
                 form.addRow(f"{p.id}   轴 {i+1}", box)
@@ -161,7 +183,19 @@ class Properties(QScrollArea):
 
     def _cell(self):
         self.status = None
+        self.column.addWidget(button("工作站搭建与配置…", self.window.actions_by_key["cell_builder"].trigger,
+                                     "primary", "settings"))
         cell = self.window.project.cell
+        kin = self.window.station.kin
+        if kin and kin.model.urdf_file.lower().endswith(COMPONENT_FORMATS):
+            self.column.addWidget(label("机器人基座  /  世界坐标", "title"))
+            form = self._form("核对安装位置，调整后重新规划")
+            for i, axis in enumerate("XYZ"):
+                index = 4*i+3
+                box = number(kin.model.base_matrix[index], -100000, 100000, " mm", 3)
+                box.valueChanged.connect(partial(self._base_offset, index))
+                self.fields["base_"+axis] = box
+                form.addRow(axis, box)
         self.column.addWidget(label("工作单元  /  焊枪", "title"))
         form = self._form("包络尺寸")
         for key, title, lo, hi in [("length_mm", "焊枪长度", 40, 2000),
@@ -177,6 +211,13 @@ class Properties(QScrollArea):
             offset = number(cell.tcp_matrix[4*i+3], -10000, 10000, " mm", 3)
             offset.valueChanged.connect(partial(self._offset, 4*i+3))
             form.addRow(axis, offset)
+
+    def _base_offset(self, index, value):
+        model = self.window.station.kin.model
+        matrix = list(model.base_matrix)
+        matrix[index] = value
+        model.base_matrix = tuple(matrix)
+        self.window.geometry_changed()
 
     def _offset(self, index, value):
         cell = self.window.project.cell
@@ -215,6 +256,13 @@ class Properties(QScrollArea):
         self._number(form, "行走角", w, "travel_angle_deg", -85, 85, " °", True)
         self._row(button("翻转方向", win.flip, glyph="flip"),
                   button("删除", win.remove_weld, "danger", "trash"))
+        edits = []
+        for k in ("split", "trim", "join"):
+            action = win.actions_by_key[k]
+            self.fields[k] = button(action.text().rstrip("…"), action.trigger)
+            self.fields[k].setEnabled(k != "join" or len(win.project.welds) > 1)
+            edits.append(self.fields[k])
+        self._row(*edits)
         form = self._form("命名设置")
         for k, title in LABELS.items():
             combo = QComboBox()
@@ -226,17 +274,36 @@ class Properties(QScrollArea):
         caption = "整机规划与扫描   F8" if win.station.kin else ("重新检测碰撞" if report else "运行碰撞检测")
         self.column.addWidget(button(caption, win.run_check, "primary"))
 
+    def _valid_angles(self, setting, work, travel):
+        for spec in setting.passes:
+            try:
+                validate_pass(asdict(spec), work, travel)
+            except WeldError:
+                self.window.log(f"道次 {spec.name} 的枪姿超出范围，保留原设置。")
+                return False
+        return True
+
     def _bind(self, w, k, name):
+        if k == "weld_process":
+            setting = next(s for s in self.window.project.settings if s.kind == k and s.name == name)
+            if not self._valid_angles(setting, w.work_angle_deg, w.travel_angle_deg):
+                with QSignalBlocker(self.fields[k]):
+                    self.fields[k].setCurrentText(w.settings[k])
+                return
         w.settings[k] = name
         self.window.modified()
         if k == "weld_process":
-            self.window.station.sync_process([w])
+            self.window.station.sync_process([w], passes_changed=True)
 
     def _part(self, p):
         win = self.window
         geo = win.geometry[p.id]
         if win.hecz_preview.part is p:
             from .hecz_view import JointPanel
+            self.fields["promote_arm"] = button("设为当前工作站机器人并挂载焊枪",
+                                               lambda: win.guard(lambda: win.promote_part_to_workstation_robot(p)),
+                                               "primary", "robot")
+            self.column.addWidget(self.fields["promote_arm"])
             win.hecz_preview.panel = JointPanel(win.hecz_preview)
             self.column.addWidget(win.hecz_preview.panel)
         elif p.format in ("hecz", "hemz"):
@@ -289,12 +356,21 @@ class Properties(QScrollArea):
                 self._number(form, title, s, field, .01 if field == "speed_mm_s" else 0, 1e6, suffix)
             weave = QCheckBox("启用摆动")
             weave.setChecked(s.weave)
-            weave.toggled.connect(lambda yes: (setattr(s, "weave", yes), win.modified()))
+            def toggle(yes):
+                s.weave = yes
+                win.modified()
+                win.station.sync_process(w for w in win.project.welds if w.settings["weld_process"] == s.name)
+
+            weave.toggled.connect(toggle)
             self.column.addWidget(weave)
             self.fields["weave"] = weave
+            from .pass_editor import PassEditor
+            self.pass_editor = PassEditor(win, s)
+            self.fields["passes"] = self.pass_editor.table
+            self.column.addWidget(self.pass_editor)
         if s.name != DEFAULT:
             self._row(button("重命名", lambda: win.new_setting(kind, s)),
-                      button("删除并回退默认", lambda: win.drop_setting(s), "danger"))
+                      button("删除并回退默认", lambda: win.guard(lambda: win.drop_setting(s)), "danger"))
 
 
 def edit_setting(project, kind, parent, existing=None, name=None):

@@ -1,4 +1,5 @@
 """Adapter from the saved HECZ main chain to the existing RobotKin/ikpy backend."""
+from dataclasses import replace
 import warnings
 
 import numpy as np
@@ -18,7 +19,7 @@ def _spec(name, parent, child, kind, origin, axis, lower, upper):
     return JointSpec(name, parent, child, kind, origin, tuple(angles.tolist()), axis, lower, upper)
 
 
-def build_robot_kin(info: HeczKinematics) -> RobotKin:
+def build_robot_kin(info: HeczKinematics, *, model=None) -> RobotKin:
     """Keep CAD as base_link. The user base and TCP are separate reference frames."""
     joints = []
     for j in info.joints:
@@ -29,8 +30,10 @@ def build_robot_kin(info: HeczKinematics) -> RobotKin:
                         info.flange, np.array([1., 0., 0.]), 0., 0.))
     meshes = {name: tuple(group.mesh for group in info.link_meshes if group.link == name)
               for name in ("base_link", *(j.child for j in joints))}
-    model = RobotModel(info.name, "", joint_zeros=info.reset_joints)
-    kin = _assemble(model, tuple(joints), meshes)
+    if model is None:
+        model = RobotModel(info.name, "", joint_zeros=info.reset_joints)
+    kin = replace(_assemble(model, tuple(joints), meshes), flange_mount_link=joints[-1].parent,
+                  warnings=info.warnings)
     links = link_transforms(kin, info.joint_values)
     for j in info.joints:
         # A valid zero frame and a valid scalar can still describe mutually
@@ -40,8 +43,8 @@ def build_robot_kin(info: HeczKinematics) -> RobotKin:
     return kin
 
 
-def load_hecz_kin(source) -> RobotKin:
+def load_hecz_kin(source, *, model=None) -> RobotKin:
     info = read_kinematics(source)
-    if info is None:
+    if info is None or not info.dof:
         raise WeldError("PE_CHAIN_UNSUPPORTED", "组件无机器人主链")
-    return build_robot_kin(info)
+    return build_robot_kin(info, model=model)

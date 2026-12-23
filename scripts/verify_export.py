@@ -22,8 +22,8 @@ def main():
     if len(ir.points) != 42 or ir.source_status != "CLEAR":
         raise RuntimeError("Expected 42 CLEAR samples")
     outputs = {}
-    for key, suffix in (("fanuc_ls", "fanuc.ls"), ("abb_rapid", "rapid_stub.mod"),
-                        ("yaskawa_inform", "yaskawa_stub.jbi")):
+    for key, suffix in (("fanuc_ls", "fanuc.ls"), ("abb_rapid", "rapid.mod"),
+                        ("yaskawa_inform", "yaskawa.jbi")):
         outputs[suffix] = export_program(key, project, solved, program_name=ir.program_name,
                                          timestamp="2026-12-23T00:00:00")
     for fmt in ("md", "json", "csv"):

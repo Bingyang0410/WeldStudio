@@ -41,6 +41,9 @@ class RobotKin:
     reach_mm: float  # conservative radius about the fixed shoulder, not a reach guarantee
     chain: Chain  # private numerical adapter convention: SI, including fixed joints
     solver_scale: np.ndarray  # movable engineering coordinates -> solver coordinates
+    # HECZ places the mounting face on the wrist, with a coordinate-only flange.
+    flange_mount_link: str = "tool_flange"
+    warnings: tuple[str, ...] = ()
 
     @property
     def dof(self):

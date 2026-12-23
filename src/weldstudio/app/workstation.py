@@ -1,12 +1,13 @@
 """Main-thread glue for a cell, program, background scan and inspected station."""
 from copy import deepcopy
+from dataclasses import replace
 
 from PySide6.QtCore import QObject, Qt, QTimer, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
 
-from weldstudio.core.models import PE_COLLISION, PE_JOINT_LIMIT, WeldError
-from weldstudio.robot.urdf_loader import load_urdf
+from weldstudio.core.models import PE_COLLISION, PE_JOINT_LIMIT, WeldError, uid
+from weldstudio.robot import load_robot
 from weldstudio.trajectory.program import home_axes, make_program
 from .robot_view import RobotView
 from .scan_worker import AngleScan, ScanJobs
@@ -72,7 +73,10 @@ class Workstation(QObject):
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Stretch)
         if kin:
-            table.setHorizontalHeaderLabels(["错误码 / 状态", "阶段 / 段序", "站位", "时间", "关节角   J1 → J6  (°)", "冲突对象与详情"])
+            for warning in kin.warnings:
+                self.w.log(f"{kin.model.name}    ·    {warning}")
+            units = "关节位置 (° / mm)" if any(j.kind == "prismatic" for j in kin.active) else f"关节角   J1 → J{kin.dof}  (°)"
+            table.setHorizontalHeaderLabels(["错误码 / 状态", "阶段 / 段序", "站位", "时间", units, "冲突对象与详情"])
             for i, width in enumerate((204, 134, 76, 86, 372)):
                 header.setSectionResizeMode(i, QHeaderView.Interactive)
                 table.setColumnWidth(i, width)
@@ -121,29 +125,66 @@ class Workstation(QObject):
         self.w.refresh_tree()
         self.w.log(f"已生成 {len(new.segments)} 段轨迹。点击整机规划与扫描进行验证。")
 
-    def sync_process(self, welds):
-        """Keep generated weld times current after editing a bound process."""
-        if not self.program:
-            return
-        names = {w.id: w.settings["weld_process"] for w in welds}
-        settings = {s.name: s for s in self.w.project.settings if s.kind == "weld_process"}
+    def sync_process(self, welds, *, passes_changed=False):
+        """Rebuild only affected runs. Keep order, selected seams, Home and park."""
+        project = self.w.project
+        affected = {w.id for w in welds}
+        seams = {w.id: w for w in project.welds}
+        settings = {s.name: s for s in project.settings if s.kind == "weld_process"}
         changed = False
-        for seg in self.program.segments:
-            if seg.phase == "weld" and seg.weld_id in names:
-                name = names[seg.weld_id]
-                setting = settings[name]
-                if bool(setting.passes) != (seg.pass_index is not None) or (
-                        setting.passes and seg.pass_index >= len(setting.passes)):
-                    self.generate()
-                    self.edited()
-                    return
-                spec = setting.passes[seg.pass_index] if setting.passes else None
-                speed = spec.speed_mm_s if spec and spec.speed_mm_s is not None else setting.speed_mm_s
-                if (seg.process, seg.speed_mm_s) != (name, speed):
-                    seg.process, seg.speed_mm_s = name, speed
-                    changed = True
+        for program in list(project.programs):
+            segments = [s for s in program.segments if s.phase == "weld"]
+            if not any(s.weld_id in affected for s in segments):
+                continue
+            ordered = [seams[s.weld_id] for s in segments if s.pass_index in (None, 0)]
+            changed = True
+            if passes_changed:
+                # Avoid silently changing non-standard programs or stale geometry.
+                park = program.segments[-1].phase == "park"
+                phases = [s.phase for s in program.segments]
+                expected = ["home"]+["transition", "approach", "weld", "retract"]*len(segments)
+                if phases != expected+(["park"] if park else []) or any(w.needs_recompute for w in ordered):
+                    project.programs.remove(program)
+                    self.w.log("道次已变更，旧程序失效，请重新生成轨迹。")
+                    continue
+                rebuilt = [program.segments[0]]
+                for i, segment in enumerate(segments):
+                    group = program.segments[1+4*i:5+4*i]
+                    if segment.weld_id not in affected:
+                        rebuilt.extend(group)
+                        continue
+                    if segment.pass_index not in (None, 0):
+                        continue
+                    weld = seams[segment.weld_id]
+                    process = settings[weld.settings["weld_process"]]
+                    for j, spec in enumerate(process.passes or (None,)):
+                        for source in group:
+                            step = replace(source, pass_index=j if spec else None,
+                                           id=uid() if j else source.id)
+                            if step.phase == "weld":
+                                step.process = process.name
+                                step.speed_mm_s = spec.speed_mm_s if spec and spec.speed_mm_s else process.speed_mm_s
+                            rebuilt.append(step)
+                if park:
+                    rebuilt.append(program.segments[-1])
+                program.segments = rebuilt
+            else:
+                for seg in segments:
+                    if seg.weld_id in affected:
+                        process = settings[seams[seg.weld_id].settings["weld_process"]]
+                        spec = process.passes[seg.pass_index] if seg.pass_index is not None else None
+                        seg.process = process.name
+                        seg.speed_mm_s = spec.speed_mm_s if spec and spec.speed_mm_s else process.speed_mm_s
         if changed:
-            self.edited()
+            self.w.refresh_tree()
+            if passes_changed:
+                self.clear()
+                self.last_optimization = None
+                if not self.w.correction:
+                    self.w.operation_note.clear()
+                self.w.summary.setText("道次已更新，请按 F8 重新规划")
+            else:
+                self.edited()
 
     def edited(self, rebuild=False):
         self.clear()
@@ -342,7 +383,7 @@ def load_arm(project):
     if not project.robots:
         return None
     arm = project.robots[0]
-    kin = load_urdf(arm, project.assets)
+    kin = load_robot(arm, project.assets)
     if not kin.dof:
         raise WeldError("ERR_PROGRAM", "工作站需要可动关节")
     return kin

@@ -17,6 +17,7 @@ class RobotView:
     def __init__(self, viewport, project, kin, geometry):
         self.v, self.project, self.kin = viewport, project, kin
         self.actors, self.palette, self.paths = {}, {}, []
+        self.materials = set()
         self.home = {}
         self.mounts = cell_mounts(project)
         self.base = np.reshape(kin.model.base_matrix, (4, 4))
@@ -67,9 +68,18 @@ class RobotView:
         v.orient()
 
     def add(self, key, mesh, color, opacity=1., edges=False):
-        actor = self.v.add_mesh(poly(mesh), color=color, opacity=opacity, smooth_shading=True,
-                                split_sharp_edges=True, ambient=.32, specular=.44, diffuse=.69,
+        data = poly(mesh)
+        if key.startswith("link:") and mesh.visual.kind == "face":
+            data.cell_data["material"] = mesh.visual.face_colors[:, :3]
+            style = dict(scalars="material", rgb=True, preference="cell", opacity=1.,
+                         ambient=.37, diffuse=.68, specular=.15)
+        else:
+            style = dict(color=color, opacity=opacity, smooth_shading=True,
+                         split_sharp_edges=True, ambient=.32, specular=.44, diffuse=.69)
+        actor = self.v.add_mesh(data, **style,
                                 specular_power=26, pickable=False, render=False, reset_camera=False)
+        if "material" in data.cell_data:
+            self.materials.add(id(actor))
         self.actors.setdefault(key, []).append(actor)
         self.palette[key] = color
         if edges:
@@ -131,10 +141,14 @@ class RobotView:
                 actor.visibility = visible
                 if pose is not None:
                     actor.user_matrix = pose
-            # Keep the red TCP path legible against a large workpiece.
-            contact_color = "#dcaa8b" if kind == "part" else RED
-            actors[0].prop.color = contact_color if key in hit else self.palette[key]
-            actors[0].prop.opacity = .87 if kind == "link" and key not in hit else 1.
+                if kind in ("link", "torch") or actor is actors[0]:
+                    # Direct cell RGB would obscure the red diagnostic color.
+                    material = id(actor) in self.materials
+                    if material:
+                        actor.mapper.scalar_visibility = key not in hit
+                    contact_color = "#dcaa8b" if kind == "part" else RED
+                    actor.prop.color = contact_color if key in hit else self.palette[key]
+                    actor.prop.opacity = .87 if kind == "link" and not material and key not in hit else 1.
         self.wire.visibility = v.show_torch and bool(links)
         self.wire.user_matrix = tcp
         for part, actor in self.welds:

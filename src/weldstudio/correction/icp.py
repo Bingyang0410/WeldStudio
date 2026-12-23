@@ -7,7 +7,10 @@ from scipy.spatial.transform import Rotation
 import trimesh
 
 from weldstudio.core.models import CorrectionResult, IDENTITY, WeldError
+from .cloud_io import load_point_cloud
 from .common import matrix, number, observability, result, rigid, transform
+
+__all__ = ["load_point_cloud", "sample_cad_point_cloud", "solve_icp_correction", "ICPCorrectionDetail"]
 
 
 @dataclass(frozen=True)

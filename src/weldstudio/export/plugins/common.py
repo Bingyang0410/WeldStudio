@@ -1,14 +1,71 @@
+from datetime import datetime, timezone
 import re
 
+from weldstudio.core.models import WeldError
 from ..base import ExportResult
 
 
 def identifier(raw, length):
     """ASCII identifiers only. Never copy untrusted names into free-form instructions."""
+    if not isinstance(raw, str):
+        raise WeldError("ERR_EXPORT_OPTION", "名称必须为字符串")
     clean = re.sub("[^A-Za-z0-9_]+", "_", raw).strip("_").upper() or "WELD"
     if not clean[0].isalpha():
         clean = "W_"+clean
     return clean[:length]
+
+
+def timestamp_utc(value):
+    """Offline defaults are deterministic; normalize explicit offsets before formatting."""
+    try:
+        if value is None:
+            return datetime(2000, 1, 1)
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if isinstance(value, datetime):
+            return value.astimezone(timezone.utc) if value.tzinfo else value
+    except (ValueError, OverflowError):
+        pass
+    raise WeldError("ERR_EXPORT_OPTION", "timestamp 应为 datetime 或 ISO 日期时间")
+
+
+def number(v):
+    n = f"{v:.6f}".rstrip("0").rstrip(".")
+    if v != 0 and float(n) == 0:
+        raise WeldError("ERR_EXPORT_OPTION", "数值超出输出精度")
+    return n
+
+
+def process_numbers(ir):
+    schedules = {}
+    for summary in ir.weld_summaries:
+        schedules.setdefault(summary.process, len(schedules)+1)
+    return schedules
+
+
+def schedule_label(k, proc):
+    return (f"Schedule {k}: {number(proc.voltage_v)}V {number(proc.current_a)}A "
+            f"{number(proc.speed_mm_s)}mm/s")
+
+
+def pass_label(point):
+    # Preserve case in comments, excluding newlines and instruction delimiters.
+    index = point.pass_index+1
+    name = re.sub("[^A-Za-z0-9_. -]+", "_", point.process.pass_name or "").strip("_ ")[:24]
+    return f"Pass {index} {name or f'PASS_{index}'}"
+
+
+def external_values(ir, point):
+    return [v for key in ir.external_units for v in point.positioner_joints[key]]
+
+
+def check_options(ir, mode, supported, extra):
+    if extra:
+        raise WeldError("ERR_EXPORT_OPTION", f"不支持的导出选项 {', '.join(sorted(extra))}")
+    if not isinstance(mode, str) or mode not in supported:
+        raise WeldError("ERR_EXPORT_OPTION", f"pose_mode 应为 {' 或 '.join(supported)}")
+    if ir.dof != 6 or ir.joint_units != ("deg",)*6:
+        raise WeldError("ERR_EXPORT_OPTION", "该后处理器要求机器人有六个旋转轴")
 
 
 def result(plugin, ir, name, lines, warnings=(), **metadata):
