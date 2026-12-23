@@ -5,7 +5,7 @@ from pyvistaqt import QtInteractor
 from PySide6.QtCore import Signal, Qt
 from vtkmodules.vtkRenderingCore import vtkRenderer, vtkActor, vtkPolyDataMapper, vtkCellPicker
 
-from weldstudio.collision.torch import envelopes, pose, stations, work_frame
+from weldstudio.collision.torch import envelopes, oriented_stations, pose, work_frame
 
 RED, GREEN, BLUE, GOLD = "#ef3545", "#05ad79", "#0063dc", "#eb8a08"
 
@@ -90,6 +90,8 @@ class Viewport(QtInteractor):
                 continue
             fid = int(data.cell_data["face_id"][picker.GetCellId()])
             if self.pick_mode == "edge":
+                if edges is None:
+                    return
                 # Distance to the actual B-Rep boundary on the visible picked face.
                 target = np.asarray(picker.GetPickPosition())
                 best = (float("inf"), None)
@@ -118,6 +120,14 @@ class Viewport(QtInteractor):
         self.camera_position = (self.focus+self.span*np.array(direction)*3, self.focus, up)
         self.camera.parallel_projection = True
         self.camera.parallel_scale = self.span*max(.605, .69*self.height()/max(1, self.width()))
+        if not self.robot_mode and self.parts:
+            # Fit projected CAD bounds including tall pipes in an oblique view.
+            forward = np.asarray(self.camera.direction)
+            right = np.cross(forward, self.camera.up)
+            right /= np.linalg.norm(right)
+            projection = np.column_stack((right*self.height()/max(1, self.width()), np.cross(right, forward)))
+            fitted = max(abs((data.points-self.focus) @ projection).max() for _, data, _ in self.parts.values())
+            self.camera.parallel_scale = max(self.camera.parallel_scale, 1.08*fitted)
         self.renderer.ResetCameraClippingRange()
         self.render()
 
@@ -143,6 +153,13 @@ class Viewport(QtInteractor):
             for a, b in zip(report.samples, report.samples[1:]):
                 if (a.hits or b.hits) and a.xyz != b.xyz:
                     self._annotation(line([a.xyz, b.xyz]).tube(radius=radius*1.3), RED)
+        if len(coords) > 4 and np.allclose(coords[0], coords[-1]):
+            for i in np.linspace(0, len(coords)-1, 4, endpoint=False, dtype=int):
+                direction = np.array(weld.points[i].direction)
+                length = min(self.span*.069, weld.length*.07)
+                self._annotation(pv.Arrow(start=coords[i]-direction*length*.5, direction=direction,
+                                          tip_length=.65, tip_radius=.23, shaft_radius=.072, scale=length), base)
+            return
         for i in [0, -1]:
             self._annotation(pv.Sphere(radius=radius*1.65, center=coords[i]), base)
         t = np.diff(coords, axis=0)
@@ -159,9 +176,9 @@ class Viewport(QtInteractor):
             matrix = np.reshape(sample.matrix, (4, 4))
             color = RED if sample.hits else GREEN
         else:
-            points = list(stations(weld, max(weld.length/10, .1)))
-            _, xyz, tangent = points[len(points)//2]
-            matrix = pose(project.cell, weld, xyz, tangent, work_frame(project, weld))
+            points = list(oriented_stations(weld, max(weld.length/10, .1)))
+            _, xyz, tangent, approach = points[len(points)//2]
+            matrix = pose(project.cell, weld, xyz, tangent, work_frame(project, weld), approach)
             color = "#275580"
         for i, shape in enumerate(envelopes(project.cell).values()):
             data = poly(shape.apply_transform(matrix))
@@ -180,6 +197,8 @@ class Viewport(QtInteractor):
         self.edge_cells, self.triangle_edges = {}, {}
         self.geometry = geometry
         bounds = []
+        total_edges = sum(len(geometry[p.id].edges) for p in project.parts if p.visible)
+        draw_edges = total_edges <= 25_000
         for p in project.parts:
             if not p.visible:
                 continue
@@ -190,7 +209,7 @@ class Viewport(QtInteractor):
             actor = self.add_mesh(data, color="#95abc1", ambient=.37, diffuse=.68, specular=.15,
                                   pickable=True, render=False, reset_camera=False)
             edges = None
-            if geo.edges:
+            if geo.edges and draw_edges:
                 edges = edge_data(geo, np.reshape(p.matrix, (4, 4)))
                 self.edge_cells[p.id] = {key: i for i, key in enumerate(geo.edges)}
                 if geo.shape is None:
@@ -215,14 +234,14 @@ class Viewport(QtInteractor):
             if kind == "face":
                 face = data.extract_cells(np.flatnonzero(geometry[pid].face_ids == key))
                 self._annotation(face.extract_surface(algorithm="dataset_surface"), GOLD, .56)
-            else:
+            elif edges is not None and pid in self.edge_cells and key in self.edge_cells[pid]:
                 pts = edges.get_cell(self.edge_cells[pid][key]).points
                 self._annotation(line(pts).tube(radius=self.span*.0065), GOLD)
         reports = reports or {}
         for w in project.welds:
             if self.show_paths:
                 self._path(w, reports.get(w.id), w is active)
-            if self.show_torch and w is active:
+            if self.show_torch and w is active and not w.needs_recompute:
                 self._preview(project, w, reports.get(w.id), sample)
         if reset:
             self.orient()

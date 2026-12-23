@@ -112,3 +112,28 @@ def test_manual_root_has_outward_approach(demo, scene):
     manual = from_edge(part, geo, edge.edge_id, "root")
     assert manual.approach_dir == pytest.approx(demo.welds[0].approach_dir)
     assert manual.name == "root" and manual.part_id == part.id
+
+
+def test_tessellate_skips_degenerate_faces(monkeypatch):
+    from OCP.BRep import BRep_Tool
+    box = BRepPrimAPI_MakeBox(10., 10., 10.).Shape()
+    real = BRep_Tool.Triangulation_s
+    calls = {"n": 0}
+
+    def fake_tri(face, loc):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else real(face, loc)
+
+    monkeypatch.setattr(BRep_Tool, "Triangulation_s", staticmethod(fake_tri))
+    geo = tessellate(box)
+    assert geo.skipped_faces == 1
+    assert len(geo.faces) == 5
+    assert len(geo.mesh.faces) > 0
+
+
+def test_tessellate_fails_when_all_faces_empty(monkeypatch):
+    from OCP.BRep import BRep_Tool
+    box = BRepPrimAPI_MakeBox(10., 10., 10.).Shape()
+    monkeypatch.setattr(BRep_Tool, "Triangulation_s", staticmethod(lambda face, loc: None))
+    with pytest.raises(WeldError, match="STEP 无有效曲面"):
+        tessellate(box)

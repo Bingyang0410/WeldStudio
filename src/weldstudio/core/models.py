@@ -71,6 +71,7 @@ class WeldPoint:
     xyz: Vec
     direction: Vec
     groove_angle_deg: float = 90.
+    approach_dir: Vec | None = None  # local bisector on a curved root
 
 
 @dataclass
@@ -85,6 +86,15 @@ class WeldSeam:
     part_id: str | None = None
     id: str = field(default_factory=uid)
 
+    part_ids: tuple[str, ...] = ()
+    needs_recompute: bool = False
+
+    def __post_init__(self):
+        if not self.part_ids and self.part_id is not None:
+            self.part_ids = (self.part_id,)
+        if self.part_ids and self.part_id != self.part_ids[0]:
+            raise WeldError("ERR_REFERENCE", "主部件必须是 part_ids 首项")
+
     @property
     def length(self):
         return sum(dist(a.xyz, b.xyz) for a, b in zip(self.points, self.points[1:]))
@@ -93,6 +103,20 @@ class WeldSeam:
         self.points.reverse()
         for p in self.points:
             p.direction = tuple(-x for x in p.direction)
+
+
+@dataclass(frozen=True)
+class PassSpec:
+    name: str
+    lateral_offset_mm: float = 0.
+    height_offset_mm: float = 0.
+    work_angle_delta_deg: float = 0.
+    travel_angle_delta_deg: float = 0.
+    speed_mm_s: float | None = None
+    voltage_v: float | None = None
+    current_a: float | None = None
+    weave: bool | None = None
+    weave_width_mm: float = 0.
 
 
 @dataclass
@@ -105,6 +129,7 @@ class WeldProcess:
     arc_start_s: float = 0.3
     arc_end_s: float = 0.5
     weave: bool = False
+    passes: tuple[PassSpec, ...] = ()
 
 
 @dataclass
@@ -170,6 +195,7 @@ class ProgramSegment:
     speed_mm_s: float = 100.
     process: str | None = None
     id: str = field(default_factory=uid)
+    pass_index: int | None = None  # zero-based within the bound process
 
 
 @dataclass

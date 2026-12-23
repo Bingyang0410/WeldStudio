@@ -4,7 +4,7 @@ from math import sin, cos, radians, ceil
 import numpy as np
 import trimesh
 
-from weldstudio.core.models import unit
+from weldstudio.core.models import WeldError, unit
 from weldstudio.core.schema import check_matrix
 
 
@@ -28,17 +28,17 @@ def work_frame(project, weld):
     return np.eye(3)
 
 
-def pose(cell, weld, position, tangent, frame=None):
+def pose(cell, weld, position, tangent, frame=None, approach=None):
     check_matrix(cell.tcp_matrix)
     frame = np.eye(3) if frame is None else frame
     t = frame.T @ unit(tangent)
-    a = frame.T @ weld.approach_dir
+    a = frame.T @ (weld.approach_dir if approach is None else approach)
     if abs(a @ t) > .999999:
         a = np.eye(3)[np.argmin(abs(t))]
     normal = np.array(unit(a - t*(a @ t)))
     lateral = np.cross(t, normal)
     # Choose the positive work-angle side in the part's own coordinates.
-    if next(c for c in lateral[::-1] if abs(c) > 1e-8) < 0:
+    if approach is None and next(c for c in lateral[::-1] if abs(c) > 1e-8) < 0:
         lateral *= -1
     tilt, lead = radians(weld.work_angle_deg-45), radians(weld.travel_angle_deg)
     up = normal*cos(tilt) + lateral*sin(tilt)
@@ -51,6 +51,13 @@ def pose(cell, weld, position, tangent, frame=None):
 
 
 def stations(weld, step_mm):
+    for s, p, tangent, _ in oriented_stations(weld, step_mm):
+        yield s, p, tangent
+
+
+def oriented_stations(weld, step_mm):
+    if weld.needs_recompute:
+        raise WeldError("ERR_STALE_WELD", f"{weld.name} 关联部件已移动，须重新识缝")
     if not 0 < step_mm < float("inf"):
         raise ValueError("步长应为正值")
     offset = 0.
@@ -58,9 +65,18 @@ def stations(weld, step_mm):
     for start, end in zip(weld.points, weld.points[1:]):
         vec = np.subtract(end.xyz, start.xyz)
         length = np.linalg.norm(vec)
+        if length < 1e-8:
+            raise WeldError("ERR_POINTS", "零长焊段")
         count = ceil(length/step)
         # Sample both orientations at a polyline corner.
         for j in range(count+1):
             p = np.array(start.xyz) + vec*(j/count)
-            yield float(offset + length*j/count), tuple(p.tolist()), unit(vec)
+            tangent, approach = unit(vec), None
+            if start.approach_dir is not None:
+                if j == 0 and offset > 0:
+                    continue
+                t = j/count
+                tangent = unit((1-t)*np.array(start.direction)+t*np.array(end.direction))
+                approach = unit((1-t)*np.array(start.approach_dir)+t*np.array(end.approach_dir))
+            yield float(offset + length*j/count), tuple(p.tolist()), tangent, approach
         offset += length

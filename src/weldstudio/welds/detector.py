@@ -91,3 +91,13 @@ def detect_fillets(geometry, part=None, gap_tol_mm=.5, angle_range=(45., 135.), 
                         transform_weld(weld, part.matrix)
                     seams[key] = weld
     return list(seams.values())
+
+
+def detect_curved_seams(geometry, part=None, **options):
+    from .curved_detector import detect_curved_seams as detect
+    return detect(geometry, part, **options)
+
+
+def detect_assembly_seams(parts, geometries, **options):
+    from .curved_detector import detect_assembly_seams as detect
+    return detect(parts, geometries, **options)

@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, Q
                                QScrollArea, QInputDialog)
 
 from weldstudio.core.models import DEFAULT, KINDS, WeldProcess, WeldError
+from weldstudio.correction.common import parameters
 from weldstudio.welds.creator import move_part
 from .style import badge, icon
 
@@ -144,6 +145,18 @@ class Properties(QScrollArea):
                 self.fields["j2_lower"] = box
                 form.addRow("J2 软下限", box)
         self.column.addWidget(label("外轴目标及软限位仅用于本次模拟。"))
+        win = self.window
+        if win.active():
+            self.column.addWidget(button("姿态避碰寻优    F9", lambda: win.guard(win.optimize_selected_weld_angles),
+                                         glyph="auto"))
+        self.column.addWidget(button("传感纠偏…", lambda: win.guard(win.sensor_dialog), glyph="settings"))
+        if win.correction:
+            c = win.correction
+            self.column.addWidget(badge(f"{c.method.upper()}    ·    置信度 {c.confidence:.1%}", "#096757", "#dcf8eb"))
+            values = parameters(c)
+            for name, units, data in (("Δ XYZ", "mm", values[:3]), ("Δ Rxyz", "°", values[3:])):
+                self.column.addWidget(label(name+"    "+"   ".join(f"{v:+.2f}" for v in data)+" "+units))
+            self.column.addWidget(button("清除纠偏", win.clear_sensor_correction))
 
     def _cell(self):
         self.status = None
@@ -184,6 +197,15 @@ class Properties(QScrollArea):
             self.status = badge("待检测", "#3a6d9e", "#e9f2ff")
         self._row(label(f"{w.name}  /  焊缝", "title"), self.status)
         self.column.addWidget(label(f"长度  {w.length:.2f} mm    ·    坡口角  {w.points[0].groove_angle_deg:.1f}°"))
+        if len(w.part_ids) > 1:
+            closed = w.points[0].xyz == w.points[-1].xyz
+            self.column.addWidget(badge(f"{'闭合' if closed else '开放'}相贯线   ·   {len(w.points)} 点",
+                                        "#11518e", "#e6f1ff"))
+            for part in win.project.parts:
+                if part.id in w.part_ids:
+                    self.column.addWidget(label("↳   "+part.name))
+            if w.needs_recompute:
+                self.column.addWidget(label("部件已相对移动，须重新识缝。"))
         form = self._form("标识与分组")
         self._text(form, "名称", w, "name")
         self._text(form, "组别", w, "group")

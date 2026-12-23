@@ -5,20 +5,23 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QDockWidget, QTreeWidget, QTreeWidgetItem, QToolBar,
+    QApplication, QMainWindow, QWidget, QDockWidget, QTreeWidget, QTreeWidgetItem, QToolBar,
     QHBoxLayout, QVBoxLayout, QLabel, QFileDialog, QMessageBox, QTabWidget,
     QPlainTextEdit, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QComboBox, QDoubleSpinBox,
 )
 
 from weldstudio import EXAMPLES
-from weldstudio.cad.importer import import_part, read_geometry
+from weldstudio.cad.importer import import_assembly, import_part, read_geometry
+from weldstudio.correction import apply_correction
+from weldstudio.correction.common import parameters
 from weldstudio.collision.checker import check_project
 from weldstudio.core.models import Project, WeldError
 from weldstudio.core.project_io import save_project, load_project
 from weldstudio.welds.creator import from_edge
 from weldstudio.welds.csv_io import read_csv, write_csv
-from weldstudio.welds.detector import detect_fillets
+from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
+from . import export_dialog
 from .style import icon, STYLE
 from .viewport import Viewport
 from .timeline import TimelinePanel, PHASE
@@ -57,7 +60,7 @@ class MainWindow(QMainWindow):
         self.station = Workstation(self)
         self.resizeDocks([self.left, self.right], [258, 310], Qt.Horizontal)
         self.resizeDocks([self.bottom], [212], Qt.Vertical)
-        self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-2      mm   ·   deg     "))
+        self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-3      mm   ·   deg     "))
         self.set_project(self.project)
         self.log("工作台已就绪。可导入 STEP，或打开内置示例。")
 
@@ -102,16 +105,25 @@ class MainWindow(QMainWindow):
         action(file, "demo_robot", "载入机器人工作站示例", "robot", self.demo_robot)
         bar.addSeparator()
         action(file, "import", "导入 CAD", "cube", self.cad_dialog, "Ctrl+I")
+        action(file, "xcaf", "导入 XCAF 装配体 (STEP)…", "cube", self.xcaf_dialog, toolbar=False)
         action(file, "csv", "导入 CSV", "csv", self.csv_dialog)
         action(file, "export", "导出 CSV", "csv", self.export_dialog)
         bar.addSeparator()
         action(work, "detect", "识别角焊缝", "auto", self.detect, "F6")
+        action(work, "advanced", "识别曲面/跨件焊缝", "auto", self.detect_advanced_seams, "Shift+F6", False)
         action(work, "create", "从选中边创建", "seam", self.create_selected, "Ctrl+Return", False)
         action(work, "flip", "翻转方向", "flip", self.flip, None, False)
         action(work, "delete", "删除焊缝", "trash", self.remove_weld, None, False)
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
+        for key, title, fn in (
+            ("export_robot", "导出机器人程序 (.ls / 骨架)…", export_dialog.program_dialog),
+            ("export_report", "导出工艺报表 (.md / .json / .csv)…", export_dialog.report_dialog),
+        ):
+            a = action(file, key, title, "csv", partial(fn, self), toolbar=False)
+            robot.addAction(a)
+        robot.addSeparator()
         action(robot, "add_arm", "向当前工程添加 weld6_demo", "robot", self.add_arm, toolbar=False)
         action(robot, "generate_one", "仅为选中焊缝生成轨迹", "path",
                lambda: self.station.generate([self.active()] if self.active() else []), toolbar=False)
@@ -119,6 +131,9 @@ class MainWindow(QMainWindow):
         scan = action(robot, "scan", "整机规划与扫描", "check", lambda: self.station.start(), "F8")
         bar.widgetForAction(scan).setObjectName("run")
         action(robot, "cancel_scan", "取消扫描", "stop", lambda: self.station.cancel())
+        action(robot, "optimize", "姿态避碰寻优", "auto", self.optimize_selected_weld_angles, "F9", False)
+        action(robot, "correction", "传感纠偏 (手动 / 触测 / ICP)…", "settings", self.sensor_dialog, toolbar=False)
+        action(robot, "clear_correction", "清除纠偏", "flip", self.clear_sensor_correction, toolbar=False)
         for key, title in [("iso", "适应窗口"), ("front", "正视"), ("top", "俯视"), ("end", "端视")]:
             action(view, key, title, "fit", lambda k=key: self.viewport.orient(k),
                    "F" if key == "iso" else None, False)
@@ -140,6 +155,11 @@ class MainWindow(QMainWindow):
         head.addWidget(self.view_mode)
         head.addWidget(button("复位", lambda: self.viewport.orient(), glyph="fit"))
         head.addStretch()
+        self.operation_note = label("")
+        self.operation_note.setStyleSheet("color:#13597c;font-weight:600;padding:0 8px")
+        head.addWidget(self.operation_note)
+        self.advanced_button = button("曲面 / 跨件识缝", lambda: self.guard(self.detect_advanced_seams), glyph="auto")
+        head.addWidget(self.advanced_button)
         self.pick_mode = QComboBox()
         self.pick_mode.addItems(["拾取边", "拾取面"])
         head.addWidget(self.pick_mode)
@@ -243,6 +263,9 @@ class MainWindow(QMainWindow):
         geometry = {p.id: read_geometry(p) for p in project.parts}
         kin = load_arm(project)
         self.station.clear()
+        self.correction = self.correction_weld_ids = None
+        self.operation_note.clear()
+        self.advanced_button.setVisible(not kin)
         self.project, self.path, self.geometry = project, path, geometry
         self.station.install(kin)
         self.modified(False)
@@ -311,7 +334,11 @@ class MainWindow(QMainWindow):
             self.add_part(path)
 
     def add_part(self, path):
-        part, geo = import_part(path)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            part, geo = import_part(path)
+        finally:
+            QApplication.restoreOverrideCursor()
         self.geometry[part.id] = geo
         if not self.project.parts and self.project.name == "未命名工程":
             self.project.name = Path(path).stem
@@ -323,12 +350,117 @@ class MainWindow(QMainWindow):
         self.clear_pick()
         self.select("part", part, reset=True)
         self.stage(2)
-        self.log(f"已导入 {part.name}    /    {len(geo.solids)} 实体    {len(geo.faces)} 曲面    {len(geo.edges)} 边")
+        note = f"（跳过 {geo.skipped_faces} 个退化面）" if geo.skipped_faces else ""
+        self.log(f"已导入 {part.name}    /    {len(geo.solids)} 实体    {len(geo.faces)} 曲面    {len(geo.edges)} 边{note}")
+
+    def xcaf_dialog(self):
+        path = QFileDialog.getOpenFileName(self, "导入 XCAF 装配体", "", "STEP (*.step *.stp)")[0]
+        if path:
+            self.import_xcaf_assembly(path)
+
+    def import_xcaf_assembly(self, path):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            parts, geometry, tree = import_assembly(path)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not self.project.parts and self.project.name == "未命名工程":
+            self.project.name = tree.name
+        self.project.parts.extend(parts)
+        self.geometry.update(geometry)
+        self.modified()
+        self.invalidate()
+        self.clear_pick()
+        if self.station.kin:
+            self.station.edited(rebuild=True)
+        self.select("part", parts[0], reset=True)
+        self.stage(2)
+        names = ", ".join(p.name for p in parts[:8]) + (" …" if len(parts) > 8 else "")
+        skipped = sum(g.skipped_faces for g in geometry.values())
+        note = f"（跳过 {skipped} 个退化面）" if skipped else ""
+        self.log(f"XCAF   /   {tree.name}   ·   {len(parts)} 个叶件    {names}{note}")
+        return tree
+
+    def detect_advanced_seams(self):
+        def key(w):
+            return w.part_ids, tuple(sorted(tuple(round(x, 5) for x in p.xyz) for p in w.points))
+        parts = [p for p in self.project.parts if p.visible]
+        seams = detect_assembly_seams(parts, self.geometry, gap_tol_mm=self.gap.value(), cell=self.project.cell)
+        existing = {key(w) for w in self.project.welds if not w.needs_recompute}
+        new = [w for w in seams if key(w) not in existing]
+        self.append_welds(new)
+        if new:
+            if not self.correction:
+                self.operation_note.setText(f"B-Rep    ·    {len(parts)} 个部件    /    {len(new)} 条新焊缝")
+            for w in new:
+                closed = "闭合" if w.points[0].xyz == w.points[-1].xyz else "开放"
+                self.log(f"{w.name}    {closed}交线    /    {len(w.points)} 点    /    长度 {w.length:.3f} mm")
+        return new
+
+    def optimize_selected_weld_angles(self):
+        weld = self.active()
+        if not self.station.kin or weld is None:
+            raise WeldError("ERR_PROGRAM", "请在机器人工作站中选择焊缝")
+        program = self.station.program
+        if program and not any(s.phase == "weld" and s.weld_id == weld.id for s in program.segments):
+            raise WeldError("ERR_PROGRAM", "请先为选中焊缝生成轨迹")
+        solved = self.station.solved
+        prior = f"{solved.status} · {len(solved.report.conflicts)} 个干涉站" if solved else "待复核"
+        self.log(f"开始姿态避碰寻优    {weld.name}    {weld.work_angle_deg:g}° / {weld.travel_angle_deg:g}°   {prior}")
+        return self.station.start(optimize_id=weld.id)
+
+    def display_project(self):
+        if self.correction is None:
+            return self.project
+        return apply_correction(self.project, self.correction, weld_ids=self.correction_weld_ids)
+
+    def sensor_dialog(self):
+        from .correction_dialog import CorrectionDialog
+        if not self.project.parts and not self.project.welds:
+            raise WeldError("ERR_CORRECTION", "请先导入工件或焊缝")
+        CorrectionDialog(self).exec()
+
+    def apply_sensor_correction(self, correction, *, target="*"):
+        ids = None
+        if target != "*":
+            ids = tuple(w.id for w in self.project.welds if w.name == target)
+            if len(ids) != 1:
+                raise WeldError("ERR_REFERENCE", "目标焊缝不存在或名称不唯一")
+        apply_correction(self.project, correction, weld_ids=ids)
+        if correction.confidence <= 0:
+            raise WeldError("ERR_CORRECTION", "纠偏未收敛或置信度为零")
+        self.correction, self.correction_weld_ids = correction, ids
+        xyz = " / ".join(f"{v:+.2f}" for v in parameters(correction)[:3])
+        summary = f"{correction.method.upper()}   ΔXYZ   {xyz} mm   ·   置信度 {correction.confidence:.1%}"
+        self.log(f"应用传感纠偏    {target}    {summary}")
+        return self._rescan_offset(summary)
+
+    def clear_sensor_correction(self):
+        self.correction = self.correction_weld_ids = None
+        self.log("已清除传感纠偏，恢复工程标称坐标")
+        return self._rescan_offset("")
+
+    def _rescan_offset(self, summary):
+        self.clear_pick()
+        self.invalidate()
+        self.operation_note.setText(summary)
+        self.properties.show_object(self.selected)
+        if self.station.kin:
+            self.station.rebuild()
+            if self.project.welds:
+                return self.station.start()
+        self.draw(reset=True)
 
     def csv_dialog(self):
         path = QFileDialog.getOpenFileName(self, "导入焊缝", "", "CSV (*.csv)")[0]
         if path:
             self.append_welds(read_csv(path, self.project))
+
+    def export_robot_program(self, path, plugin_id="fanuc_ls", **options):
+        return export_dialog.write_program(self, path, plugin_id, **options)
+
+    def export_process_report(self, path, fmt=None):
+        return export_dialog.write_report(self, path, fmt)
 
     def export_dialog(self):
         if not self.project.welds:
@@ -419,6 +551,10 @@ class MainWindow(QMainWindow):
     def remove_weld(self):
         if self.active():
             uid = self.active().id
+            if self.correction_weld_ids and uid in self.correction_weld_ids:
+                self.correction = self.correction_weld_ids = None
+                self.operation_note.clear()
+                self.log("目标焊缝已删除，已清除局部纠偏")
             self.project.welds.remove(self.active())
             self.project.programs[:] = [p for p in self.project.programs
                                        if not any(s.weld_id == uid for s in p.segments)]
@@ -460,7 +596,11 @@ class MainWindow(QMainWindow):
         if self.station.kin:
             self.station.draw(reset)
         else:
-            self.viewport.draw(self.project, self.geometry, self.active(), self.reports, self.sample, reset)
+            project = self.display_project()
+            active = self.active()
+            if active and self.correction:
+                active = next(w for w in project.welds if w.id == active.id)
+            self.viewport.draw(project, self.geometry, active, self.reports, self.sample, reset)
 
     def geometry_changed(self, reset=False):
         self.modified()
@@ -560,6 +700,8 @@ class MainWindow(QMainWindow):
         self.tree.blockSignals(False)
 
     def invalidate(self):
+        if not self.correction:
+            self.operation_note.clear()
         self.station.clear()
         self.reports.clear()
         self.table.setRowCount(0)
@@ -575,7 +717,7 @@ class MainWindow(QMainWindow):
         if not self.project.welds or not self.project.parts:
             self.log("请先添加工件与焊缝")
             return
-        self.reports = check_project(self.project, self.geometry)
+        self.reports = check_project(self.display_project(), self.geometry)
         self.table.setRowCount(0)
         self.rows = []
         total = sum(len(r.samples) for r in self.reports.values())

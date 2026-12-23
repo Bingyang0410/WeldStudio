@@ -83,17 +83,31 @@ def _classify(axes, centers, null, tolerance):
     return "shoulder" if i < 2 else "elbow" if i == 2 else "wrist"
 
 
-def check_singularity(kin, q_deg, threshold=1e-3, *, length_mm=None):
+def _normalized_jacobian(kin, q_deg, length_mm):
     J, axes, centers = _jacobian(kin, q_deg)
     length = max(kin.reach_mm, 1.) if length_mm is None else length_mm
-    if not np.isfinite(length) or length <= 0 or not 0 < threshold <= 1:
-        raise ValueError("特征长度或奇异阈值无效")
-    if not kin.dof:
-        return []
+    if not np.isfinite(length) or length <= 0:
+        raise ValueError("特征长度无效")
     J[:3] /= length
     for i, j in enumerate(kin.active):
         if j.kind == "prismatic":
             J[:, i] *= length
+    return J, axes, centers, length
+
+
+def manipulability_ratio(kin, q_deg):
+    """Dimensionless sigma_min / sigma_max with the same scaling as diagnostics."""
+    J, _, _, _ = _normalized_jacobian(kin, q_deg, None)
+    values = np.linalg.svd(J, compute_uv=False)
+    return float(values[-1]/values[0]) if len(values) and values[0] else 0.
+
+
+def check_singularity(kin, q_deg, threshold=1e-3, *, length_mm=None):
+    if not 0 < threshold <= 1:
+        raise ValueError("奇异阈值无效")
+    J, axes, centers, length = _normalized_jacobian(kin, q_deg, length_mm)
+    if not kin.dof:
+        return []
     u, values, vt = np.linalg.svd(J, full_matrices=False)
     ratio = float(values[-1]/values[0]) if values[0] else 0.
     if ratio >= threshold:

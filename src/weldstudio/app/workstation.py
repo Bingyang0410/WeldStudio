@@ -1,4 +1,6 @@
 """Main-thread glue for a cell, program, background scan and inspected station."""
+from copy import deepcopy
+
 from PySide6.QtCore import QObject, Qt, QTimer, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
@@ -7,7 +9,7 @@ from weldstudio.core.models import PE_COLLISION, PE_JOINT_LIMIT, WeldError
 from weldstudio.robot.urdf_loader import load_urdf
 from weldstudio.trajectory.program import home_axes, make_program
 from .robot_view import RobotView
-from .scan_worker import ScanJobs
+from .scan_worker import AngleScan, ScanJobs
 from .timeline import PHASE
 
 
@@ -39,6 +41,7 @@ class Workstation(QObject):
         self.kin = self.view = self.solved = None
         self.busy = False
         self.rows = []
+        self.last_optimization = None
 
     @property
     def program(self):
@@ -47,12 +50,13 @@ class Workstation(QObject):
 
     def install(self, kin):
         self.kin, self.view = kin, None
+        self.last_optimization = None
         self.axes, self.limits = home_axes(self.w.project), {}
         self.panel.setVisible(bool(kin))
         for step in self.w.steps:
             step.setVisible(not kin)
         self.w.actions_by_key["add_arm"].setEnabled(not kin)
-        for key in ("generate", "generate_one", "scan", "show_robot"):
+        for key in ("generate", "generate_one", "scan", "show_robot", "optimize"):
             self.w.actions_by_key[key].setEnabled(bool(kin))
         self.w.actions_by_key["check"].setVisible(not kin)
         self.w.actions_by_key["create"].setEnabled(not kin)
@@ -77,7 +81,10 @@ class Workstation(QObject):
             table.setHorizontalHeaderLabels(["焊缝", "状态", "采样点", "路径位置", "TCP 坐标  (mm)", "干涉对象 / 位置"])
 
     def rebuild(self):
-        self.view = RobotView(self.w.viewport, self.w.project, self.kin, self.w.geometry)
+        self.view = RobotView(self.w.viewport, self.w.display_project(), self.kin, self.w.geometry)
+        # Geometry was built at the corrected pose. Read visibility and program
+        # edits from the nominal project when updating actors.
+        self.view.project = self.w.project
 
     def clear(self):
         self.timer.stop()
@@ -91,6 +98,7 @@ class Workstation(QObject):
         if self.view:
             self.view.set_path(None)
             self.view.update_home(self.axes)
+        self.w.summary.setStyleSheet("")
         self.w.summary.setText("待规划" if self.kin else "待检测")
 
     def generate(self, welds=None):
@@ -112,13 +120,21 @@ class Workstation(QObject):
         if not self.program:
             return
         names = {w.id: w.settings["weld_process"] for w in welds}
-        speeds = {s.name: s.speed_mm_s for s in self.w.project.settings if s.kind == "weld_process"}
+        settings = {s.name: s for s in self.w.project.settings if s.kind == "weld_process"}
         changed = False
         for seg in self.program.segments:
             if seg.phase == "weld" and seg.weld_id in names:
                 name = names[seg.weld_id]
-                if (seg.process, seg.speed_mm_s) != (name, speeds[name]):
-                    seg.process, seg.speed_mm_s = name, speeds[name]
+                setting = settings[name]
+                if bool(setting.passes) != (seg.pass_index is not None) or (
+                        setting.passes and seg.pass_index >= len(setting.passes)):
+                    self.generate()
+                    self.edited()
+                    return
+                spec = setting.passes[seg.pass_index] if setting.passes else None
+                speed = spec.speed_mm_s if spec and spec.speed_mm_s is not None else setting.speed_mm_s
+                if (seg.process, seg.speed_mm_s) != (name, speed):
+                    seg.process, seg.speed_mm_s = name, speed
                     changed = True
         if changed:
             self.edited()
@@ -141,17 +157,25 @@ class Workstation(QObject):
         self.limits[joint.name] = (value, joint.upper)
         self.edited()
 
-    def start(self):
+    def start(self, *, optimize_id=None):
         if not self.kin:
             return
         if not self.program:
             self.generate()
+        self.pending_program = deepcopy(self.program)
+        self.prior_conflicts = len(self.solved.report.conflicts) if self.solved else None
         self.clear()
         self.busy = True
         self.w.actions_by_key["cancel_scan"].setEnabled(True)
         self.w.summary.setText("整机扫描中…")
-        version = self.jobs.start(self.w.project, self.program, self.axes, self.limits)
+        version = self.jobs.start(self.w.project, self.program, self.axes, self.limits,
+                                  correction=self.w.correction, targets=self.w.correction_weld_ids,
+                                  optimize_id=optimize_id)
+        if optimize_id:
+            self.last_optimization = None
+            self.w.summary.setText("正在寻优并复核全轨迹…")
         self.w.log(f"任务 {version}    /    正在后台规划与检查碰撞")
+        return version
 
     def cancel(self):
         if self.busy:
@@ -173,11 +197,56 @@ class Workstation(QObject):
             self.w.summary.setText("规划失败")
             self.w.log(str(result))
             return
+        if self.program != self.pending_program:
+            self.w.summary.setText("程序已变化，请重新扫描")
+            return
+        if isinstance(result, AngleScan):
+            if self.jobs.cancelling or result.angles.cancelled or (result.solved and result.solved.cancelled):
+                self.w.summary.setText("已取消 · PE_NOT_CHECKED")
+                self.w.log("寻优取消，保留原角度")
+                return
+            self.last_optimization = result.angles
+            if not result.solved or result.solved.status != "CLEAR":
+                counts = result.solved.report.code_counts if result.solved else result.angles.code_counts
+                self.w.summary.setText("寻优未通过 · 保留原角度")
+                self.w.log(f"寻优用时 {result.elapsed:.2f} s，未通过全程复核，保留原参数。{counts}")
+                return
+            weld = next(w for w in self.w.project.welds if w.id == result.weld_id)
+            candidate = deepcopy(self.w.project)
+            updated = next(w for w in candidate.welds if w.id == result.weld_id)
+            updated.work_angle_deg, updated.travel_angle_deg = result.angles.work_angle_deg, result.angles.travel_angle_deg
+            if (not result.solved.matches_source(candidate, self.kin.model)
+                    or result.solved.correction != self.w.correction
+                    or result.solved.correction_weld_ids != self.w.correction_weld_ids):
+                self.w.summary.setText("已丢弃过期寻优结果")
+                return
+            before = f"{weld.work_angle_deg:g}° / {weld.travel_angle_deg:g}°"
+            weld.work_angle_deg = result.angles.work_angle_deg
+            weld.travel_angle_deg = result.angles.travel_angle_deg
+            self.w.modified()
+            self.w.properties.show_object(self.w.selected)
+            contrast = f"干涉站 {self.prior_conflicts} → 0    ·    " if self.prior_conflicts is not None else ""
+            note = (f"寻优完成    ·    {contrast}{weld.name}  {before} → {weld.work_angle_deg:g}° / {weld.travel_angle_deg:g}°"
+                    f"    ·    {result.angles.evaluations} 组    ·    {result.elapsed:.2f} s")
+            self.w.operation_note.setText(note)
+            self.w.log("姿态寻优通过    "+note)
+            result = result.solved
         if self.jobs.cancelling and not result.cancelled:
             # The user cancelled between the final station and queued GUI delivery.
             self.w.summary.setText("已取消 · PE_NOT_CHECKED")
             self.w.log("已丢弃尚未显示的扫描结果")
             return
+        if (not result.matches_source(self.w.project, self.kin.model) or result.correction != self.w.correction
+                or result.correction_weld_ids != self.w.correction_weld_ids):
+            self.w.summary.setText("工程已变化，请重新扫描")
+            self.w.log("已丢弃与当前工程不符的扫描结果")
+            return
+        if result.program != self.program:
+            # A legacy unindexed program may have been expanded on the worker.
+            index = self.w.project.programs.index(self.program)
+            self.w.project.programs[index] = result.program
+            self.w.modified()
+            self.w.refresh_tree()
         self.solved = result
         report = result.report
         self.fill_table()
@@ -194,7 +263,12 @@ class Workstation(QObject):
         msg = f"{state}    /    {len(result.frames)} 站    ·    {count} 个干涉站    ·    {len(self.rows)} 条记录"
         self.w.summary.setText(msg)
         self.w.tabs.setCurrentIndex(1)
+        self.w.summary.setStyleSheet("color:#087453;font-weight:600" if state == "CLEAR" else "")
         self.w.log(msg)
+        if result.transitions_rrt:
+            self.w.log("RRT-Connect 已绕障并复验    段序 "+", ".join(str(i+1) for i in result.transitions_rrt))
+        elif result.transitions_retried:
+            self.w.log(f"转场复核    抬枪通过 {len(result.transitions_lifted)} 段    RRT-Connect 未采用")
         self.w.stage(4)
 
     def fill_table(self):

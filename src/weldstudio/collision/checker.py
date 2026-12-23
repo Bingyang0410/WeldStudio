@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from weldstudio.core.models import CollisionReport, CollisionSample
-from .torch import envelopes, pose, stations, work_frame
+from .torch import envelopes, oriented_stations, pose, work_frame
 
 
 def triangle_hits(a, b, eps=1e-7):
@@ -139,8 +139,8 @@ class Obstacle:
 def check_weld(weld, cell, scene, step_mm=10., frame=None):
     tools = envelopes(cell)
     samples = []
-    for index, (distance, point, tangent) in enumerate(stations(weld, step_mm)):
-        m = pose(cell, weld, point, tangent, frame)
+    for index, (distance, point, tangent, approach) in enumerate(oriented_stations(weld, step_mm)):
+        m = pose(cell, weld, point, tangent, frame, approach)
         hits = []
         for label, mesh in tools.items():
             moved = mesh.copy().apply_transform(m)

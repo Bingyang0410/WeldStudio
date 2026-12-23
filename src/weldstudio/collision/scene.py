@@ -463,6 +463,6 @@ def scan_weld_cell(project, robot_model, kin, weld, *, step_mm=10., **options) -
     # weld root by the robot's physical flange-to-TCP calibration.
     free_cell = replace(project.cell, tcp_matrix=IDENTITY)
     frame = torch.work_frame(project, weld)
-    targets = (Station(torch.pose(free_cell, weld, p, tangent, frame), distance, weld.part_id)
-               for distance, p, tangent in torch.stations(weld, min(step_mm, 10.)))
+    targets = (Station(torch.pose(free_cell, weld, p, tangent, frame, local), distance, weld.part_id)
+               for distance, p, tangent, local in torch.oriented_stations(weld, min(step_mm, 10.)))
     return scan_stations(project, robot_model, kin, targets, weld_id=weld.id, **options)

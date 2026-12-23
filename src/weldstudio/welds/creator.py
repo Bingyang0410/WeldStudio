@@ -31,6 +31,7 @@ def from_edge(part, geometry, edge_id, name, cell=None):
                     or np.allclose(edge.points, root[::-1], atol=1e-6, rtol=0)):
                 candidate.name = name
                 candidate.part_id = part.id
+                candidate.part_ids = (part.id,)
                 transform_weld(candidate, part.matrix)
                 return candidate
     normals = [f.normal for f in geometry.faces.values()
@@ -49,13 +50,41 @@ def transform_weld(weld, matrix):
     for p in weld.points:
         p.xyz = tuple(map(float, m[:3, :3] @ p.xyz + m[:3, 3]))
         p.direction = unit(m[:3, :3] @ p.direction)
+        if p.approach_dir is not None:
+            p.approach_dir = unit(m[:3, :3] @ p.approach_dir)
     weld.approach_dir = unit(m[:3, :3] @ weld.approach_dir)
+
+
+def affected_welds(project, previous_matrices):
+    """Mark multi-part roots for re-detection after a change in relative placement.
+
+    Call once per update with a before-move snapshot. Omitted parts are stationary.
+    When all dependencies move together the seam follows their common transform.
+    """
+    deltas = {}
+    for part in project.parts:
+        previous = previous_matrices.get(part.id, part.matrix)
+        deltas[part.id] = np.reshape(part.matrix, (4, 4)) @ np.linalg.inv(np.reshape(previous, (4, 4)))
+    affected = []
+    for weld in project.welds:
+        if len(weld.part_ids) < 2:
+            continue
+        changes = [deltas.get(pid) for pid in weld.part_ids]
+        if any(d is None or changes[0] is None or not np.allclose(d, changes[0], rtol=0, atol=1e-8)
+               for d in changes):
+            weld.needs_recompute = True
+            affected.append(weld.id)
+        elif not weld.needs_recompute and not np.allclose(changes[0], np.eye(4), rtol=0, atol=1e-8):
+            transform_weld(weld, tuple(changes[0].ravel().tolist()))
+    return tuple(affected)
 
 
 def move_part(project, part, matrix):
     check_matrix(matrix)
     delta = np.reshape(matrix, (4, 4)) @ np.linalg.inv(np.reshape(part.matrix, (4, 4)))
     for weld in project.welds:
-        if weld.part_id == part.id:
+        if weld.part_id == part.id and len(weld.part_ids) <= 1:
             transform_weld(weld, tuple(delta.ravel().tolist()))
+    previous = {part.id: part.matrix}
     part.matrix = tuple(map(float, matrix))
+    return affected_welds(project, previous)

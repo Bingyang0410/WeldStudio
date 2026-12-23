@@ -9,7 +9,7 @@ from zlib import error as ZlibError
 
 from .assets import validate_urdf
 from .models import (
-    ANGLE_UNIT, LENGTH_UNIT, Fixture, Positioner, PositionerAxis, Program, ProgramSegment,
+    ANGLE_UNIT, LENGTH_UNIT, Fixture, PassSpec, Positioner, PositionerAxis, Program, ProgramSegment,
     Project, RobotCell, RobotModel, WeldError, WeldPoint, WeldProcess, WeldSeam, Workpiece,
 )
 from .schema import EXTENSIONS, PROGRAM_VERSION, ROBOT_VERSION, SCHEMAS, validate
@@ -55,6 +55,18 @@ def _documents(project):
                                  units=LENGTH_UNIT, angleUnits=ANGLE_UNIT),
             "welds.json": list(map(asdict, project.welds)),
             "settings.json": list(map(asdict, project.settings)), "cell.json": asdict(project.cell)}
+    # Omit redundant defaults so old closed-schema readers accept single-pass projects.
+    for weld in docs["welds.json"]:
+        if weld["part_ids"] == () or (weld["part_id"] is not None and weld["part_ids"] == (weld["part_id"],)):
+            del weld["part_ids"]
+        if weld["needs_recompute"] is False:
+            del weld["needs_recompute"]
+        for point in weld["points"]:
+            if point["approach_dir"] is None:
+                del point["approach_dir"]
+    for setting in docs["settings.json"]:
+        if setting["passes"] == ():
+            del setting["passes"]
     if project.robots or project.positioners or project.fixtures or project.assets:
         docs["robot.json"] = {
             "robot-schema": ROBOT_VERSION,
@@ -66,6 +78,10 @@ def _documents(project):
     if project.programs:
         docs["program.json"] = {"program-schema": PROGRAM_VERSION,
                                 "programs": list(map(asdict, project.programs))}
+        for program in docs["program.json"]["programs"]:
+            for segment in program["segments"]:
+                if segment["pass_index"] is None:
+                    del segment["pass_index"]
     return docs
 
 
@@ -158,8 +174,13 @@ def _restore(docs, parts, assets):
     """Restore only validated revision-1 records. Missing extension = legacy defaults."""
     project = Project(docs["project.json"]["name"], parts=parts, assets=assets,
                       cell=RobotCell(**_tuples(docs["cell.json"], "tcp_matrix")),
-                      settings=[WeldProcess(**s) for s in docs["settings.json"]])
+                      settings=[WeldProcess(**{**s, "passes": tuple(PassSpec(**p) for p in s.get("passes", []))})
+                                for s in docs["settings.json"]])
     for w in docs["welds.json"]:
+        w["part_ids"] = tuple(w.get("part_ids", ()))
+        for p in w["points"]:
+            if "approach_dir" in p:
+                p["approach_dir"] = tuple(p["approach_dir"])
         w["points"] = [WeldPoint(**_tuples(p, "xyz", "direction")) for p in w["points"]]
         project.welds.append(WeldSeam(**_tuples(w, "approach_dir")))
     if "robot.json" in docs:

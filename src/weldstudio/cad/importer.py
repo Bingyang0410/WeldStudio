@@ -48,6 +48,7 @@ class Geometry:
     faces: dict[int, Face] = field(default_factory=dict)
     solids: list = field(default_factory=list)
     shape: object = None
+    skipped_faces: int = 0
 
     def world_mesh(self, part):
         check_matrix(part.matrix)
@@ -61,8 +62,23 @@ def _children(shape, kind):
         cursor.Next()
 
 
-def tessellate(shape, tolerance=.15):
-    mesher = BRepMesh_IncrementalMesh(shape, tolerance, False, .25, False)
+def _mesh_params(face_count, tolerance=None):
+    if tolerance is not None:
+        return tolerance, .25, 65
+    if face_count > 8000:
+        return 1.0, .5, 9
+    if face_count > 2000:
+        return .4, .4, 17
+    return .15, .25, 65
+
+
+def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None):
+    face_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, face_map)
+    tol, def_ang, def_samples = _mesh_params(face_map.Extent(), tolerance)
+    ang = def_ang if angular is None else angular
+    samples = def_samples if curve_samples is None else curve_samples
+    mesher = BRepMesh_IncrementalMesh(shape, tol, False, ang, True)
     if not mesher.IsDone():
         raise WeldError("ERR_CAD", "STEP 三角化失败")
     index = TopTools_IndexedMapOfShape()
@@ -73,17 +89,22 @@ def tessellate(shape, tolerance=.15):
         if BRep_Tool.Degenerated_s(edge):
             continue
         curve = BRepAdaptor_Curve(edge)
+        first, last = curve.FirstParameter(), curve.LastParameter()
+        if not (np.isfinite(first) and np.isfinite(last)):
+            continue
         linear = curve.GetType() == GeomAbs_Line
-        params = np.linspace(curve.FirstParameter(), curve.LastParameter(), 2 if linear else 65)
+        params = np.linspace(first, last, 2 if linear else samples)
         edges[i] = Edge(i, np.array([curve.Value(t).Coord() for t in params]), linear, edge)
-    ids, triangles = [], []
+    ids, vert_blocks, cell_blocks = [], [], []
+    vert_offset, skipped = 0, 0
     for i, item in enumerate(_children(shape, TopAbs_FACE), 1):
         face = TopoDS.Face_s(item)
         surface = BRepAdaptor_Surface(face)
         loc = TopLoc_Location()
         tri = BRep_Tool.Triangulation_s(face, loc)
         if tri is None or not tri.NbTriangles():
-            raise WeldError("ERR_CAD", f"面 {i} 无三角化结果")
+            skipped += 1
+            continue
         tr = loc.Transformation()
         nodes = np.array([tri.Node(j+1).Transformed(tr).Coord() for j in range(tri.NbNodes())])
         cells = np.array([tri.Triangle(j+1).Get() for j in range(tri.NbTriangles())])-1
@@ -99,14 +120,16 @@ def tessellate(shape, tolerance=.15):
         faces[i] = Face(i, surface.GetType().name, normal,
                         [k for k in boundary if k in edges], tris, face)
         ids.extend([i]*len(tris))
-        triangles.append(tris)
+        vert_blocks.append(nodes)
+        cell_blocks.append(cells + vert_offset)
+        vert_offset += len(nodes)
     if not ids:
         raise WeldError("ERR_CAD", "STEP 无有效曲面")
-    mesh = trimesh.Trimesh(np.vstack(triangles).reshape(-1, 3),
-                           np.arange(len(ids)*3).reshape(-1, 3), process=False)
-    mesh.merge_vertices()
+    mesh = trimesh.Trimesh(np.vstack(vert_blocks), np.vstack(cell_blocks), process=False)
+    if len(ids) <= 200_000:
+        mesh.merge_vertices()
     solids = [TopoDS.Solid_s(s) for s in _children(shape, TopAbs_SOLID)]
-    return Geometry(mesh, np.array(ids), edges, faces, solids, shape)
+    return Geometry(mesh, np.array(ids), edges, faces, solids, shape, skipped_faces=skipped)
 
 
 def read_geometry(part):
@@ -136,3 +159,13 @@ def import_part(filename):
     path = Path(filename)
     part = Workpiece(path.name, path.suffix.lower().lstrip("."), path.read_bytes())
     return part, read_geometry(part)
+
+
+def import_assembly(filename):
+    from .xcaf import import_assembly as load
+    return load(filename)
+
+
+def read_assembly(data, name):
+    from .xcaf import read_assembly as load
+    return load(data, name)

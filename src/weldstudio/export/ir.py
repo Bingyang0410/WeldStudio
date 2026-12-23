@@ -1,0 +1,272 @@
+"""Controller-neutral sampled trajectory. Points are one-based; segment indices are zero-based.
+
+Matrices map child to parent with column vectors. T_world_user specifies the
+user frame in world coordinates. Exported TCP coordinates are T_user_tcp.
+W, P, R are extrinsic X, Y, Z rotations in degrees (Rz(R) Ry(P) Rx(W)).
+"""
+from dataclasses import dataclass
+from math import atan2, degrees, hypot, isfinite
+from typing import Literal
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from weldstudio.core.models import IDENTITY, PHASES, WeldError
+from weldstudio.core.schema import check_matrix
+from weldstudio.robot.kinematics import world_tcp
+from weldstudio.trajectory.program import pass_weld
+
+
+@dataclass(frozen=True)
+class IRProcess:
+    name: str
+    voltage_v: float
+    current_a: float
+    speed_mm_s: float
+    arc_start_s: float
+    arc_end_s: float
+    weave: bool
+    weave_width_mm: float = 0.
+    pass_name: str | None = None
+
+
+@dataclass(frozen=True)
+class IRFrameRef:
+    uframe_num: int = 1
+    utool_num: int = 1
+    base_matrix: tuple = IDENTITY
+    flange_tcp: tuple = IDENTITY
+    user_frame_matrix: tuple = IDENTITY
+
+
+@dataclass(frozen=True)
+class IRPoint:
+    index: int
+    segment_index: int
+    phase: str
+    weld_id: str | None
+    weld_name: str | None
+    motion_type: Literal["joint", "linear"]
+    joints_deg: tuple[float, ...]
+    positioner_joints: dict[str, tuple[float, ...]]
+    tcp_xyz_mm: tuple[float, ...]
+    tcp_wpr_deg: tuple[float, ...]
+    tcp_matrix: tuple[tuple[float, ...], ...]
+    speed_mm_s: float
+    speed_pct: int
+    process: IRProcess | None
+    arc_event: Literal["none", "start", "end", "start_end"]
+    status: str
+    t_s: float
+    pass_index: int | None = None
+
+
+@dataclass(frozen=True)
+class IRWeldSummary:
+    weld_id: str
+    name: str
+    group: str
+    length_mm: float
+    work_angle_deg: float
+    travel_angle_deg: float
+    process: IRProcess
+    segment_index: int
+    first_point: int
+    last_point: int
+    pass_index: int | None = None
+    lateral_offset_mm: float = 0.
+    height_offset_mm: float = 0.
+
+
+@dataclass(frozen=True)
+class TrajectoryIR:
+    program_name: str
+    program_id: str
+    robot_name: str
+    dof: int
+    frame_ref: IRFrameRef
+    points: tuple[IRPoint, ...]
+    weld_summaries: tuple[IRWeldSummary, ...]
+    source_status: str
+    code_counts: dict[str, int]
+    duration_s: float
+    unsafe: bool
+    warnings: tuple[str, ...]
+    external_units: dict[str, tuple[str, ...]]
+    joint_units: tuple[str, ...]
+
+
+def _matrix(value):
+    m = np.asarray(value, dtype=float)
+    if m.shape not in ((16,), (4, 4)):
+        raise WeldError("ERR_INVALID_MATRIX", "需要 4×4 刚体变换")
+    check_matrix(tuple(m.flat))
+    return m.reshape(4, 4)
+
+
+def xyz_wpr_to_matrix(xyz_mm, wpr_deg):
+    xyz, wpr = np.asarray(xyz_mm, float), np.asarray(wpr_deg, float)
+    if xyz.shape != (3,) or wpr.shape != (3,) or not np.isfinite([xyz, wpr]).all():
+        raise WeldError("ERR_INVALID_MATRIX", "XYZ 与 WPR 必须各含三个有限数值")
+    m = np.eye(4)
+    m[:3, :3] = Rotation.from_euler("xyz", wpr, degrees=True).as_matrix()
+    m[:3, 3] = xyz
+    return m
+
+
+def matrix_to_xyz_wpr(matrix):
+    m = _matrix(matrix)
+    cp = hypot(m[0, 0], m[1, 0])
+    p = atan2(-m[2, 0], cp)
+    if cp <= 1e-10:
+        # At either pole only the combined rotation is observable. Choose R=0.
+        w, r = atan2(-m[1, 2], m[1, 1]), 0.
+    else:
+        w, r = atan2(m[2, 1], m[2, 2]), atan2(m[1, 0], m[0, 0])
+    return tuple(m[:3, 3].tolist()), tuple(map(degrees, (w, p, r)))
+
+
+def _unsafe(reason):
+    raise WeldError("ERR_EXPORT_UNSAFE", reason)
+
+
+def require_exportable(solved, *, allow_unsafe=False):
+    """Never fabricate commanded joints. Drafts may contain solved collisions/warnings only."""
+    if type(allow_unsafe) is not bool:
+        raise WeldError("ERR_EXPORT_OPTION", "allow_unsafe 必须为布尔值")
+    if solved is None or not solved.frames:
+        _unsafe("请先完成整机规划与扫描")
+    report = solved.report
+    counts = ", ".join(f"{k}={n}" for k, n in sorted(report.code_counts.items()))
+    if solved.cancelled:
+        _unsafe(f"规划已取消，禁止导出。{counts}")
+    if len(report.samples) != len(solved.frames):
+        _unsafe("检测记录与轨迹点数量不一致")
+    if any(f.joints_deg is None for f in solved.frames):
+        _unsafe(f"存在无关节解站位。{counts}")
+    if not allow_unsafe and (report.status != "CLEAR" or
+                             any(f.status != "CLEAR" or f.diagnostics for f in solved.frames)):
+        _unsafe(f"轨迹未通过整机扫描。{report.status} {counts}")
+    if allow_unsafe:
+        return (f"!!! UNSAFE DRAFT !!! Simulation only. {report.status} {counts}".strip(),)
+    return ()
+
+
+def _summary(settings, weld, segment, index, first, last):
+    name = segment.process or weld.settings["weld_process"]
+    process = settings.get(name)
+    if not process:
+        raise WeldError("ERR_REFERENCE", f"工艺不存在 {name}")
+    spec = None
+    if segment.pass_index is not None:
+        if not 0 <= segment.pass_index < len(process.passes):
+            _unsafe("焊接道次已失效")
+        spec = process.passes[segment.pass_index]
+    weld = pass_weld(weld, spec)
+
+    def effective(field):
+        override = getattr(spec, field, None)
+        return getattr(process, field) if override is None else override
+
+    if not all(isfinite(v) and v >= 0 for v in (effective("voltage_v"), effective("current_a"),
+                                                process.arc_start_s, process.arc_end_s)):
+        _unsafe(f"无效工艺参数 {name}")
+    # The solved segment's speed wins over a library default.
+    parameters = IRProcess(name, effective("voltage_v"), effective("current_a"), segment.speed_mm_s,
+                           process.arc_start_s, process.arc_end_s, effective("weave"),
+                           spec.weave_width_mm if spec else 0., spec.name if spec else None)
+    return IRWeldSummary(weld.id, weld.name, weld.group, weld.length, weld.work_angle_deg,
+                         weld.travel_angle_deg, parameters, index, first, last, segment.pass_index,
+                         spec.lateral_offset_mm if spec else 0., spec.height_offset_mm if spec else 0.)
+
+
+def _arc_event(i, first, last):
+    if first == last:
+        return "start_end"
+    if i == first:
+        return "start"
+    return "end" if i == last else "none"
+
+
+def require_current_source(project, solved):
+    robot = next((r for r in project.robots if r.id == solved.program.robot_id), None)
+    if robot is None or robot.id != solved.kin.model.id:
+        _unsafe("机器人与求解结果不匹配")
+    if not solved.matches_source(project, robot):
+        _unsafe("工作站、焊缝几何或程序已修改，请重新规划")
+    return robot
+
+
+def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
+             allow_unsafe=False, user_frame_matrix=IDENTITY, joint_speed_pct=20) -> TrajectoryIR:
+    warnings = require_exportable(solved, allow_unsafe=allow_unsafe)
+    for key, n, lo, hi in (("UFRAME", uframe_num, 0, 99), ("UTOOL", utool_num, 0, 99),
+                           ("joint_speed_pct", joint_speed_pct, 1, 100)):
+        if type(n) is not int or not lo <= n <= hi:
+            raise WeldError("ERR_EXPORT_OPTION", f"{key} 应为 {lo}–{hi} 的整数")
+    program = solved.program
+    robot = require_current_source(project, solved)
+    base, tcp, user = map(_matrix, (solved.base, solved.flange_tcp, user_frame_matrix))
+    if not (np.allclose(base, _matrix(robot.base_matrix), atol=1e-8, rtol=0)
+            and np.allclose(tcp, _matrix(project.cell.tcp_matrix), atol=1e-8, rtol=0)):
+        _unsafe("基座或 TCP 标定已修改，请重算")
+    ref = IRFrameRef(uframe_num, utool_num, *(tuple(m.ravel().tolist()) for m in (base, tcp, user)))
+    user_world = np.linalg.inv(user)
+    welds = {w.id: w for w in project.welds}
+    settings = {s.name: s for s in project.settings if s.kind == "weld_process"}
+    external_units = {p.id: tuple("deg" if a.kind == "revolute" else "mm" for a in p.axes)
+                      for p in project.positioners}
+    units = tuple("mm" if j.kind == "prismatic" else "deg" for j in solved.kin.active)
+    ranges = {}
+    previous, time = -1, -1.
+    for i, f in enumerate(solved.frames, 1):
+        idx = f.segment_index
+        if (idx < 0 or idx >= len(program.segments) or idx not in (previous, previous+1)
+                or not isfinite(f.t_s) or f.t_s < 0 or f.t_s <= time):
+            _unsafe(f"轨迹段序或时间戳无效 P[{i}]")
+        ranges[idx] = (ranges.get(idx, (i, i))[0], i)
+        previous, time = idx, f.t_s
+    if len(ranges) != len(program.segments):
+        _unsafe("存在未求解程序段")
+
+    points, summaries = [], []
+    for i, (f, sample) in enumerate(zip(solved.frames, solved.report.samples), 1):
+        segment = program.segments[f.segment_index]
+        if (f.phase not in PHASES or (segment.phase, segment.weld_id) != (f.phase, f.weld_id)
+                or not isfinite(segment.speed_mm_s) or segment.speed_mm_s <= 0):
+            _unsafe(f"程序段与点位不一致 P[{i}]")
+        q = tuple(f.joints_deg)
+        if (len(q) != solved.kin.dof or not all(map(isfinite, q)) or sample.index != i-1
+                or sample.joints != q or sample.diagnostics != f.diagnostics):
+            _unsafe(f"关节向量或诊断记录不一致 P[{i}]")
+        if (f.positioner_joints.keys() != external_units.keys() or
+                any(len(f.positioner_joints[k]) != len(v) or not all(map(isfinite, f.positioner_joints[k]))
+                    for k, v in external_units.items())):
+            _unsafe(f"外轴向量不完整 P[{i}]")
+        axes = {k: tuple(map(float, f.positioner_joints[k])) for k in external_units}
+        world = _matrix(f.tcp_matrix)
+        if (not np.allclose(world, _matrix(sample.matrix), atol=1e-6, rtol=0)
+                or not np.allclose(world, world_tcp(solved.kin, q, base, tcp), atol=1e-6, rtol=0)):
+            _unsafe(f"TCP 与检测记录或 FK 不一致 P[{i}]")
+        local = user_world @ world
+        xyz, wpr = matrix_to_xyz_wpr(local)
+        if not np.allclose(local, xyz_wpr_to_matrix(xyz, wpr), atol=1e-6, rtol=0):
+            _unsafe(f"坐标变换往返误差超限 P[{i}]")
+        weld = welds.get(f.weld_id)
+        if (f.weld_id or f.phase == "weld") and not weld:
+            raise WeldError("ERR_REFERENCE", f"焊缝不存在 {f.weld_id}")
+        event, process = "none", None
+        if f.phase == "weld":
+            first, last = ranges[f.segment_index]
+            event = _arc_event(i, first, last)
+            if i == first:
+                summaries.append(_summary(settings, weld, segment, f.segment_index, first, last))
+            process = summaries[-1].process
+        motion = "joint" if f.phase in ("home", "transition", "park") else "linear"
+        points.append(IRPoint(i, f.segment_index, f.phase, f.weld_id, weld.name if weld else None,
+                              motion, q, axes, xyz, wpr, tuple(map(tuple, local.tolist())),
+                              segment.speed_mm_s, joint_speed_pct, process, event, f.status, f.t_s,
+                              segment.pass_index))
+    return TrajectoryIR(program_name or project.name, program.id, robot.name, len(units), ref,
+                        tuple(points), tuple(summaries), solved.report.status, solved.report.code_counts,
+                        solved.duration_s, allow_unsafe, warnings, external_units, units)

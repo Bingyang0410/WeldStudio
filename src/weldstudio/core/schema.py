@@ -29,12 +29,22 @@ matrix = array(num(), 16, 16)
 work, travel = num(0, 90), num(-85, 85)
 part = obj(id=key, name=text, format=dict(enum=["step", "stp", "stl"]), matrix=matrix,
            visible=boolean, file=text, sha256=dict(type="string", pattern="^[a-f0-9]{64}$"))
-point = obj(xyz=vec, direction=vec, groove_angle_deg=num(0, 180))
+point = obj(xyz=vec, direction=vec, groove_angle_deg=num(0, 180), approach_dir=vec,
+            optional=("approach_dir",))
 weld = obj(id=key, name=text, group=text, points=array(point, 2), approach_dir=vec,
            part_id={"anyOf": [key, dict(type="null")]}, settings=obj(**dict.fromkeys(KINDS, text)),
-           work_angle_deg=work, travel_angle_deg=travel)
+           work_angle_deg=work, travel_angle_deg=travel, part_ids=dict(array(key), uniqueItems=True),
+           needs_recompute=boolean, optional=("part_ids", "needs_recompute"))
+pass_fields = dict(lateral_offset_mm=num(), height_offset_mm=num(),
+                   work_angle_delta_deg=num(-90, 90), travel_angle_delta_deg=num(-170, 170),
+                   speed_mm_s={"anyOf": [num(.001), dict(type="null")]},
+                   voltage_v={"anyOf": [num(0), dict(type="null")]},
+                   current_a={"anyOf": [num(0), dict(type="null")]},
+                   weave={"anyOf": [boolean, dict(type="null")]}, weave_width_mm=num(0))
+pass_spec = obj(name=text, optional=tuple(pass_fields), **pass_fields)
 process = obj(name=text, kind=dict(enum=list(KINDS)), voltage_v=num(0), current_a=num(0),
-              speed_mm_s=num(.001), arc_start_s=num(0), arc_end_s=num(0), weave=boolean)
+              speed_mm_s=num(.001), arc_start_s=num(0), arc_end_s=num(0), weave=boolean,
+              passes=array(pass_spec), optional=("passes",))
 SCHEMAS = {
     "project.json": obj(schema=dict(const="weldstudio/1"), name=text, units=dict(const=LENGTH_UNIT),
                         angleUnits=dict(const=ANGLE_UNIT), parts=array(part, limit=1000)),
@@ -67,7 +77,7 @@ fixture = obj(id=key, name=text, holds=dict(array(key), uniqueItems=True),
 segment = obj(id=key, phase=dict(enum=list(PHASES)), weld_id=nullable_id,
               joint_mode=dict(enum=["ik", "explicit"]), joints=array(num()),
               approach_mm=num(0), speed_mm_s=positive, process={"anyOf": [text, dict(type="null")]},
-              optional=("weld_id", "process"))
+              pass_index=dict(type="integer", minimum=0), optional=("weld_id", "process", "pass_index"))
 program = obj(id=key, robot_id=key, home_joints=array(num()), segments=array(segment))
 
 ROBOT_SCHEMA = obj(**{"robot-schema": dict(const=ROBOT_VERSION)}, robots=array(robot),
@@ -161,7 +171,7 @@ def _validate_station(station, part_ids):
     return robots
 
 
-def _validate_programs(programs, robots, weld_ids):
+def _validate_programs(programs, robots, weld_ids, passes):
     _unique_ids(programs, "programs")
     for prog in programs:
         _reference(prog["robot_id"], robots, "program.robot_id")
@@ -172,11 +182,25 @@ def _validate_programs(programs, robots, weld_ids):
         for s in prog["segments"]:
             if s.get("weld_id") is not None:
                 _reference(s["weld_id"], weld_ids, "segment.weld_id")
+            if "pass_index" in s:
+                index = s["pass_index"]
+                if (type(index) is not int or s["phase"] in ("home", "park")
+                        or index >= len(passes.get(s.get("weld_id"), ()))):
+                    raise WeldError("ERR_REFERENCE", "段道次超出绑定工艺范围")
             if s["joint_mode"] == "explicit":
                 if not s["joints"] or len(s["joints"]) != len(prog["home_joints"]):
                     raise WeldError("ERR_SCHEMA", "显式关节向量与 home_joints 长度不符")
             elif s["joints"]:
                 raise WeldError("ERR_SCHEMA", "ik 段不能指定显式关节向量")
+
+
+def validate_pass(spec, work_angle, travel_angle):
+    """Apply wire constraints to unsaved passes too, before generating motion."""
+    _check_document("settings.json", spec, pass_spec)
+    if (any(isinstance(v, Real) and not isfinite(v) for v in spec.values())
+            or not 0 <= work_angle + spec.get("work_angle_delta_deg", 0) <= 90
+            or not -85 <= travel_angle + spec.get("travel_angle_delta_deg", 0) <= 85):
+        raise WeldError("ERR_SCHEMA", "道次参数或枪姿超出范围")
 
 
 def validate(docs):
@@ -197,18 +221,36 @@ def validate(docs):
     names = [(s["kind"], s["name"]) for s in docs["settings.json"]]
     if len(set(names)) != len(names) or any((k, DEFAULT) not in names for k in KINDS):
         raise WeldError("ERR_SETTING", "重复设置或缺少默认设置")
+    library, passes = {}, {}
+    for setting in docs["settings.json"]:
+        specs = setting.get("passes", [])
+        if specs and setting["kind"] != "weld_process":
+            raise WeldError("ERR_SCHEMA", "只有焊接工艺可以定义道次")
+        if setting["kind"] == "weld_process":
+            library[setting["name"]] = specs
     ids = set()
     for w in docs["welds.json"]:
         if w["part_id"] is not None and w["part_id"] not in parts:
             raise WeldError("ERR_MISSING_PART", w["part_id"])
         if w["id"] in ids or not set(w["settings"].items()).issubset(names):
             raise WeldError("ERR_SCHEMA", "重复焊缝 ID 或无效工艺引用")
+        refs = w.get("part_ids", [])
+        if refs and refs[0] != w["part_id"]:
+            raise WeldError("ERR_REFERENCE", "part_ids 首项与主部件不一致")
+        for ref in refs:
+            _reference(ref, parts, "weld.part_ids")
+        passes[w["id"]] = library[w["settings"]["weld_process"]]
+        for spec in passes[w["id"]]:
+            validate_pass(spec, w["work_angle_deg"], w["travel_angle_deg"])
         ids.add(w["id"])
         pts = w["points"]
         if any(dist(a["xyz"], b["xyz"]) < 1e-8 for a, b in zip(pts, pts[1:])):
             raise WeldError("ERR_SCHEMA", "零长焊段")
-        if any(abs(hypot(*v)-1) > 1e-6 for v in [w["approach_dir"], *(p["direction"] for p in pts)]):
+        local = [p["approach_dir"] for p in pts if "approach_dir" in p]
+        if local and len(local) != len(pts):
+            raise WeldError("ERR_DIRECTION", "曲线接近向不完整")
+        if any(abs(hypot(*v)-1) > 1e-6 for v in [w["approach_dir"], *local, *(p["direction"] for p in pts)]):
             raise WeldError("ERR_DIRECTION", w["name"])
     robots = _validate_station(docs["robot.json"], parts) if "robot.json" in docs else {}
     if "program.json" in docs:
-        _validate_programs(docs["program.json"]["programs"], robots, ids)
+        _validate_programs(docs["program.json"]["programs"], robots, ids, passes)
