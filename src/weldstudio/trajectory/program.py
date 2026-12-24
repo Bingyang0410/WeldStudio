@@ -6,6 +6,7 @@ import numpy as np
 
 from weldstudio.core.models import PassSpec, Program, ProgramSegment, WeldError, uid, unit
 from weldstudio.core.schema import validate_pass
+from weldstudio.robot.platforms import is_platform
 
 
 def process_for(project, weld):
@@ -108,7 +109,10 @@ def cell_mounts(project):
     if len(project.positioners) != 1:
         return {}
     uid = project.positioners[0].id
-    return {key: uid for f in project.fixtures if f.holds for key in (f.id, *f.holds)}
+    # Floor-mounted supports never ride on a rotary axis. Only an explicit
+    # workholding fixture can carry a workpiece on the positioner.
+    return {key: uid for f in project.fixtures if f.holds and not is_platform(f)
+            for key in (f.id, *f.holds)}
 
 
 def home_axes(project):

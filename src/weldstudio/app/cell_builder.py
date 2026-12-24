@@ -4,7 +4,8 @@ from dataclasses import replace
 from functools import partial
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFormLayout, QGridLayout, QHBoxLayout, QLineEdit,
     QListWidget, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
@@ -17,6 +18,10 @@ from weldstudio.core.schema import check_matrix
 from weldstudio.correction import manual_correction
 from weldstudio.correction.common import parameters
 from weldstudio.robot.mount import torch_mount
+from weldstudio.robot.platforms import (
+    ENV_PEDESTAL, PLATFORM_PRESETS, cleanup_env_assets, is_platform, mount_platform_preset,
+    render_preset_thumbnail,
+)
 from .properties import button, label, number
 
 FIXTURES = {"box": "长方体", "cylinder": "圆柱体"}
@@ -90,7 +95,7 @@ def _axes(kind):
 
 
 class _Objects(QWidget):
-    def __init__(self, items, kinds, add, edit):
+    def __init__(self, items, kinds, add, edit, quick=None):
         super().__init__()
         self.items, self.edit = items, edit
         row = QHBoxLayout(self)
@@ -104,6 +109,8 @@ class _Objects(QWidget):
             self.kind.addItem(title, key)
         left.addWidget(self.kind)
         left.addWidget(button("＋ 新增", lambda: add(self.kind.currentData()), "primary"))
+        if quick is not None:
+            left.addWidget(quick)
         self.remove = button("删除所选", self.delete, "danger")
         left.addWidget(self.remove)
         row.addLayout(left)
@@ -163,7 +170,22 @@ class CellBuilderDialog(QDialog):
         col.addWidget(label("工作站搭建与配置", "title"))
         col.addWidget(label("世界坐标以毫米、度表示，旋转顺序为外旋 XYZ。应用后清除旧扫描与临时纠偏，请重新规划。"))
         self.tabs = QTabWidget()
-        self.fixtures = _Objects(self.draft.fixtures, FIXTURES, self.add_fixture, self._fixture)
+        quick = QWidget()
+        quick_layout = QVBoxLayout(quick)
+        quick_layout.setContentsMargins(0, 4, 0, 0)
+        self.platform_combo = QComboBox()
+        for preset in PLATFORM_PRESETS:
+            self.platform_combo.addItem(preset.name, preset.id)
+        quick_layout.addWidget(self.platform_combo)
+        self.platform_preview = label("")
+        self.platform_preview.setFixedSize(205, 122)
+        self.platform_preview.setAlignment(Qt.AlignCenter)
+        quick_layout.addWidget(self.platform_preview)
+        self.platform_combo.currentIndexChanged.connect(self._preview_platform)
+        self._preview_platform()
+        self.platform_add = button("＋ 添加内置工作平台 / 底座", self.add_builtin_platform, "primary")
+        quick_layout.addWidget(self.platform_add)
+        self.fixtures = _Objects(self.draft.fixtures, FIXTURES, self.add_fixture, self._fixture, quick=quick)
         self.positioners = _Objects(self.draft.positioners, PLATFORMS, self.add_positioner, self._platform)
         self.tabs.addTab(self.fixtures, "夹具与障碍物")
         self.tabs.addTab(self.positioners, "变位机")
@@ -310,6 +332,22 @@ class CellBuilderDialog(QDialog):
         self.tabs.setCurrentIndex(1)
         return item
 
+    def _preview_platform(self):
+        pix = QPixmap()
+        pix.loadFromData(render_preset_thumbnail(self.platform_combo.currentData()))
+        self.platform_preview.setPixmap(pix.scaled(self.platform_preview.size(), Qt.KeepAspectRatio,
+                                                  Qt.SmoothTransformation))
+
+    def add_builtin_platform(self):
+        preset_id = self.platform_combo.currentData()
+        try:
+            result = mount_platform_preset(self.draft, self.w.geometry, preset_id, kin=self.w.station.kin)
+            field = {"robot_pedestal": "pedestal_fixture", "riser_blocks": "risers"}.get(preset_id, "table")
+            self.fixtures.refresh(self.draft.fixtures.index(result[field]))
+            self.error.clear()
+        except WeldError as exc:
+            self.error.setText(str(exc))
+
     def set_base(self, values):
         if not self.draft.robots:
             raise WeldError("ERR_REFERENCE", "请先装配机器人")
@@ -327,6 +365,11 @@ class CellBuilderDialog(QDialog):
         if self.original != self.w.project:
             raise WeldError("ERR_REFERENCE", "工程已变化，请重新打开配置")
         candidate = deepcopy(self.draft)
+        if (candidate.robots and candidate.robots[0].base_matrix != self.original.robots[0].base_matrix
+                and any(f.id == ENV_PEDESTAL and is_platform(f) for f in candidate.fixtures)):
+            # A base adjustment made on tab 3 must use the same floor as the draft table.
+            mount_platform_preset(candidate, self.w.geometry, "robot_pedestal", kin=self.w.station.kin)
+        cleanup_env_assets(candidate)
         for pos in candidate.positioners:
             if len(pos.axes) != (2 if pos.kind == "positioner_2axis" else 1):
                 raise WeldError("ERR_SCHEMA", f"{pos.id} 轴数与类型不符")

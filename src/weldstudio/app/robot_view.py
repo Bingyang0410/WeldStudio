@@ -8,6 +8,7 @@ from weldstudio.collision.scene import _fixture_mesh, _platform, _positioner_pos
 from weldstudio.collision.torch import envelopes
 from weldstudio.core.models import PE_COLLISION
 from weldstudio.robot.kinematics import link_transforms
+from weldstudio.robot.platforms import ENV_IDS
 from weldstudio.trajectory.program import cell_mounts, home_axes
 from .timeline import COLORS
 from .viewport import RED, GOLD, poly, line
@@ -43,7 +44,8 @@ class RobotView:
             self.add("part:"+p.id, geometry[p.id].mesh, "#9daec2", edges=True)
             self.home[p.id] = np.reshape(p.matrix, (4, 4))
         for f in project.fixtures:
-            self.add("fixture:"+f.id, _fixture_mesh(f, project.assets), "#a16d35" if not f.holds else "#48748c")
+            color = "#56687a" if f.id in ENV_IDS else "#9b6c3a"
+            self.add("fixture:"+f.id, _fixture_mesh(f, project.assets), color, edges=True)
             self.home[f.id] = np.reshape(f.placement, (4, 4))
         for p in project.positioners:
             self.add("positioner:"+p.id, _platform(p.kind), "#275276")
@@ -61,11 +63,18 @@ class RobotView:
         lo, hi = bounds[:, :, 0].min(0), bounds[:, :, 1].max(0)
         v.focus = (lo+hi)/2
         v.span = max(hi-lo)*1.07
-        plane = pv.Plane(center=(*v.focus[:2], lo[2]-1), i_size=v.span*2.6, j_size=v.span*2.6,
-                         i_resolution=32, j_resolution=32)
-        v.add_mesh(plane, style="wireframe", color="#7b97b4", opacity=.26, lighting=False,
-                   pickable=False, render=False)
+        v.fixture_actors = {f.id: self.actors["fixture:"+f.id][0] for f in project.fixtures}
+        v.fit_points = self.world_points() if any(f.id in ENV_IDS for f in project.fixtures) else None
+        v.workshop_floor(lo[2] if v.fit_points is None else v.fit_points[:, 2].min())
         v.orient()
+
+    def world_points(self):
+        points = []
+        for group in self.actors.values():
+            for actor in group:
+                m = actor.user_matrix
+                points.append(actor.mapper.dataset.points @ m[:3, :3].T + m[:3, 3])
+        return np.vstack(points)
 
     def add(self, key, mesh, color, opacity=1., edges=False):
         data = poly(mesh)
@@ -83,7 +92,7 @@ class RobotView:
         self.actors.setdefault(key, []).append(actor)
         self.palette[key] = color
         if edges:
-            wire = self.v.add_mesh(poly(mesh).extract_feature_edges(feature_angle=38), color="#364d65",
+            wire = self.v.add_mesh(poly(mesh).extract_feature_edges(feature_angle=38), color="#2c3b4a",
                                    line_width=1.4, render=False, pickable=False)
             self.actors[key].append(wire)
 

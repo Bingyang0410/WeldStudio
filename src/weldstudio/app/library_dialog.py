@@ -21,6 +21,7 @@ from weldstudio.robot.robot_lib import (
     list_brand_scripts, list_cad_samples, list_machine_components,
     list_rl_assets, list_robot_components, read_archive_thumbnail,
 )
+from weldstudio.robot.platforms import PLATFORM_PRESETS, render_preset_thumbnail
 from .style import icon
 
 
@@ -39,7 +40,6 @@ def _set_preview(label: QLabel, data: bytes | None, placeholder: str):
             scaled = pix.scaled(label.width() - 8, label.height() - 8,
                                 Qt.KeepAspectRatio, Qt.SmoothTransformation)
             label.setPixmap(scaled)
-            label.setText("")
             return
     label.setPixmap(QPixmap())
     label.setText(placeholder)
@@ -117,7 +117,7 @@ class LibraryDialog(QDialog):
 
         bar = QHBoxLayout()
         self.asset_search = QLineEdit()
-        self.asset_search.setPlaceholderText("搜索资产（如 ABB / Fanuc / KR120 / Test01 / KUKA）…")
+        self.asset_search.setPlaceholderText("搜索工作台、垫块、底座、机器人或 CAD 样例…")
         self.asset_search.textChanged.connect(self._filter_asset_tree)
         bar.addWidget(self.asset_search, 1)
         refresh_btn = QPushButton("刷新索引")
@@ -181,11 +181,26 @@ class LibraryDialog(QDialog):
         self.btn_asset_robot.setEnabled(False)
         self.btn_asset_robot.clicked.connect(self._load_station_robot)
         dl.addWidget(self.btn_asset_robot)
+        self.btn_platform_mount = QPushButton("装配到当前工作站")
+        self.btn_platform_mount.setObjectName("primary")
+        self.btn_platform_mount.hide()
+        self.btn_platform_mount.setEnabled(False)
+        self.btn_platform_mount.clicked.connect(self._mount_platform)
+        dl.addWidget(self.btn_platform_mount)
 
         splitter.addWidget(detail)
         splitter.setSizes([560, 480])
         layout.addWidget(splitter, 1)
         return page
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "asset_preview"):
+            size = max(360, min(820, int(self.width()*.4), int(self.height()*.65)))
+            self.asset_preview.setFixedSize(size, int(size*.64))
+            current = self._selected_asset()
+            if current and current[0] == "platform":
+                _set_preview(self.asset_preview, render_preset_thumbnail(current[1]), "平台缩略图")
 
     def refresh_assets(self):
         self._archive_cache.clear()
@@ -202,6 +217,14 @@ class LibraryDialog(QDialog):
             item.setIcon(0, icon(glyph))
             item.setData(0, Qt.UserRole, (kind, path))
             return item
+
+        platform_root = group(self.asset_tree, "标准焊接工作平台与支撑（内置 · 可一键装配）",
+                              f"{len(PLATFORM_PRESETS)} 项", "settings")
+        for preset in PLATFORM_PRESETS:
+            item = QTreeWidgetItem(platform_root, [preset.name, preset.dims_summary])
+            item.setIcon(0, icon("cube"))
+            item.setData(0, Qt.UserRole, ("platform", preset.id))
+        platform_root.setExpanded(True)
 
         # 1. CAD samples (built-in examples + robot_lib CAD samples)
         example_cads = sorted(
@@ -281,9 +304,10 @@ class LibraryDialog(QDialog):
             for p in rl_items:
                 leaf(rl_root, p.name, p.suffix.upper().lstrip(".") or "FILE", "data", p, "settings")
 
-        total = cad_total + robot_total + len(machines) + len(extra_archives) + script_total + len(rl_items)
+        total = (len(PLATFORM_PRESETS) + cad_total + robot_total + len(machines) + len(extra_archives)
+                 + script_total + len(rl_items))
         self.status_label.setText(
-            f"已索引本地资产共 {total} 项（CAD 样例 {cad_total} · 机器人组件 {robot_total} · "
+            f"已索引本地资产共 {total} 项（内置平台 {len(PLATFORM_PRESETS)} · CAD 样例 {cad_total} · 机器人组件 {robot_total} · "
             f"设备组件 {len(machines)} · 品牌脚本 {script_total}）"
         )
         if self.asset_search.text().strip():
@@ -345,6 +369,11 @@ class LibraryDialog(QDialog):
         self.btn_asset_import.setEnabled(False)
         self.btn_asset_xcaf.setEnabled(False)
         self.btn_asset_save_user.setEnabled(False)
+        platform = bool(payload and payload[0] == "platform")
+        for widget in (self.btn_asset_import, self.btn_asset_xcaf, self.btn_asset_save_user, self.btn_asset_robot):
+            widget.setVisible(not platform)
+        self.btn_platform_mount.setVisible(platform)
+        self.btn_platform_mount.setEnabled(False)
         if not payload:
             self.asset_title.setText(current.text(0) if current else "请选择左侧资产项")
             self.asset_badge.setVisible(False)
@@ -353,6 +382,15 @@ class LibraryDialog(QDialog):
             return
 
         kind, path = payload
+        if kind == "platform":
+            preset = next(p for p in PLATFORM_PRESETS if p.id == path)
+            self.asset_title.setText(preset.name)
+            self._set_badge("内置参数化平台 · 可一键装配", "#087755", "#e2f7f0")
+            _set_preview(self.asset_preview, render_preset_thumbnail(path), "平台缩略图")
+            self.asset_info.setPlainText(f"类别：{preset.category}\n尺寸：{preset.dims_summary}\n\n{preset.description}\n\n"
+                                         "装配后随工程保存。更换平台后，请重新规划并检查碰撞。")
+            self.btn_platform_mount.setEnabled(True)
+            return
         size_text = _fmt_size(path.stat().st_size) if path.is_file() else "缺失"
         self.asset_title.setText(path.name)
 
@@ -413,8 +451,17 @@ class LibraryDialog(QDialog):
 
     def _on_asset_double_clicked(self, item, _column):
         payload = item.data(0, Qt.UserRole) if item else None
+        if payload and payload[0] == "platform":
+            self._mount_platform()
+            return
         if payload and payload[0] in {"cad", "component"} and self.btn_asset_import.isEnabled():
             self._import_selected_asset(xcaf=False)
+
+    def _mount_platform(self):
+        payload = self._selected_asset()
+        if payload and payload[0] == "platform":
+            if self.main_window.guard(lambda: self.main_window.mount_platform_preset(payload[1])):
+                self.accept()
 
     def _import_selected_asset(self, *, xcaf: bool):
         payload = self._selected_asset()

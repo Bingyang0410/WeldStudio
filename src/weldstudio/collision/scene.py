@@ -18,6 +18,7 @@ from weldstudio.core.schema import check_matrix
 from weldstudio.robot.kinematics import (
     ORIENTATION_RAD, POSITION_MM, link_transforms, residuals, solve_ik,
 )
+from weldstudio.robot.platforms import ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, is_platform
 from weldstudio.robot.limits import check_jump, check_limits, check_singularity, check_wrap
 from . import torch
 from .checker import Obstacle, _REFERENCE
@@ -79,6 +80,12 @@ def declared_contacts(project, kin):
     pairs.add(_pair("link:"+kin.flange_mount_link, "torch:枪体"))
     pairs.update(_pair("torch:"+x, "torch:"+y) for x, y in combinations(("喷嘴", "鹅颈", "枪体"), 2))
     pairs.update(_pair("fixture:"+f.id, "part:"+pid) for f in project.fixtures for pid in f.holds)
+    # Only the two designated installation interfaces are stationary contacts.
+    ids = {f.id for f in project.fixtures if is_platform(f)}
+    if ENV_PEDESTAL in ids:
+        pairs.add(_pair("link:"+kin.links[0], "fixture:"+ENV_PEDESTAL))
+    if {ENV_TABLE, ENV_RISERS} <= ids:
+        pairs.add(_pair("fixture:"+ENV_TABLE, "fixture:"+ENV_RISERS))
     return frozenset(pairs)
 
 

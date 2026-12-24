@@ -2,6 +2,7 @@ from dataclasses import asdict
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+import numpy as np
 
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QAction, QColor
@@ -22,6 +23,7 @@ from weldstudio.core.models import DEFAULT, PassSpec, Project, WeldError
 from weldstudio.core.schema import validate_pass
 from weldstudio.core.project_io import save_project, load_project
 from weldstudio.robot.mount import component_station, replace_arm, torch_mount
+from weldstudio.robot.platforms import build_stable_workcell, mount_platform_preset, visible_bounds
 from weldstudio.welds.creator import center_and_ground_parts, from_edge
 from weldstudio.welds.csv_io import read_csv, write_csv
 from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
@@ -131,6 +133,8 @@ class MainWindow(QMainWindow):
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
+        environment = action(robot, "stable_workcell", "搭建工作环境", "settings", self.setup_stable_workcell)
+        environment.setToolTip("自动居中远坐标工件，搭建带腿工作台与机器人落地底座")
         robot.addAction(lib_action)
         robot.addAction(ground)
         action(robot, "cell_builder", "工作站搭建与配置…", "settings", self.cell_builder_dialog, toolbar=False)
@@ -806,6 +810,39 @@ class MainWindow(QMainWindow):
             self.log(f"相对位置已改变，{len(result.affected_weld_ids)} 条跨件焊缝须重新识别。")
         return result
 
+    def setup_stable_workcell(self, table_preset="adaptive", *, add_pedestal=True,
+                              add_risers=False, auto_ground=True):
+        """Create the stable table, supports and optional robot pedestal.
+
+        Existing user fixtures remain untouched.  Only the three fixed ``env_*``
+        fixture IDs are replaced, which makes repeated toolbar/menu clicks
+        idempotent and keeps project serialization backward compatible.
+        """
+        if auto_ground:
+            lo, hi = visible_bounds(self.project.parts, self.geometry)
+            if np.linalg.norm((lo+hi)[:2]/2) > 1000 or abs(lo[2]) > 500:
+                self.center_and_ground_parts()
+        result = build_stable_workcell(self.project, self.geometry, kin=self.station.kin,
+                                       table_preset=table_preset, add_pedestal=add_pedestal,
+                                       add_risers=add_risers)
+        return self._show_workcell(result)
+
+    def mount_platform_preset(self, preset_id):
+        result = mount_platform_preset(self.project, self.geometry, preset_id, kin=self.station.kin)
+        return self._show_workcell(result)
+
+    def _show_workcell(self, result):
+        self.clear_pick()
+        self.geometry_changed(reset=True)
+        self.properties.show_object(self.selected)
+        self.viewport.orient()
+        dims = result["table_dims_mm"]
+        pedestal = result["pedestal"]
+        detail = f"底座高度 {pedestal['height_mm']:.1f} mm" if pedestal else "未添加机器人底座"
+        self.log(f"工作环境已搭建 · {result['table'].name} {dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm · "
+                 f"统一地面 Z={result['floor_z']:.3f} mm · {detail}")
+        return result
+
     def geometry_changed(self, reset=False):
         self.modified()
         self.invalidate()
@@ -880,6 +917,10 @@ class MainWindow(QMainWindow):
             title = f"{w.name}   {r.status}" if r else f"{w.name}   ·   {w.length:.1f} mm"
             it = node(groups[w.group], title, "seam", ("weld", w), color)
             it.setForeground(0, QColor(color))
+        if self.project.fixtures and not self.station.kin:
+            fixtures = node(self.tree, f"工作环境与夹具   ·   {len(self.project.fixtures)}", "settings")
+            for fixture in self.project.fixtures:
+                node(fixtures, fixture.name, "cube", ("cell", None))
         if self.station.kin:
             station = node(self.tree, "机器人工作站", "robot")
             node(station, self.station.kin.model.name, "robot", ("cell", None))

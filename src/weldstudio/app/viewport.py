@@ -5,6 +5,8 @@ from pyvistaqt import QtInteractor
 from PySide6.QtCore import Signal, Qt
 from vtkmodules.vtkRenderingCore import vtkRenderer, vtkActor, vtkPolyDataMapper, vtkCellPicker
 
+from weldstudio.collision.scene import _fixture_mesh
+from weldstudio.robot.platforms import ENV_IDS
 from weldstudio.collision.torch import envelopes, oriented_stations, pose, work_frame
 
 RED, GREEN, BLUE, GOLD = "#ef3545", "#05ad79", "#0063dc", "#eb8a08"
@@ -61,6 +63,9 @@ class Viewport(QtInteractor):
         self.show_torch = True
         self.show_paths = True
         self.parts = {}
+        self.fixture_actors = {}
+        self.floor_actor = self.grid_actor = None
+        self.fit_points = None
         self.articulated_id = None
         self.motion_points = None
         self.tools = []
@@ -120,12 +125,16 @@ class Viewport(QtInteractor):
                          "end": ((1, 0, 0), (0, 0, 1))}[view]
         if self.robot_mode and view == "iso":
             direction = (1.62, -.97, 1.02)
+        elif view == "iso" and self.fixture_actors:
+            direction = (.86, -1.48, .85)
         elif view == "iso" and any("material" in data.cell_data for _, data, _ in self.parts.values()):
             direction = (0.66, -1.5, .68)
         self.camera_position = (self.focus+self.span*np.array(direction)*3, self.focus, up)
         self.camera.parallel_projection = True
         self.camera.parallel_scale = self.span*max(.605, .69*self.height()/max(1, self.width()))
-        if not self.robot_mode and self.parts:
+        if self.fit_points is not None:
+            self.fit_workcell(self.fit_points, direction)
+        elif not self.robot_mode and self.parts:
             # Fit projected CAD bounds including tall pipes in an oblique view.
             forward = np.asarray(self.camera.direction)
             right = np.cross(forward, self.camera.up)
@@ -137,6 +146,31 @@ class Viewport(QtInteractor):
                 self.fit_motion()
         self.renderer.ResetCameraClippingRange()
         self.render()
+
+    def fit_workcell(self, points, direction):
+        # Fit the geometry alone. The oversize floor must not shrink the cell.
+        direction = np.asarray(direction)/np.linalg.norm(direction)
+        right = np.cross(self.camera.up, direction)
+        right /= np.linalg.norm(right)
+        basis = np.column_stack([right, np.cross(direction, right), direction])
+        projected = points @ basis
+        center = basis @ ((projected.min(0)+projected.max(0))/2)
+        width, height, _ = np.ptp(projected, axis=0)
+        self.camera_position = (center+direction*self.span*3, center, self.camera.up)
+        self.camera.parallel_scale = .56*max(1., height, width*self.height()/max(1, self.width()))
+
+    def workshop_floor(self, z):
+        # A hidden part or a below-floor obstacle must not move the shop floor.
+        supports = [a.bounds[4] for key, a in self.fixture_actors.items() if key in ENV_IDS]
+        z = min(supports, default=z)
+        self.floor_z = float(z)
+        options = dict(center=(*self.focus[:2], z), i_size=self.span*3, j_size=self.span*3)
+        floor = pv.Plane(**options, i_resolution=1, j_resolution=1)
+        grid = pv.Plane(**options, i_resolution=36, j_resolution=36)
+        self.floor_actor = self.add_mesh(floor, color="#d6dce1", opacity=.68, lighting=False,
+                                         pickable=False, render=False, reset_camera=False)
+        self.grid_actor = self.add_mesh(grid, style="wireframe", color="#73869a", opacity=.32,
+                                        lighting=False, pickable=False, render=False, reset_camera=False)
 
     def fit_motion(self):
         """Fit the entire TCP sweep once, keeping the viewing direction fixed."""
@@ -252,16 +286,33 @@ class Viewport(QtInteractor):
                               opacity=.84 if geo.shape is not None else .18, render=False)
             self.parts[p.id] = actor, data, edges
 
+        self.fixture_actors.clear()
+        self.floor_actor = self.grid_actor = self.fit_points = None
+        for fixture in project.fixtures:
+            mesh = _fixture_mesh(fixture, project.assets)
+            mesh.apply_transform(np.reshape(fixture.placement, (4, 4)))
+            data = poly(mesh)
+            bounds.extend(mesh.bounds)
+            color = "#56687a" if fixture.id in ENV_IDS else "#9b6c3a"
+            actor = self.add_mesh(data, color=color, ambient=.35, diffuse=.7,
+                                  specular=.18, pickable=False, render=False, reset_camera=False)
+            self.fixture_actors[fixture.id] = actor
+            self.add_mesh(data.extract_feature_edges(feature_angle=38), color="#2c3b4a",
+                          line_width=1.2, render=False, pickable=False, reset_camera=False)
+
         for w in project.welds:
             bounds.extend(p.xyz for p in w.points)
         if bounds:
             lo, hi = np.min(bounds, axis=0), np.max(bounds, axis=0)
             self.focus = (lo+hi)/2
             self.span = max(1., max(hi-lo))
-            grid = pv.Plane(center=(*self.focus[:2], lo[2]-self.span*.055), i_size=self.span*2.5,
-                            j_size=self.span*2.5, i_resolution=30, j_resolution=30)
-            self.add_mesh(grid, style="wireframe", color="#7992ad", opacity=.23, lighting=False,
-                          pickable=False, render=False)
+            if self.fixture_actors:
+                self.fit_points = np.vstack([data.points for _, data, _ in self.parts.values()] +
+                                            [a.mapper.dataset.points for a in self.fixture_actors.values()] +
+                                            [np.asarray([pt.xyz for pt in w.points]) for w in project.welds if w.points])
+                self.workshop_floor(self.fit_points[:, 2].min())
+            else:
+                self.workshop_floor(lo[2])
         if preview:
             preview.annotate()
         if self.selection and self.selection[0] in self.parts and self.selection[0] != self.articulated_id:
