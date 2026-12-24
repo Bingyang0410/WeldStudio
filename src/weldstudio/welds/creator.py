@@ -1,6 +1,8 @@
+from dataclasses import dataclass
+
 import numpy as np
 
-from weldstudio.core.models import WeldSeam, WeldPoint, WeldError, unit
+from weldstudio.core.models import Vec, WeldSeam, WeldPoint, WeldError, unit
 from weldstudio.core.schema import check_matrix
 
 
@@ -88,3 +90,56 @@ def move_part(project, part, matrix):
     previous = {part.id: part.matrix}
     part.matrix = tuple(map(float, matrix))
     return affected_welds(project, previous)
+
+
+@dataclass(frozen=True)
+class GroundingResult:
+    shift_mm: Vec
+    before_bounds: tuple[Vec, Vec]
+    after_bounds: tuple[Vec, Vec]
+    part_ids: tuple[str, ...]
+    affected_weld_ids: tuple[str, ...]
+
+
+def center_and_ground_parts(project, geometries, parts=None):
+    """Translate one assembly in world coordinates, preserving its relative poses."""
+    targets = [p for p in project.parts if p.visible] if parts is None else list(parts)
+    if not targets:
+        raise WeldError("ERR_REFERENCE", "没有可落台的部件，请显示或选择工件")
+    members = {id(p) for p in project.parts}
+    if any(id(p) not in members for p in targets):
+        raise WeldError("ERR_REFERENCE", "落台部件不属于当前工程")
+    ids = tuple(p.id for p in targets)
+    moved = set(ids)
+    if len(moved) != len(ids):
+        raise WeldError("ERR_REFERENCE", "请勿重复选择同一部件")
+
+    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    for part in targets:
+        geometry = geometries.get(part.id)
+        if geometry is None:
+            raise WeldError("ERR_REFERENCE", f"{part.name} 缺少几何数据")
+        mesh = geometry.world_mesh(part)
+        box = mesh.bounds
+        if (mesh.is_empty or box is None or np.shape(box) != (2, 3)
+                or not np.isfinite(box).all() or not np.isfinite(mesh.vertices).all()):
+            raise WeldError("ERR_GEOMETRY", f"{part.name} 网格为空或坐标无效，无法落台")
+        lo, hi = np.minimum(lo, box[0]), np.maximum(hi, box[1])
+    shift = -(.5*lo + .5*hi)
+    shift[2] = -lo[2]
+    translation = np.eye(4)
+    translation[:3, 3] = shift
+    matrix = tuple(translation.ravel().tolist())
+
+    # Compare all dependent parts against the same snapshot, never an intermediate pose.
+    previous = {p.id: p.matrix for p in project.parts}
+    for part in targets:
+        pose = translation @ np.reshape(previous[part.id], (4, 4))
+        part.matrix = tuple(pose.ravel().tolist())
+    for weld in project.welds:
+        if len(weld.part_ids) <= 1 and weld.part_id in moved:
+            transform_weld(weld, matrix)
+    affected = affected_welds(project, previous)
+    before = (tuple(lo.tolist()), tuple(hi.tolist()))
+    after = (tuple((lo+shift).tolist()), tuple((hi+shift).tolist()))
+    return GroundingResult(tuple(shift.tolist()), before, after, ids, affected)

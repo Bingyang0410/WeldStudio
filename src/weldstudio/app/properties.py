@@ -328,7 +328,9 @@ class Properties(QScrollArea):
         for i, value in enumerate([*xyz, *angles]):
             box = number(value, -1e6, 1e6, " mm" if i < 3 else " °", 4)
             boxes.append(box)
-            form.addRow(("X", "Y", "Z", "Rx", "Ry", "Rz")[i], box)
+            axis = ("X", "Y", "Z", "Rx", "Ry", "Rz")[i]
+            self.fields[axis] = box
+            form.addRow(axis, box)
 
         def apply():
             values = [box.value() for box in boxes]
@@ -339,6 +341,13 @@ class Properties(QScrollArea):
             win.geometry_changed(reset=True)
 
         self.column.addWidget(button("应用变换", apply, "primary"))
+        if len(win.project.parts) > 1:
+            self.fields["ground_visible"] = button("全部可见件整体落台", partial(win.guard, win.center_and_ground_parts))
+            self.column.addWidget(self.fields["ground_visible"])
+            self.column.addWidget(label("下方按钮只移动当前件，可能改变装配关系。"))
+        self.fields["ground_part"] = button("一键居中落台 (归零原点)",
+                                            partial(win.guard, partial(win.center_and_ground_parts, [p])))
+        self.column.addWidget(self.fields["ground_part"])
         self.column.addWidget(label("关联焊缝同步移动，CSV 焊缝保持世界坐标。"))
 
     def _setting(self, s, kind):

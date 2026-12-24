@@ -1,7 +1,13 @@
-"""R-tree broad phase, exact triangle SAT narrow phase, and enclosed solids."""
+"""Local AABB hierarchy, exact triangle SAT narrow phase, and enclosed solids."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from weakref import WeakKeyDictionary
 
 import numpy as np
+from rtree import index as rtree_index
+from rtree.exceptions import RTreeError
+from scipy.spatial import cKDTree
 
 from weldstudio.core.models import CollisionReport, CollisionSample
 from .torch import envelopes, oriented_stations, pose, work_frame
@@ -75,15 +81,119 @@ def _inside(solids, seeds):
     return None
 
 
+_EPS = 1e-7
+_ROUNDING = 64*np.finfo(float).eps
+_REFERENCE = ContextVar("reference_collision", default=False)
+
+
+@contextmanager
+def reference_collision():
+    """Use the original R-tree scan for local, synchronous A/B validation only."""
+    token = _REFERENCE.set(True)
+    try:
+        yield
+    finally:
+        _REFERENCE.reset(token)
+
+
+def _overlap(lo, hi, lower, upper):
+    """Inclusive axis tests, avoiding a final (..., 3) broadcast and reduction."""
+    return ((lo[..., 0] <= upper[..., 0]) & (hi[..., 0] >= lower[..., 0]) &
+            (lo[..., 1] <= upper[..., 1]) & (hi[..., 1] >= lower[..., 1]) &
+            (lo[..., 2] <= upper[..., 2]) & (hi[..., 2] >= lower[..., 2]))
+
+
+def _bounds(tri):
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    return np.minimum(np.minimum(a, b), c), np.maximum(np.maximum(a, b), c)
+
+
+class _Surface:
+    """Packed local AABB hierarchy. Every leaf indexes an original triangle."""
+    fanout = 16
+
+    def __init__(self, mesh):
+        self.tri = np.asarray(mesh.triangles)
+        self.lo, self.hi = lo, hi = _bounds(self.tri)
+        self.scale = float(abs(self.tri).max())
+        self.lower, self.upper = lo-_EPS, hi+_EPS
+        self.normals = np.cross(self.tri[:, 1]-self.tri[:, 0], self.tri[:, 2]-self.tri[:, 1])
+        self.levels = []
+        if len(lo) > 256:
+            # Only a permutation. Bounds cover entire triangles, not centroids.
+            self.order = cKDTree((lo+hi)*.5, leafsize=8).indices
+            low, high = self.lower[self.order], self.upper[self.order]
+            while len(low) > 256:
+                padding = ((0, -len(low) % self.fanout), (0, 0))
+                low = np.pad(low, padding, constant_values=np.inf).reshape(-1, self.fanout, 3)
+                high = np.pad(high, padding, constant_values=-np.inf).reshape(-1, self.fanout, 3)
+                self.levels.append((low, high))
+                low, high = low.min(1), high.max(1)
+            self.root = low, high
+        else:
+            self.root = self.lower, self.upper
+
+    def pairs(self, lower, upper):
+        """Descend only overlapping nodes. Infinite empty slots never reach SAT."""
+        lo, hi = self.root
+        i, j = np.nonzero(_overlap(lower[:, None], upper[:, None], lo, hi))
+        for lo, hi in reversed(self.levels):
+            if not len(i):
+                return i, j
+            if len(i) > 16384:
+                return None  # excessive overlap, fall back to the original bounded batches
+            rows, cols = np.nonzero(_overlap(lower[i, None], upper[i, None], lo[j], hi[j]))
+            i, j = i[rows], j[rows]*self.fanout+cols
+        return i, self.order[j] if self.levels else j
+
+    def neighborhood(self, vertices, faces, cache, tool):
+        """Reuse only a superset of candidates, never a contact or a clear verdict."""
+        pad = 2.0  # mm of motion admitted by this particular broad-phase list
+        saved = cache.get(tool)
+        if saved is not None:
+            origin, i, j = saved
+            if np.max(abs(vertices-origin)) < pad:
+                return i, j
+        lo, hi = _bounds(vertices[faces])
+        pairs = self.pairs(np.nextafter(lo-pad, -np.inf), np.nextafter(hi+pad, np.inf))
+        if pairs is not None and len(pairs[0]) <= 4096:
+            cache[tool] = (vertices, *pairs)
+            return pairs
+        return None
+
+
+def _plane_overlap(a, b, normals, tolerance):
+    """Reject only strict separation along a face axis already tested by triangle_hits."""
+    # Include the full interval on both sides (also for nearly degenerate faces).
+    axes = normals[:, None, :]
+    pa = (axes @ a.transpose(0, 2, 1))[:, 0]
+    pb = (axes @ b.transpose(0, 2, 1))[:, 0]
+    slack = tolerance*np.linalg.norm(normals, axis=1)
+    # Inconclusive arithmetic always proceeds to the full paired test.
+    return ~((pa.max(1)+slack < pb.min(1)) | (pb.max(1)+slack < pa.min(1)))
+
+
 class Obstacle:
     """Index once in mesh-local coordinates; query many different rigid poses."""
     def __init__(self, mesh):
         self.mesh = mesh
-        self.tree = mesh.triangles_tree
         components = mesh.split(only_watertight=False, repair=False)
         if len(components) == 1 and mesh.is_watertight:
             components = [mesh]  # contains() can share the surface R-tree
         self.solids = [s for s in components if s.is_watertight]
+        self._surface = None if _REFERENCE.get() else _Surface(mesh)
+        self._nearby = WeakKeyDictionary()
+        if self._surface is not None and len(components) > 1 and len(mesh.faces) > 256:
+            # Same unexpanded boxes and insertion order, via libspatialindex's
+            # bulk array loader. Single closed meshes share the Trimesh ray tree.
+            lo, hi = self._surface.lo, self._surface.hi
+            try:
+                self.tree = rtree_index.Index((np.arange(len(lo), dtype=np.int64), lo, hi),
+                                              properties=rtree_index.Property(dimension=3))
+            except (AttributeError, TypeError, ValueError, NotImplementedError, RTreeError):
+                self.tree = mesh.triangles_tree
+        else:
+            self.tree = mesh.triangles_tree
         # Multi-solid STEP assemblies need a separate ray index per closed component.
         # Prime these once, before any station invokes contains().
         self.solid_trees = tuple(s.triangles_tree for s in self.solids)
@@ -91,6 +201,81 @@ class Obstacle:
         self.bounds = np.asarray(mesh.bounds)
         self.center = self.bounds.mean(axis=0)
         self.radius = (self.bounds[1]-self.bounds[0])*.5
+        self._scale = float(abs(self.bounds).max())
+        self._solid_bounds = np.asarray([s.bounds for s in self.solids]).reshape(-1, 2, 3)
+
+    def _contains(self, seeds):
+        if not self.solids:
+            return None
+        if len(self.solids) < 3:
+            return _inside(self.solids, seeds)
+        lo, hi = self._solid_bounds[:, 0], self._solid_bounds[:, 1]
+        # Keep seed and solid order, including open components inside closed ones.
+        possible = _overlap(lo, hi, seeds.min(0), seeds.max(0))
+        return _inside((self.solids[i] for i in np.flatnonzero(possible)), seeds)
+
+    def _surface_hit(self, vertices, faces, lo, hi, tool):
+        surface = self._surface
+        if surface is None:
+            self._surface = surface = _Surface(self.mesh)
+        # Account for roundoff between the single-axis and full 17-axis products.
+        tolerance = _EPS+_ROUNDING*max(surface.scale, abs(lo).max(), abs(hi).max())
+        # The baseline visits blocks of 128 R-tree entries, then tool face,
+        # then target face. Resolve ties in that same order on actual contact.
+        neighborhood = None
+        if isinstance(tool, Obstacle) and 256 < len(faces) <= 1024:
+            neighborhood = surface.neighborhood(vertices, faces, self._nearby, tool)
+        best = ranks = None
+        for start in range(0, len(faces), 1024):
+            tri = vertices[faces[start:start+1024]]
+            lower, upper = _bounds(tri)
+            if neighborhood is not None:
+                i, j = neighborhood
+                mask = _overlap(lower[i], upper[i], surface.lower[j], surface.upper[j])
+                i, j = i[mask], j[mask]
+            else:
+                if len(faces) > 256:
+                    mask = _overlap(lower, upper, self.bounds[0]-_EPS, self.bounds[1]+_EPS)
+                    if not mask.any():
+                        continue
+                    tri, lower, upper = tri[mask], lower[mask], upper[mask]
+                pairs = surface.pairs(lower, upper)
+                if pairs is None or len(pairs[0]) > 65536:
+                    return NotImplemented
+                i, j = pairs
+            if not len(i):
+                continue
+            if len(i) > 32:
+                normals = np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 1])
+                keep = _plane_overlap(tri[i], surface.tri[j], normals[i], tolerance)
+                i, j = i[keep], j[keep]
+                if not len(i):
+                    continue
+                keep = _plane_overlap(tri[i], surface.tri[j], surface.normals[j], tolerance)
+                i, j = i[keep], j[keep]
+                if not len(i):
+                    continue
+            hits = np.flatnonzero(triangle_hits(tri[i], surface.tri[j]))
+            if not len(hits):
+                continue
+            if ranks is None:
+                candidates = np.fromiter(self.tree.intersection(np.r_[lo-_EPS, hi+_EPS]), dtype=np.intp)
+                ranks = np.full(len(surface.tri), len(surface.tri), dtype=np.intp)
+                ranks[candidates] = np.arange(len(candidates))
+            # Respect the exact legacy root query even on an epsilon boundary.
+            hits = hits[ranks[j[hits]] < len(surface.tri)]
+            if not len(hits):
+                continue
+            order = ranks[j[hits]]
+            k = hits[np.lexsort((order, i[hits], order//128))[0]]
+            block = ranks[j[k]]//128
+            if best is None or block < best[0]:
+                best = (block, tri[i[k]], surface.tri[j[k]])
+                if block == 0:
+                    break
+        if best is not None:
+            return Contact(_witness(best[1], best[2]), "surface")
+        return None
 
     def intersects(self, tool):
         """Legacy Boolean interface for an already placed tool mesh."""
@@ -98,6 +283,49 @@ class Obstacle:
 
     def contact(self, tool, transform=None) -> Contact | None:
         """Query a mesh or cached Obstacle. transform maps tool-local points into this frame."""
+        if _REFERENCE.get():
+            return self.reference_contact(tool, transform)
+        cached = isinstance(tool, Obstacle)
+        mesh = tool.mesh if cached else tool
+        m = np.eye(4) if transform is None else transform
+        rotation, offset = m[:3, :3], m[:3, 3]
+        if cached and len(mesh.faces) > 256:
+            center = rotation @ tool.center+offset
+            radius = abs(rotation) @ tool.radius
+            guard = _ROUNDING*(self._scale + tool._scale + abs(offset).max())
+            if np.any(abs(self.center-center) > self.radius+radius+_EPS+guard):
+                return None
+        vertices = np.asarray(mesh.vertices) @ rotation.T + offset
+        lo, hi = vertices.min(0), vertices.max(0)
+        if np.any(self.bounds[0] > hi+_EPS) or np.any(self.bounds[1] < lo-_EPS):
+            return None
+        hit = self._surface_hit(vertices, np.asarray(mesh.faces), lo, hi, tool)
+        if hit is NotImplemented:
+            return self.reference_contact(tool, transform)
+        if hit is not None:
+            return hit
+        if cached:
+            seeds = tool.seeds
+            contains = tool._contains
+        else:
+            components = [mesh] if mesh.body_count == 1 else mesh.split(only_watertight=False, repair=False)
+            seeds = np.array([s.vertices[0] for s in components]).reshape(-1, 3)
+            solids = [s for s in components if s.is_watertight]
+
+            def contains(points):
+                return _inside(solids, points)
+
+        point = self._contains(seeds @ rotation.T+offset)
+        if point is None:
+            inverse_point = contains((self.seeds-offset) @ rotation)
+            if inverse_point is not None:
+                point = inverse_point @ rotation.T+offset
+        if point is not None:
+            return Contact(tuple(point.tolist()), "contained")
+        return None
+
+    def reference_contact(self, tool, transform=None) -> Contact | None:
+        """Original exhaustive R-tree batch path, retained as a differential oracle."""
         cached = isinstance(tool, Obstacle)
         mesh = tool.mesh if cached else tool
         m = np.eye(4) if transform is None else transform

@@ -8,11 +8,10 @@ from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.Bnd import Bnd_Box
 from OCP.GCPnts import GCPnts_AbscissaPoint, GCPnts_UniformAbscissa
-from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane
+from OCP.GeomAbs import GeomAbs_Cylinder
 from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
 from OCP.GeomLProp import GeomLProp_SLProps
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
@@ -24,19 +23,24 @@ from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Trsf, gp_Vec
 from weldstudio.cad.importer import _children
 from weldstudio.core.models import WeldError, WeldPoint, WeldSeam, unit
 from weldstudio.core.schema import check_matrix
-from .detector import _concave, detect_fillets
+from .detector import _classifier, _concave, detect_fillets
 
 
 class _Face:
-    def __init__(self, face):
+    def __init__(self, face, plane_normal, edge_ids=()):
         self.face = face
-        self.surface = BRep_Tool.Surface_s(face)
-        self.adaptor = BRepAdaptor_Surface(face)
-        self.plane = self.adaptor.GetType() == GeomAbs_Plane
+        self.edge_ids = frozenset(edge_ids)
+        self.plane_normal = plane_normal
+        self.plane = plane_normal is not None
+        if not self.plane:
+            self.surface = BRep_Tool.Surface_s(face)
+            self.adaptor = BRepAdaptor_Surface(face)
         self.bounds = Bnd_Box()
         BRepBndLib.Add_s(face, self.bounds, False)
 
     def normal(self, point):
+        if self.plane:
+            return self.plane_normal
         projection = GeomAPI_ProjectPointOnSurf(point, self.surface)
         if not projection.NbPoints():
             return None
@@ -58,16 +62,22 @@ class _Face:
 class _Body:
     def __init__(self, geometry, part):
         loc = TopLoc_Location()
+        rotation = np.eye(3)
         if part is not None:
             check_matrix(part.matrix)
             tr = gp_Trsf()
             tr.SetValues(*part.matrix[:12])
             loc = TopLoc_Location(tr)
-        self.faces = [_Face(TopoDS.Face_s(f.shape.Moved(loc))) for f in geometry.faces.values()]
+            rotation = np.reshape(part.matrix, (4, 4))[:3, :3]
+        self.location = loc
+        self.edges = geometry.edges
+        self.faces = [_Face(TopoDS.Face_s(f.shape.Moved(loc)),
+                            None if f.normal is None else rotation @ f.normal, f.edge_ids)
+                      for f in geometry.faces.values()]
         self.classifiers, self.rays = [], []
         for solid in geometry.solids:
             shape = solid.Moved(loc)
-            self.classifiers.append(BRepClass3d_SolidClassifier(shape))
+            self.classifiers.append(_classifier(shape))
             ray = IntCurvesFace_ShapeIntersector()
             ray.Load(shape, 1e-6)
             self.rays.append(ray)
@@ -86,8 +96,7 @@ def _sections(a, b, gap):
     if a.bounds.Distance(b.bounds) > gap+1e-6:
         return [], 0.
     if a.plane and b.plane:
-        n, m = (np.array(f.adaptor.Plane().Axis().Direction().Coord()) for f in (a, b))
-        if abs(n @ m) > 1.-1e-9:
+        if abs(a.plane_normal @ b.plane_normal) > 1.-1e-9:
             return [], 0.
     edges = _section(a, b)
     if edges or gap == 0 or not (a.plane or b.plane):
@@ -99,11 +108,11 @@ def _sections(a, b, gap):
     if not distance.IsDone() or not 1e-6 < distance.Value() <= gap+1e-7:
         return [], 0.
     shift = gp_Vec(distance.PointOnShape1(1), distance.PointOnShape2(1))
-    if not shift.IsParallel(gp_Vec(plane.adaptor.Plane().Axis().Direction()), 1e-6):
+    if not shift.IsParallel(gp_Vec(*plane.plane_normal), 1e-6):
         return [], 0.
     tr = gp_Trsf()
     tr.SetTranslation(shift)
-    shifted = _Face(TopoDS.Face_s(other.face.Moved(TopLoc_Location(tr))))
+    shifted = _Face(TopoDS.Face_s(other.face.Moved(TopLoc_Location(tr))), other.plane_normal)
     return _section(plane, shifted), distance.Value()
 
 
@@ -210,7 +219,14 @@ def _detect(items, gap, angles, minimum, step, cell):
         for left, right in faces:
             if same and left.plane and right.plane:
                 continue
-            edges, distance = _sections(left, right, gap)
+            # Adjacent trimmed faces already encode their common section.
+            # Edge indices are local to one occurrence, never shared across parts.
+            shared = left.edge_ids & right.edge_ids if same else ()
+            if shared:
+                edges = [TopoDS.Edge_s(a.edges[i].shape.Moved(a.location)) for i in sorted(shared)]
+                distance = 0.
+            else:
+                edges, distance = _sections(left, right, gap)
             for edge in edges:
                 points = _points(edge, left, right, distance, classifiers, rays, angles, step)
                 if points:

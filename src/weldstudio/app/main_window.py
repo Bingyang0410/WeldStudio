@@ -22,7 +22,7 @@ from weldstudio.core.models import DEFAULT, PassSpec, Project, WeldError
 from weldstudio.core.schema import validate_pass
 from weldstudio.core.project_io import save_project, load_project
 from weldstudio.robot.mount import component_station, replace_arm, torch_mount
-from weldstudio.welds.creator import from_edge
+from weldstudio.welds.creator import center_and_ground_parts, from_edge
 from weldstudio.welds.csv_io import read_csv, write_csv
 from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
 from weldstudio.welds.editor import split_weld, trim_weld, join_welds
@@ -113,6 +113,9 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         action(file, "import", "导入 CAD", "cube", self.cad_dialog, "Ctrl+I")
         action(file, "xcaf", "导入 XCAF 装配体 (STEP)…", "cube", self.xcaf_dialog, toolbar=False)
+        ground = action(file, "center_and_ground", "一键居中落台 (归零原点)", "fit",
+                        self.center_and_ground_parts, toolbar=False)
+        ground.setStatusTip("将全部可见部件作为一个整体平移，XY 居中，最低点落到 Z=0")
         lib_action = action(file, "model_library", "模型库", "library", self.open_library, "Ctrl+L")
         action(file, "csv", "导入 CSV", "csv", self.csv_dialog)
         action(file, "export", "导出 CSV", "csv", self.export_dialog)
@@ -129,6 +132,7 @@ class MainWindow(QMainWindow):
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
         robot.addAction(lib_action)
+        robot.addAction(ground)
         action(robot, "cell_builder", "工作站搭建与配置…", "settings", self.cell_builder_dialog, toolbar=False)
         robot.addSeparator()
         for key, title, fn in (
@@ -779,6 +783,28 @@ class MainWindow(QMainWindow):
                 active = next(w for w in project.welds if w.id == active.id)
             self.viewport.draw(project, self.geometry, active, self.reports, self.sample, reset,
                                preview=preview)
+
+    def center_and_ground_parts(self, parts=None):
+        result = center_and_ground_parts(self.project, self.geometry, parts)
+        if self.correction is not None:
+            self.correction = self.correction_weld_ids = None
+            self.log("落台已清除旧位姿下的临时传感纠偏，请重新测量。")
+        self.clear_pick()
+        self.geometry_changed(reset=True)
+        self.properties.show_object(self.selected)
+        self.viewport.orient()
+
+        def xyz(values):
+            return "(" + ", ".join(f"{v:.3f}" for v in values) + ")"
+
+        def bounds(box):
+            return f"[{xyz(box[0])} ～ {xyz(box[1])}]"
+
+        self.log(f"归零落台 · 共 {len(result.part_ids)} 件 · 位移 {xyz(result.shift_mm)} mm · "
+                 f"原包围盒 {bounds(result.before_bounds)} → 归零后 {bounds(result.after_bounds)}")
+        if result.affected_weld_ids:
+            self.log(f"相对位置已改变，{len(result.affected_weld_ids)} 条跨件焊缝须重新识别。")
+        return result
 
     def geometry_changed(self, reset=False):
         self.modified()

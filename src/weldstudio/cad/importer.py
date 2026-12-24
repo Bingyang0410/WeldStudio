@@ -6,17 +6,22 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import trimesh
-from OCP.BRep import BRep_Tool
+from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+from OCP.BRepGProp import BRepGProp
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
-from OCP.GeomAbs import GeomAbs_Plane, GeomAbs_Line
+from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_Plane, GeomAbs_Line
+from OCP.GeomLib import GeomLib_IsPlanarSurface
+from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.IGESControl import IGESControl_Reader
 from OCP.STEPControl import STEPControl_Reader
-from OCP.TopAbs import TopAbs_FACE, TopAbs_EDGE, TopAbs_SOLID, TopAbs_REVERSED
+from OCP.TopAbs import (TopAbs_FACE, TopAbs_EDGE, TopAbs_SOLID, TopAbs_REVERSED,
+                        TopAbs_SHELL, TopAbs_SHAPE, TopAbs_VERTEX)
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS
+from OCP.TopoDS import TopoDS, TopoDS_Compound
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
 from weldstudio.core.assets import MAX_COMPONENT_BYTES
@@ -53,17 +58,134 @@ class Geometry:
     shape: object = None
     skipped_faces: int = 0
     kinematics: HeczKinematics | None = None
+    repaired_solids: int = 0
+    inverted_solids: int = 0
 
     def world_mesh(self, part):
         check_matrix(part.matrix)
         return self.mesh.copy().apply_transform(np.asarray(part.matrix).reshape(4, 4))
 
 
-def _children(shape, kind):
-    cursor = TopExp_Explorer(shape, kind)
+def _children(shape, kind, avoid=TopAbs_SHAPE):
+    cursor = TopExp_Explorer(shape, kind, avoid)
     while cursor.More():
         yield cursor.Current()
         cursor.Next()
+
+
+def _volume(solid):
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(solid, props)
+    return props.Mass()
+
+
+def _sew(items, *, cut=True):
+    sewing = BRepBuilderAPI_Sewing(.01, True, True, cut, False)
+    for item in items:
+        sewing.Add(item)
+    sewing.Perform()
+    shape = sewing.SewedShape()
+    solids, remaining = [], []
+    if not shape.IsNull():
+        for shell in _children(shape, TopAbs_SHELL):
+            if BRep_Tool.IsClosed_s(shell):
+                maker = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shell))
+                # Coincident sheets can form a topologically closed, zero-volume shell.
+                if maker.IsDone() and abs(_volume(maker.Solid())) > 1e-12:
+                    solids.append(maker.Solid())
+                    continue
+            remaining.append(shell)
+        remaining.extend(_children(shape, TopAbs_FACE, TopAbs_SHELL))
+    remaining.extend(sewing.DeletedFace(i+1) for i in range(sewing.NbDeletedFaces()))
+    return solids, remaining
+
+
+def _normalize(shape):
+    """Repair before deriving any mesh, classifier or face indices from the B-rep."""
+    solids = list(_children(shape, TopAbs_SOLID))
+    repaired = inverted = 0
+    if not solids and next(_children(shape, TopAbs_FACE), None) is not None:
+        # Preserve the source grouping first. Sewing touching plates together can
+        # otherwise pair the coincident edges of two different closed volumes.
+        loose = list(_children(shape, TopAbs_FACE, TopAbs_SHELL))
+        for shell in _children(shape, TopAbs_SHELL):
+            if shell.NbChildren() == 1:
+                loose.append(shell)
+                continue
+            made, residual = _sew([shell])
+            solids.extend(made)
+            loose.extend(residual)
+        # First pair full edges. Cutting the long edge of one plate to match
+        # the short edge of a touching plate can sew two volumes inside out.
+        for cut in (False, True):
+            if loose:
+                made, loose = _sew(loose, cut=cut)
+                solids.extend(made)
+        repaired = len(solids)
+    else:
+        loose = list(_children(shape, TopAbs_SHELL, TopAbs_SOLID))
+        loose.extend(_children(shape, TopAbs_FACE, TopAbs_SHELL))
+    for i, solid in enumerate(solids):
+        if _volume(solid) < 0:
+            solids[i] = solid.Reversed()
+            if not _volume(solids[i]) > 0:
+                raise WeldError("ERR_CAD", "实体朝向修正后仍无正体积")
+            inverted += 1
+    if not (repaired or inverted):
+        return shape, 0, 0
+    if shape.ShapeType() == TopAbs_SOLID:
+        return solids[0], repaired, inverted
+    builder, result = BRep_Builder(), TopoDS_Compound()
+    builder.MakeCompound(result)
+    loose.extend(_children(shape, TopAbs_EDGE, TopAbs_FACE))
+    loose.extend(_children(shape, TopAbs_VERTEX, TopAbs_EDGE))
+    for item in solids+loose:
+        builder.Add(result, item)
+    return result, repaired, inverted
+
+
+def _edge_points(curve, first, last, samples):
+    linear = curve.GetType() == GeomAbs_Line
+    if linear:
+        return np.array([curve.Value(t).Coord() for t in (first, last)]), True
+    params = np.linspace(first, last, max(33, samples))
+    if curve.GetType() == GeomAbs_BSplineCurve:
+        # Uniform sampling alone can step across an entire short knot span.
+        knots = [t for t in curve.BSpline().Knots() if first < t < last]
+        if knots:
+            spans = np.array([first, *knots, last])
+            params = np.unique(np.r_[params, knots, (spans[1:]+spans[:-1])*.5])
+    points = np.array([curve.Value(t).Coord() for t in params])
+    chord = points[-1]-points[0]
+    length = np.linalg.norm(chord)
+    if length > 1e-6:
+        direction = chord/length
+        offsets = points-points[0]
+        distance = offsets @ direction
+        if (np.all(np.diff(distance) >= 0) and
+                np.max(np.linalg.norm(offsets-distance[:, None]*direction, axis=1)) < .01):
+            return points[[0, -1]], True
+    if len(params) != samples:
+        points = np.array([curve.Value(t).Coord() for t in np.linspace(first, last, samples)])
+    return points, False
+
+
+def _plane_normal(face, surface, triangles):
+    if surface.GetType() == GeomAbs_Plane:
+        return np.array(surface.Plane().Axis().Direction().Coord())
+    # The overload with an output location returns the *local* surface.
+    loc = TopLoc_Location()
+    check = GeomLib_IsPlanarSurface(BRep_Tool.Surface_s(face, loc), .01)
+    if not check.IsPlanar():
+        return None
+    direction = check.Plan().Axis().Direction().Transformed(loc.Transformation())
+    normal = np.array(direction.Coord())
+    # The fitted plane can choose either sign. Match the surface's UV winding
+    # before applying the topological reversal to both mesh and normal.
+    a, b, c = triangles.transpose(1, 0, 2)
+    if np.cross(b-a, c-a).sum(axis=0) @ normal < 0:
+        normal *= -1
+    return normal/np.linalg.norm(normal)
 
 
 def _mesh_params(face_count, tolerance=None):
@@ -77,6 +199,7 @@ def _mesh_params(face_count, tolerance=None):
 
 
 def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, source_format="STEP"):
+    shape, repaired, inverted = _normalize(shape)
     face_map = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_FACE, face_map)
     tol, def_ang, def_samples = _mesh_params(face_map.Extent(), tolerance)
@@ -96,9 +219,8 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, sourc
         first, last = curve.FirstParameter(), curve.LastParameter()
         if not (np.isfinite(first) and np.isfinite(last)):
             continue
-        linear = curve.GetType() == GeomAbs_Line
-        params = np.linspace(first, last, 2 if linear else samples)
-        edges[i] = Edge(i, np.array([curve.Value(t).Coord() for t in params]), linear, edge)
+        points, linear = _edge_points(curve, first, last, samples)
+        edges[i] = Edge(i, points, linear, edge)
     ids, vert_blocks, cell_blocks = [], [], []
     vert_offset, skipped = 0, 0
     for i, item in enumerate(_children(shape, TopAbs_FACE), 1):
@@ -112,9 +234,7 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, sourc
         tr = loc.Transformation()
         nodes = np.array([tri.Node(j+1).Transformed(tr).Coord() for j in range(tri.NbNodes())])
         cells = np.array([tri.Triangle(j+1).Get() for j in range(tri.NbTriangles())])-1
-        normal = None
-        if surface.GetType() == GeomAbs_Plane:
-            normal = np.array(surface.Plane().Axis().Direction().Coord())
+        normal = _plane_normal(face, surface, nodes[cells])
         if face.Orientation() == TopAbs_REVERSED:
             cells = cells[:, ::-1]
             if normal is not None:
@@ -133,7 +253,8 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, sourc
     if len(ids) <= 200_000:
         mesh.merge_vertices()
     solids = [TopoDS.Solid_s(s) for s in _children(shape, TopAbs_SOLID)]
-    return Geometry(mesh, np.array(ids), edges, faces, solids, shape, skipped_faces=skipped)
+    return Geometry(mesh, np.array(ids), edges, faces, solids, shape, skipped_faces=skipped,
+                    repaired_solids=repaired, inverted_solids=inverted)
 
 
 def read_geometry(part):
@@ -153,15 +274,17 @@ def read_geometry(part):
             return Geometry(mesh, np.arange(1, len(mesh.faces)+1), edges)
         if part.format in ("step", "stp"):
             reader, kind = STEPControl_Reader(), "STEP"
+            if reader.ReadStream("source.step", BytesIO(part.data)) != IFSelect_RetDone or not reader.TransferRoots():
+                raise ValueError("STEP 读取失败")
         elif part.format in ("igs", "iges"):
             reader, kind = IGESControl_Reader(), "IGES"
+            with TemporaryDirectory() as folder:
+                filename = Path(folder)/"source.iges"
+                filename.write_bytes(part.data)
+                if reader.ReadFile(str(filename)) != IFSelect_RetDone or not reader.TransferRoots():
+                    raise ValueError("IGES 读取失败")
         else:
             raise ValueError("仅支持 STEP / STP / IGES / IGS / STL / HECZ / HEMZ")
-        with TemporaryDirectory() as folder:
-            filename = Path(folder)/f"source.{kind.lower()}"
-            filename.write_bytes(part.data)
-            if reader.ReadFile(str(filename)) != IFSelect_RetDone or not reader.TransferRoots():
-                raise ValueError(f"{kind} 读取失败")
         geometry = tessellate(reader.OneShape(), source_format=kind)
         if not np.isfinite(geometry.mesh.vertices).all():
             raise ValueError(f"{kind} 顶点含非有限数值")

@@ -1,6 +1,7 @@
 """Whole-cell collision queries. The caller owns one StaticScene per geometry snapshot."""
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from io import BytesIO
 from itertools import combinations
 from time import perf_counter
@@ -19,7 +20,7 @@ from weldstudio.robot.kinematics import (
 )
 from weldstudio.robot.limits import check_jump, check_limits, check_singularity, check_wrap
 from . import torch
-from .checker import Obstacle
+from .checker import Obstacle, _REFERENCE
 
 
 def _matrix(value):
@@ -123,6 +124,7 @@ class StaticScene:
         self.flange_tcp = _matrix(project.cell.tcp_matrix)
         self.options = {p.id: p for p in project.positioners}
         self.platform_home = {}
+        self._inverse_home = {}
         if positioner_meshes and not positioner_meshes.keys() <= self.options.keys():
             raise WeldError("ERR_REFERENCE", "平台网格对应的变位机不存在")
 
@@ -172,6 +174,7 @@ class StaticScene:
                      _platform(pos.kind) if platform is None else platform)
             self.platform_home[pos.id] = _positioner_pose(
                 pos, self.parents[pos.parent], tuple(a.home for a in pos.axes))
+            self._inverse_home[pos.id] = np.linalg.inv(self.platform_home[pos.id])
         for obj, platform in self.mounts.items():
             if platform not in self.options or not any(k+obj in self.home for k in ("part:", "fixture:")):
                 raise WeldError("ERR_REFERENCE", f"无效挂载 {obj} → {platform}")
@@ -195,7 +198,7 @@ class StaticScene:
                     if not axis.operating_limit[0] <= value <= axis.operating_limit[1]:
                         diagnostics.append(Diagnostic(PE_JOINT_LIMIT, dict(
                             joint=f"{uid}/{index}", q=float(value), limit=list(axis.operating_limit))))
-                deltas[uid] = frame @ np.linalg.inv(home)
+                deltas[uid] = frame @ (np.linalg.inv(home) if _REFERENCE.get() else self._inverse_home[uid])
             else:
                 frame, deltas[uid] = home, np.eye(4)
             platforms[uid] = frame
@@ -282,6 +285,12 @@ def build_world(project, robot_model, kin, q_deg, *, static_scene=None, position
     return _assemble(scene, q_deg, scene.placement(positioner_joints))
 
 
+@lru_cache(maxsize=32)
+def _body_pairs(count):
+    # Only cache indices, never the exemption policy or a previous pose.
+    return np.triu_indices(count, k=1)
+
+
 def check_world(world, allowed_pairs=None) -> list[CollisionHit]:
     """Check all distinct bodies except explicit pairs. An empty set disables all exemptions."""
     allowed = world.allowed_pairs if allowed_pairs is None else {_pair(*p) for p in allowed_pairs}
@@ -290,9 +299,11 @@ def check_world(world, allowed_pairs=None) -> list[CollisionHit]:
     rot = matrices[:, :3, :3]
     center = (rot @ np.array([b.obstacle.center for b in bodies])[:, :, None])[:, :, 0] + matrices[:, :3, 3]
     radius = (abs(rot) @ np.array([b.obstacle.radius for b in bodies])[:, :, None])[:, :, 0]
-    i, j = np.triu_indices(len(bodies), k=1)
+    reference = _REFERENCE.get()
+    i, j = np.triu_indices(len(bodies), k=1) if reference else _body_pairs(len(bodies))
     candidates = (abs(center[i]-center[j]) <= radius[i]+radius[j]+1e-7).all(1)
     hits = []
+    inverses = {}
     for a, b in zip(i[candidates], j[candidates]):
         left, right = bodies[a], bodies[b]
         if _pair(left.key, right.key) in allowed:
@@ -301,7 +312,9 @@ def check_world(world, allowed_pairs=None) -> list[CollisionHit]:
         tool, target = left, right
         if len(tool.obstacle.mesh.faces) > len(target.obstacle.mesh.faces):
             tool, target = target, tool
-        relative = np.linalg.inv(target.matrix) @ tool.matrix
+        if reference or target.key not in inverses:
+            inverses[target.key] = np.linalg.inv(target.matrix)
+        relative = inverses[target.key] @ tool.matrix
         contact = target.obstacle.contact(tool.obstacle, relative)
         if contact is None:
             continue
