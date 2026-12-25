@@ -1,4 +1,5 @@
 """Main-thread glue for a cell, program, background scan and inspected station."""
+from bisect import bisect_left
 from copy import deepcopy
 from dataclasses import replace
 
@@ -6,19 +7,25 @@ from PySide6.QtCore import QObject, Qt, QTimer, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
 
-from weldstudio.core.models import PE_COLLISION, PE_JOINT_LIMIT, WeldError, uid
+from weldstudio.collision.scene import build_dual_home_world, check_world
+from weldstudio.core.models import (DUAL_PE_CODES, PE_COLLISION, PE_JOINT_LIMIT, PE_NOT_CHECKED,
+                                    PE_SADDLE_GAP, WeldError, uid)
 from weldstudio.core.project_io import validate_project
 from weldstudio.robot import load_robot
-from weldstudio.trajectory.diagnostics import diagnose_plan, fully_clear
+from weldstudio.robot.dual_arm import STRATEGY_SPATIAL, DualAssignmentResult, assign_dual_welds
+from weldstudio.trajectory.diagnostics import diagnose_plan, diagnose_station, fully_clear
+from weldstudio.trajectory.dual_plan import DualPlaybackFrame, DualSolvedTrajectory
 from weldstudio.trajectory.program import home_axes, make_program
 from .robot_view import RobotView
-from .scan_worker import AngleScan, HealScan, ScanJobs
+from .scan_worker import AngleScan, DualScan, HealScan, ScanJobs
 from .timeline import PHASE
 
 
 def describe(event):
     d = event.detail
-    if event.code == PE_COLLISION:
+    if event.code == PE_SADDLE_GAP:
+        return f"滑鞍中心距 {d['gap_mm']:.2f} mm    /    最小要求 {d['min_gap_mm']:.2f} mm"
+    if event.code == PE_COLLISION or event.code in DUAL_PE_CODES:
         point = d["point_mm"]
         where = "   @   "+", ".join(f"{x:.1f}" for x in point)+" mm" if point else ""
         return "  /  ".join(d["names"])+where
@@ -43,6 +50,11 @@ class Workstation(QObject):
         self.timer.setInterval(180)
         self.timer.timeout.connect(lambda: window.guard(self.start))
         self.kin = self.view = self.solved = None
+        self.dual_solved: DualSolvedTrajectory | None = None
+        self.kins, self.robot_order = {}, []
+        self.dual_strategy = STRATEGY_SPATIAL
+        self.dual_assignment: DualAssignmentResult | None = None
+        self.home_hits = ()
         self.busy = False
         self.healing = False
         self.diagnosis = self.last_heal = None
@@ -54,17 +66,43 @@ class Workstation(QObject):
         if self.kin:
             return next((p for p in self.w.project.programs if p.robot_id == self.kin.model.id), None)
 
+    @property
+    def is_dual(self):
+        return len(self.kins) == 2
+
+    def assign_dual(self, strategy=None):
+        if not self.is_dual:
+            self.dual_assignment = None
+            return None
+        result = assign_dual_welds(self.w.display_project(), self.kins, geometry=self.w.geometry,
+                                   strategy=self.dual_strategy if strategy is None else strategy)
+        self.dual_strategy = result.strategy
+        self.dual_assignment = result
+        if self.view:
+            self.view.dual_assignment = result
+        return result
+
     def install(self, kin):
+        arms = list(kin) if isinstance(kin, (list, tuple)) else ([kin] if kin else [])
+        self.kins = {k.model.id: k for k in arms}
+        self.robot_order = list(self.kins)
+        self.home_hits = ()
+        kin = arms[0] if arms else None
         self.kin, self.view = kin, None
+        self.dual_strategy = STRATEGY_SPATIAL
+        self.dual_assignment = None
+        self.w.dual_menu.menuAction().setVisible(self.is_dual)
         self.last_optimization = None
         self.axes, self.limits = home_axes(self.w.project), {}
         self.panel.setVisible(bool(kin))
         self.w.diagnostic_bar.setVisible(bool(kin))
+        for button in self.w.diagnostic_bar.buttons.values():
+            button.setVisible(not self.is_dual)
         for step in self.w.steps:
             step.setVisible(not kin)
         self.w.actions_by_key["add_arm"].setEnabled(not kin)
         for key in ("generate", "generate_one", "scan", "show_robot", "optimize"):
-            self.w.actions_by_key[key].setEnabled(bool(kin))
+            self.w.actions_by_key[key].setEnabled(bool(kin) and (key in ("show_robot", "scan") or not self.is_dual))
         self.w.actions_by_key["check"].setVisible(not kin)
         self.w.actions_by_key["create"].setEnabled(not kin)
         self.w.pick_mode.setVisible(not kin)
@@ -73,7 +111,7 @@ class Workstation(QObject):
         self.w.tabs.setTabText(1, "整机诊断" if kin else "碰撞诊断")
         self.w.gap.setVisible(not kin)
         self.w.gap_label.setVisible(not kin)
-        self.w.resizeDocks([self.w.bottom], [360 if kin else 212], Qt.Vertical)
+        self.w.resizeDocks([self.w.bottom], [380 if self.is_dual else 360 if kin else 212], Qt.Vertical)
         table = self.w.table
         table.setRowCount(0)
         table.setColumnCount(6)
@@ -84,7 +122,11 @@ class Workstation(QObject):
                 self.w.log(f"{kin.model.name}    ·    {warning}")
             units = "关节位置 (° / mm)" if any(j.kind == "prismatic" for j in kin.active) else f"关节角   J1 → J{kin.dof}  (°)"
             table.setHorizontalHeaderLabels(["错误码 / 状态", "阶段 / 段序", "站位", "时间", units, "冲突对象与详情"])
-            for i, width in enumerate((204, 134, 76, 86, 372)):
+            widths = (204, 134, 76, 86, 372)
+            if self.is_dual:
+                table.setHorizontalHeaderLabels(["错误码 / 状态", "联合时刻", "Arm-1 阶段", "Arm-2 阶段", "对象", "诊断详情 / 接触点 XYZ"])
+                widths = (238, 116, 142, 142, 118)
+            for i, width in enumerate(widths):
                 header.setSectionResizeMode(i, QHeaderView.Interactive)
                 table.setColumnWidth(i, width)
             self.rebuild()
@@ -92,10 +134,28 @@ class Workstation(QObject):
             table.setHorizontalHeaderLabels(["焊缝", "状态", "采样点", "路径位置", "TCP 坐标  (mm)", "干涉对象 / 位置"])
 
     def rebuild(self):
-        self.view = RobotView(self.w.viewport, self.w.display_project(), self.kin, self.w.geometry)
+        project = self.w.display_project()
+        arms = list(self.kins.values()) if self.is_dual else self.kin
+        self.view = RobotView(self.w.viewport, project, arms, self.w.geometry)
+        if self.is_dual:
+            self.view.dual_assignment = self.dual_assignment
+            self.refresh_dual_home()
         # Geometry was built at the corrected pose. Read visibility and program
         # edits from the nominal project when updating actors.
         self.view.project = self.w.project
+
+    def refresh_dual_home(self):
+        world = build_dual_home_world(self.w.display_project(), self.kins, self.w.geometry, self.axes)
+        self.home_hits = tuple(check_world(world))
+        self.view.home_hits = self.home_hits
+        self.view.update_home(self.axes)
+        self.w.summary.setText(self.home_summary)
+
+    @property
+    def home_summary(self):
+        state = f"COLLISION · {len(self.home_hits)} 对干涉" if self.home_hits else "CLEAR · 0 对干涉"
+        pose = "Home" if self.axes == home_axes(self.w.project) else "外轴预览"
+        return f"双臂 {pose} 静态碰撞检查    /    {state}"
 
     def clear(self):
         self.timer.stop()
@@ -105,21 +165,34 @@ class Workstation(QObject):
         self.diagnosis = self.last_heal = None
         self.w.diagnostic_bar.reset()
         self.w.actions_by_key["cancel_scan"].setEnabled(False)
-        self.solved = None
+        previous_dual = self.dual_solved
+        self.solved = self.dual_solved = None
+        if previous_dual and self.is_dual:
+            # May be inside a weld checkbox signal. Keep its QTreeWidgetItem alive.
+            root = self.w.program_root
+            root.setText(0, "轨迹程序   ·   待复验")
+            for i in range(root.childCount()):
+                root.child(i).takeChildren()
+                root.child(i).setText(0, f"Arm-{i+1}")
         self.rows.clear()
         self.w.table.setRowCount(0)
         if self.w.hecz_preview.part:
             self.w.hecz_preview.clear_demo()
             self.panel.load(None, None, preview=True)
         else:
-            self.panel.load(self.program, None)
+            self.panel.load(None if self.is_dual else self.program, None)
         if self.view:
             self.view.set_path(None)
             self.view.update_home(self.axes)
         self.w.summary.setStyleSheet("")
         self.w.summary.setText("待规划" if self.kin else "待检测")
 
+    def _require_single(self):
+        if self.is_dual:
+            raise WeldError("ERR_PROGRAM", "此操作仅用于单臂，请按 F8 执行双臂联合规划")
+
     def generate(self, welds=None):
+        self._require_single()
         if self.w.hecz_preview.part:
             self.w.select("cell", None)
         project = self.w.project
@@ -185,6 +258,9 @@ class Workstation(QObject):
                         spec = process.passes[seg.pass_index] if seg.pass_index is not None else None
                         seg.process = process.name
                         seg.speed_mm_s = spec.speed_mm_s if spec and spec.speed_mm_s else process.speed_mm_s
+        if self.is_dual:
+            self.w.refresh_dual_assignment()
+            return
         if changed:
             self.w.refresh_tree()
             if passes_changed:
@@ -203,7 +279,11 @@ class Workstation(QObject):
             return
         if rebuild:
             self.rebuild()
-        if self.program:
+        if self.is_dual:
+            if not rebuild:
+                self.refresh_dual_home()
+            self.w.summary.setText(self.home_summary)
+        elif self.program:
             self.w.summary.setText("参数已更改，准备重算")
             self.timer.start()
 
@@ -212,6 +292,8 @@ class Workstation(QObject):
         q[i] = value
         self.axes[uid] = tuple(q)
         self.edited()
+        if self.is_dual and self.w.selected[0] == "robot":
+            self.w.properties.show_object(self.w.selected)
 
     def limit_changed(self, joint, value):
         self.limits[joint.name] = (value, joint.upper)
@@ -241,6 +323,7 @@ class Workstation(QObject):
             return program
 
     def start_heal(self):
+        self._require_single()
         if self.busy or not self.kin:
             raise WeldError("ERR_PROGRAM", "请等待扫描完成并确认当前工作站")
         if self.w.hecz_preview.part:
@@ -269,7 +352,23 @@ class Workstation(QObject):
         self.w.statusBar().showMessage(stage+" · "+label)
         self.w.diagnostic_bar.message(stage, label, "正在工程副本上试算。可随时取消扫描，原工程保持不变。")
 
-    def start(self, *, optimize_id=None):
+    def start(self, *, optimize_id=None, resolve_conflicts=True):
+        if self.is_dual:
+            if optimize_id:
+                self._require_single()
+            if self.w.hecz_preview.part:
+                self.w.select("cell", None)
+            if not self.assign_dual().assignments:
+                raise WeldError("ERR_PROGRAM", "请先启用至少一条可分配的焊缝")
+            self.clear()
+            if self.w.selected[0] in ("welds_root", "weld_group"):
+                self.w.properties.show_object(self.w.selected)
+            self.busy = True
+            self.w.actions_by_key["cancel_scan"].setEnabled(True)
+            self.w.summary.setText("双臂联合规划中…")
+            self.w.log("后台双臂独立求解与联合时空检查    ·    "+self.dual_assignment.summary_zh)
+            return self.jobs.start(self.w.display_project(), None, self.axes, self.limits,
+                                   dual_strategy=self.dual_strategy, resolve_conflicts=resolve_conflicts)
         if not self.kin:
             return
         if self.w.hecz_preview.part:
@@ -309,7 +408,9 @@ class Workstation(QObject):
     @Slot(int, int, int)
     def progress(self, version, current, total):
         if version == self.jobs.current_version:
-            self.w.summary.setText(f"整机扫描中    {current} / {total} 段")
+            text = (f"双臂规划与复验    {current} / {total}" if self.is_dual
+                    else f"整机扫描中    {current} / {total} 段")
+            self.w.summary.setText(text)
 
     @Slot(int, object)
     def finished(self, version, result):
@@ -324,6 +425,17 @@ class Workstation(QObject):
         if isinstance(result, Exception):
             self.w.summary.setText("规划失败")
             self.w.log(str(result))
+            return
+        if isinstance(result, DualScan):
+            if self.jobs.cancelling or result.solved.cancelled:
+                self.w.summary.setText("已取消 · PE_NOT_CHECKED")
+                self.w.log("双臂扫描已取消，未采纳未完成的轨迹。")
+                self.w.diagnostic_bar.message("未完成", "双臂扫描已取消", "请按 F8 重新复验。", "warning")
+            elif (result.solved.strategy != self.dual_strategy
+                  or not result.solved.matches_source(self.w.display_project())):
+                self.w.summary.setText("工程已变化，请重新扫描")
+            else:
+                self.show_dual_result(result.solved)
             return
         if self.program != self.pending_program:
             self.w.summary.setText("程序已变化，请重新扫描")
@@ -432,6 +544,7 @@ class Workstation(QObject):
             self.w.clear_pick()
             self.w.project = candidate
             self.kin = replace(self.kin, model=candidate.robots[0])
+            self.kins[self.kin.model.id] = self.kin
             self.last_optimization = None
             if self.w.correction is None:
                 self.w.operation_note.clear()
@@ -447,7 +560,78 @@ class Workstation(QObject):
         self.show_result(solved, healed=result.changed)
         self.w.log(result.summary_zh)
 
+    def show_dual_result(self, result):
+        if result.cancelled or not result.matches_source(self.w.display_project()):
+            raise WeldError("ERR_PROGRAM", "双臂规划已取消或工程已变更")
+        self.dual_solved = result
+        self.dual_strategy = result.strategy
+        self.dual_assignment = self.view.dual_assignment = result.assignment
+        self.w.refresh_tree()
+        if self.w.selected[0] in ("welds_root", "weld_group", "weld"):
+            self.w.properties.show_object(self.w.selected)
+        self.view.set_path(result)
+        self.panel.load(None, result)
+        self.fill_dual_table()
+        self.w.diagnostic_bar.present_dual(result, result.conflicts[0] if result.conflicts else None)
+        msg = (f"{result.status}    /    联合采样 {len(result.sample_times_s)} 帧    ·    "
+               f"冲突 {len(result.conflicts)} 处    ·    总节拍 {result.duration_s:.2f} s")
+        self.w.summary.setText(msg)
+        self.w.summary.setStyleSheet("color:#087453;font-weight:600" if result.status == "CLEAR" else "color:#bf3240")
+        for line in result.resolution_log:
+            self.w.log(line)
+        self.w.log(msg)
+        wait = sum(b.wait_end_s-b.wait_start_s for b in result.sync_barriers)
+        clearance = "未确认" if result.min_clearance_mm is None else f"{result.min_clearance_mm:.2f} mm"
+        metric = "提效" if result.status == "CLEAR" else "未通过 · 试算倍率"
+        self.w.log(f"单臂参考 {result.single_arm_reference_s:.2f} s    ·    {metric} {result.speedup_ratio:.2f}×"
+                   f"    ·    同步等待 {len(result.sync_barriers)} 次 / {wait:.2f} s    ·    采样净距下界 {clearance}")
+        if result.observed_min_saddle_gap_mm is not None:
+            self.w.log(f"滑鞍最小中心距 {result.observed_min_saddle_gap_mm:.2f} mm，要求 ≥ {result.min_saddle_gap_mm:g} mm")
+        self.w.tabs.setCurrentIndex(1)
+        self.w.stage(4)
+
+    def fill_dual_table(self):
+        s = self.dual_solved
+        rows = [(c.t_s, c, "双臂", None, describe(c)) for c in s.conflicts]
+        for slot, arm in enumerate(s.arm_trajectories.values(), 1):
+            for i, frame in enumerate(arm.frames):
+                issues = diagnose_station(self.w.project, frame, arm.kin, i)
+                for event, issue in zip(frame.diagnostics, issues):
+                    rows.append((frame.t_s, event, f"Arm-{slot}", issue, describe(event)))
+        for wid in s.assignment.unassigned_weld_ids:
+            weld = next(w for w in self.w.project.welds if w.id == wid)
+            rows.append((0., None, "未分配", None, f"{weld.name} 双臂均不可达，未扫描"))
+        if not rows:
+            rows = [(f.t_s, None, f"Arm-{slot}", None, f"第 {f.segment_index+1} 段通过联合复验")
+                    for slot, arm in enumerate(s.arm_trajectories.values(), 1)
+                    for i, f in enumerate(arm.frames)
+                    if i == 0 or f.segment_index != arm.frames[i-1].segment_index]
+        self.rows = sorted(rows, key=lambda r: r[0])
+        table = self.w.table
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(rows))
+            for row, (t, event, target, issue, detail) in enumerate(self.rows):
+                phases = []
+                for arm in s.arm_trajectories.values():
+                    idx = bisect_left(arm.frames, t, key=lambda f: f.t_s)
+                    phases.append(PHASE[arm.frames[min(idx, len(arm.frames)-1)].phase])
+                code = event.code if event else PE_NOT_CHECKED if target == "未分配" else s.status
+                for col, value in enumerate((code, f"{t:.3f} s", *phases, target, detail)):
+                    item = QTableWidgetItem("  "+value)
+                    item.setToolTip(value)
+                    if col == 0:
+                        item.setForeground(QColor("#007950" if code == "CLEAR" else "#cb2442"))
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                    table.setItem(row, col, item)
+        finally:
+            table.setUpdatesEnabled(True)
+
     def show_result(self, result, *, healed=False):
+        if isinstance(result, DualSolvedTrajectory):
+            return self.show_dual_result(result)
         self.solved = result
         report = result.report
         self.diagnosis = diagnose_plan(self.w.project, result, self.kin, self.w.geometry)
@@ -507,6 +691,12 @@ class Workstation(QObject):
             table.setUpdatesEnabled(True)
 
     def locate(self, row):
+        if self.dual_solved and 0 <= row < len(self.rows):
+            t, event, _, issue, _ = self.rows[row]
+            self.timeline.pause()
+            self.timeline.seek(t)
+            self.w.diagnostic_bar.present_dual(self.dual_solved, event, issue)
+            return
         if not self.solved or not 0 <= row < len(self.rows):
             return
         if self.w.hecz_preview.part:
@@ -526,7 +716,10 @@ class Workstation(QObject):
 
     def pose(self, frame):
         if self.view and not self.panel.preview:
-            self.view.pose(frame)
+            if isinstance(frame, DualPlaybackFrame):
+                self.view.pose_dual(frame)
+            else:
+                self.view.pose(frame)
 
     def draw(self, reset=False):
         active = self.w.active()
@@ -544,11 +737,16 @@ class Workstation(QObject):
         self.jobs.shutdown()
 
 
+def load_arms(project):
+    return [_load(arm, project.assets) for arm in project.robots]
+
+
 def load_arm(project):
-    if not project.robots:
-        return None
-    arm = project.robots[0]
-    kin = load_robot(arm, project.assets)
+    return _load(project.robots[0], project.assets) if project.robots else None
+
+
+def _load(arm, assets):
+    kin = load_robot(arm, assets)
     if not kin.dof:
         raise WeldError("ERR_PROGRAM", "工作站需要可动关节")
     return kin

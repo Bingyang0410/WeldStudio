@@ -11,7 +11,7 @@ from typing import Literal
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from weldstudio.core.models import IDENTITY, PHASES, WeldError
+from weldstudio.core.models import DUAL_PHASES, IDENTITY, PHASES, SYNC_WAIT_PHASE, WeldError
 from weldstudio.core.schema import check_matrix
 from weldstudio.robot.kinematics import world_tcp
 from weldstudio.trajectory.program import pass_weld
@@ -134,7 +134,7 @@ def require_exportable(solved, *, allow_unsafe=False):
     """Never fabricate commanded joints. Drafts may contain solved collisions/warnings only."""
     if type(allow_unsafe) is not bool:
         raise WeldError("ERR_EXPORT_OPTION", "allow_unsafe 必须为布尔值")
-    if solved is None or not solved.frames:
+    if solved is None or not getattr(solved, "frames", None):
         _unsafe("请先完成整机规划与扫描")
     report = solved.report
     counts = ", ".join(f"{k}={n}" for k, n in sorted(report.code_counts.items()))
@@ -189,6 +189,8 @@ def _arc_event(i, first, last):
 
 
 def require_current_source(project, solved):
+    if len(project.robots) > 1:
+        _unsafe("多臂工作站需联合复验，请使用双臂成对导出")
     robot = next((r for r in project.robots if r.id == solved.program.robot_id), None)
     if robot is None or robot.id != solved.kin.model.id:
         _unsafe("机器人与求解结果不匹配")
@@ -200,12 +202,21 @@ def require_current_source(project, solved):
 def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
              allow_unsafe=False, user_frame_matrix=IDENTITY, joint_speed_pct=20) -> TrajectoryIR:
     warnings = require_exportable(solved, allow_unsafe=allow_unsafe)
+    robot = require_current_source(project, solved)
+    return _build_ir(project, solved, robot, program_name=program_name, uframe_num=uframe_num,
+                     utool_num=utool_num, user_frame_matrix=user_frame_matrix, joint_speed_pct=joint_speed_pct,
+                     allow_unsafe=allow_unsafe, warnings=warnings)
+
+
+def _build_ir(project, solved, robot, *, program_name=None, uframe_num=1, utool_num=1,
+              user_frame_matrix=IDENTITY, joint_speed_pct=20, allow_unsafe=False, warnings=(), dual=False):
+    """Shared point conversion after the appropriate single or joint source check."""
+    phases = DUAL_PHASES if dual else PHASES
     for key, n, lo, hi in (("UFRAME", uframe_num, 0, 99), ("UTOOL", utool_num, 0, 99),
                            ("joint_speed_pct", joint_speed_pct, 1, 100)):
         if type(n) is not int or not lo <= n <= hi:
             raise WeldError("ERR_EXPORT_OPTION", f"{key} 应为 {lo}–{hi} 的整数")
     program = solved.program
-    robot = require_current_source(project, solved)
     base, tcp, user = map(_matrix, (solved.base, solved.flange_tcp, user_frame_matrix))
     if not (np.allclose(base, _matrix(robot.base_matrix), atol=1e-8, rtol=0)
             and np.allclose(tcp, _matrix(project.cell.tcp_matrix), atol=1e-8, rtol=0)):
@@ -232,7 +243,7 @@ def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
     points, summaries = [], []
     for i, (f, sample) in enumerate(zip(solved.frames, solved.report.samples), 1):
         segment = program.segments[f.segment_index]
-        if (f.phase not in PHASES or (segment.phase, segment.weld_id) != (f.phase, f.weld_id)
+        if (f.phase not in phases or (segment.phase, segment.weld_id) != (f.phase, f.weld_id)
                 or not isfinite(segment.speed_mm_s) or segment.speed_mm_s <= 0):
             _unsafe(f"程序段与点位不一致 P[{i}]")
         q = tuple(f.joints_deg)
@@ -245,8 +256,12 @@ def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
             _unsafe(f"外轴向量不完整 P[{i}]")
         axes = {k: tuple(map(float, f.positioner_joints[k])) for k in external_units}
         world = _matrix(f.tcp_matrix)
-        if (not np.allclose(world, _matrix(sample.matrix), atol=1e-6, rtol=0)
-                or not np.allclose(world, world_tcp(solved.kin, q, solved.base_at(axes), tcp), atol=1e-6, rtol=0)):
+        recorded = _matrix(sample.matrix)
+        actual = world_tcp(solved.kin, q, solved.base_at(axes), tcp)
+        if (not np.allclose(world, recorded, atol=1e-6, rtol=0)
+                or not np.allclose(world, actual, atol=1e-6, rtol=0)
+                or dual and (not np.allclose(actual, recorded, atol=1e-6, rtol=0)
+                             or any(np.linalg.norm(actual[:3, 3]-m[:3, 3]) > 1e-6 for m in (world, recorded)))):
             _unsafe(f"TCP 与检测记录或 FK 不一致 P[{i}]")
         local = user_world @ world
         xyz, wpr = matrix_to_xyz_wpr(local)
@@ -262,7 +277,7 @@ def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
             if i == first:
                 summaries.append(_summary(settings, weld, segment, f.segment_index, first, last))
             process = summaries[-1].process
-        motion = "joint" if f.phase in ("home", "transition", "park") else "linear"
+        motion = "joint" if f.phase in ("home", "transition", "park", SYNC_WAIT_PHASE) else "linear"
         points.append(IRPoint(i, f.segment_index, f.phase, f.weld_id, weld.name if weld else None,
                               motion, q, axes, xyz, wpr, tuple(map(tuple, local.tolist())),
                               segment.speed_mm_s, joint_speed_pct, process, event, f.status, f.t_s,

@@ -26,8 +26,11 @@ def evaluate_timeline(solved: SolvedTrajectory, t_s: float) -> PlaybackFrame:
     if t < b.t_s:
         a = solved.frames[i-1]
         u = (t-a.t_s)/(b.t_s-a.t_s)
-        axes = {k: _blend(a.positioner_joints[k], v, u) for k, v in axes.items()}
-        q = None if q is None or a.joints_deg is None else _blend(a.joints_deg, q, u)
+        # Identical endpoints must stay bit-exact through a hold, including the rail.
+        axes = {k: v if a.positioner_joints[k] == v else _blend(a.positioner_joints[k], v, u)
+                for k, v in axes.items()}
+        if q != a.joints_deg:
+            q = None if q is None or a.joints_deg is None else _blend(a.joints_deg, q, u)
         events = (*a.diagnostics, *events)
         priority = ("CLEAR", "WARNING", "COLLISION", "NOT_CHECKED")
         status = max((a.status, b.status), key=priority.index)

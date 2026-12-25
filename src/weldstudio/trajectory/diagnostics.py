@@ -6,7 +6,7 @@ from time import perf_counter
 import numpy as np
 
 from weldstudio.core.models import (
-    PE_COLLISION, PE_IK_NO_CONVERGE, PE_IK_UNREACHABLE, PE_JOINT_FLIP, PE_JOINT_LIMIT,
+    PE_ARM_INTERFERENCE, PE_SADDLE_GAP, PE_COLLISION, PE_IK_NO_CONVERGE, PE_IK_UNREACHABLE, PE_JOINT_FLIP, PE_JOINT_LIMIT,
     PE_JOINT_WRAP, PE_NOT_CHECKED, PE_SINGULARITY, Project, WeldError,
 )
 from weldstudio.correction import apply_correction
@@ -114,6 +114,17 @@ def _excess(project, kin, frame, detail):
     return max(0., float(np.linalg.norm(delta)-kin.reach_mm))
 
 
+def dual_explanation(event):
+    d = event.detail
+    if event.code == PE_SADDLE_GAP:
+        return (f"共梁滑鞍中心距不足，实测 {d['gap_mm']:.2f} mm，要求至少 {d['min_gap_mm']:.2f} mm",
+                "调整两臂分区站位或错峰进入共梁中段，复核左右滑鞍顺序及停靠位置。")
+    if event.code == PE_ARM_INTERFERENCE:
+        return ("双臂互碰    ·    "+"  /  ".join(d["names"]),
+                "两臂同时占用同一空间。请在进入共享区前设置等待，或调整焊缝归属与次序，再按 F8 全程复验。")
+    raise ValueError(event.code)
+
+
 def diagnose_station(project, frame, kin, station_index=0):
     """Return one issue per event, in the same order as the diagnostic rows."""
     issues = []
@@ -122,7 +133,10 @@ def diagnose_station(project, frame, kin, station_index=0):
         d = event.detail if isinstance(event.detail, dict) else {}
         pair = tuple(d.get("pair", ()))
         excess = None
-        if code == PE_COLLISION:
+        if code in (PE_ARM_INTERFERENCE, PE_SADDLE_GAP):
+            title, advice = dual_explanation(event)
+            category, actions = "dual_collision", ()
+        elif code == PE_COLLISION:
             category, title, advice, actions = _contact(pair)
             if d.get("names"):
                 title += "（"+" / ".join(d["names"])+"）"

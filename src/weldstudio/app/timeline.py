@@ -5,12 +5,13 @@ from PySide6.QtCore import QObject, QTimer, Qt, Signal, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QSlider, QVBoxLayout, QWidget
 
+from weldstudio.trajectory.dual_plan import DualSolvedTrajectory, evaluate_dual_timeline
 from weldstudio.trajectory.playback import evaluate_timeline
 from .properties import button, label
 
-PHASE = {"home": "Home", "transition": "Transition", "approach": "Approach",
+PHASE = {"sync_wait": "SyncWait", "home": "Home", "transition": "Transition", "approach": "Approach",
          "weld": "Weld", "retract": "Retract", "park": "Park"}
-COLORS = {"home": "#52657e", "transition": "#7652bc", "approach": "#1275ac",
+COLORS = {"sync_wait": "#ffc36a", "home": "#52657e", "transition": "#7652bc", "approach": "#1275ac",
           "weld": "#00816c", "retract": "#bb600e", "park": "#52657e"}
 
 
@@ -36,7 +37,8 @@ class TimelineController(QObject):
     def seek(self, seconds):
         if self.solved is None:
             return
-        self.frame = evaluate_timeline(self.solved, seconds)
+        evaluate = evaluate_dual_timeline if isinstance(self.solved, DualSolvedTrajectory) else evaluate_timeline
+        self.frame = evaluate(self.solved, seconds)
         self.origin = monotonic()-self.frame.t_s
         self.posed.emit(self.frame)
 
@@ -54,11 +56,25 @@ class TimelineController(QObject):
             return
         t = monotonic()-self.origin
         if t >= self.solved.duration_s:
-            if self.loop:
+            if self.loop and self.solved.duration_s:
                 t %= self.solved.duration_s
             else:
                 self.pause()
-        self.seek(t)
+        if isinstance(self.solved, DualSolvedTrajectory) and self.solved.conflicts:
+            # A wall-clock timer almost never coincides with a verified contact.
+            # Display exact sampled poses on unsafe runs, without resetting elapsed time.
+            origin = self.origin
+            self.seek(self.sample_time(t))
+            self.origin = origin
+        else:
+            self.seek(t)
+
+    def sample_time(self, seconds):
+        if not isinstance(self.solved, DualSolvedTrajectory) or not self.solved.conflicts:
+            return seconds
+        times = self.solved.sample_times_s
+        i = bisect_right(times, seconds)
+        return min(times[max(0, i-1):i+1], key=lambda x: abs(x-seconds))
 
     def pause(self):
         self.timer.stop()
@@ -71,6 +87,10 @@ class TimelineController(QObject):
     def step(self):
         self.pause()
         if self.solved:
+            if isinstance(self.solved, DualSolvedTrajectory):
+                times = self.solved.sample_times_s
+                self.seek(times[min(bisect_right(times, self.frame.t_s), len(times)-1)])
+                return
             frames = self.solved.frames
             i = bisect_right(frames, self.frame.t_s, key=lambda f: f.t_s)
             self.seek(frames[min(i, len(frames)-1)].t_s)
@@ -85,7 +105,37 @@ class PhaseStrip(QWidget):
         self.program = None
         self.setCursor(Qt.PointingHandCursor)
 
+    def paint_dual(self, solved):
+        painter = QPainter(self)
+        width = self.width()-64
+        scale = width/max(.001, solved.duration_s)
+        for slot, arm in enumerate(solved.arm_trajectories.values(), 1):
+            y = (slot-1)*25
+            painter.fillRect(0, y, 62, 23, QColor("#1763b8" if slot == 1 else "#0b8272"))
+            painter.setPen(Qt.white)
+            painter.drawText(0, y, 62, 23, Qt.AlignCenter, f"Arm-{slot}")
+            painter.fillRect(64, y, width, 23, QColor("#e1e9f1"))
+            ends = {f.segment_index: f.t_s for f in arm.frames}
+            x = 64
+            for i, seg in enumerate(arm.program.segments):
+                end = 64+round(ends[i]*scale)
+                painter.fillRect(x, y, max(0, end-x-1), 23, QColor(COLORS[seg.phase]))
+                painter.setPen(QColor("#653900") if seg.phase == "sync_wait" else Qt.white)
+                if end-x > painter.fontMetrics().horizontalAdvance(PHASE[seg.phase])+10:
+                    painter.drawText(x, y, end-x, 23, Qt.AlignCenter, PHASE[seg.phase])
+                x = end
+        for x in {round(c.t_s*scale) for c in solved.conflicts}:
+            for y in (19, 44):
+                painter.fillRect(62+x, y, 5, 4, QColor("#ff324e"))
+        x = 64+round(self.timeline.frame.t_s*scale)
+        painter.fillRect(x-2, 0, 4, 48, QColor("#0a213b"))
+        painter.fillRect(x-1, 0, 2, 48, QColor("#ffffff"))
+        painter.end()
+
     def paintEvent(self, event):
+        if isinstance(self.timeline.solved, DualSolvedTrajectory):
+            self.paint_dual(self.timeline.solved)
+            return
         if not self.program:
             return
         painter = QPainter(self)
@@ -105,6 +155,11 @@ class PhaseStrip(QWidget):
 
     def mousePressEvent(self, event):
         if self.timeline.solved:
+            if isinstance(self.timeline.solved, DualSolvedTrajectory):
+                self.timeline.pause()
+                x = (event.position().x()-64)/max(1, self.width()-64)
+                self.timeline.seek(self.timeline.sample_time(x*self.timeline.solved.duration_s))
+                return
             count = len(self.program.segments)
             i = max(0, min(count-1, int(event.position().x()*count/self.width())))
             self.timeline.pause()
@@ -151,6 +206,7 @@ class TimelinePanel(QWidget):
 
     def load(self, program, solved, *, preview=False):
         self.preview = preview
+        self.strip.setFixedHeight(49 if isinstance(solved, DualSolvedTrajectory) else 25)
         self.strip.program = program
         self.timeline.load(solved)
         self.strip.update()
@@ -164,10 +220,26 @@ class TimelinePanel(QWidget):
     def scrub(self, value):
         solved = self.timeline.solved
         if solved:
-            self.timeline.seek(value/self.slider.maximum()*solved.duration_s)
+            seconds = value/self.slider.maximum()*solved.duration_s
+            self.timeline.seek(self.timeline.sample_time(seconds))
 
     def update_frame(self, frame):
         duration = self.timeline.solved.duration_s
+        with QSignalBlocker(self.slider):
+            self.slider.setValue(round(frame.t_s/max(duration, .001)*self.slider.maximum()))
+        self.strip.update()
+        solved = self.timeline.solved
+        if isinstance(solved, DualSolvedTrajectory):
+            metric = "双臂提效" if solved.status == "CLEAR" else "未通过 · 试算倍率"
+            self.clock.setText(f"  {frame.t_s:06.2f} / {duration:.2f} s    {metric} {solved.speedup_ratio:.2f}×"
+                               f"（对比单臂 {solved.single_arm_reference_s:.1f} s）")
+            labels = []
+            for i, (rid, f) in enumerate(frame.arm_frames.items(), 1):
+                carrier = solved.arm_trajectories[rid].carrier
+                rail = f"  {frame.positioner_joints[carrier.pos.id][0]:+.1f} mm" if carrier else ""
+                labels.append(f"Arm-{i}  {PHASE[f.phase]}{rail}")
+            self.joints.setText("     /     ".join(labels))
+            return
         state = "演示 · 未做碰撞检测" if self.preview else frame.status
         carrier = getattr(self.timeline.solved, "carrier", None)
         if carrier and carrier.pos.kind == "linear_track":
@@ -177,6 +249,3 @@ class TimelinePanel(QWidget):
         self.joints.setText("    ".join(f"J{i} {v:+6.1f}{' mm' if joints[i-1].kind == 'prismatic' else '°'}"
                                         for i, v in enumerate(frame.joints_deg or (), 1))
                             or "无有效关节解")
-        with QSignalBlocker(self.slider):
-            self.slider.setValue(round(frame.t_s/duration*self.slider.maximum()))
-        self.strip.update()

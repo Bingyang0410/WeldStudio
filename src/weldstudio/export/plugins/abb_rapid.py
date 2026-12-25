@@ -5,7 +5,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from weldstudio.core.models import WeldError
-from .common import (check_options, draft_lines, external_values, identifier, number,
+from .common import (check_options, draft_lines, dual_header, sync_at, external_values, identifier, number,
                      pass_label, process_numbers, result, schedule_label, timestamp_utc)
 
 
@@ -65,6 +65,11 @@ def _moves(ir, mode, schedules, speeds, tool):
             key = "joint" if joint else "linear"
             speed = speeds[key][pt.speed_mm_s]
             yield f"{op}{pt.index}, {speed}, fine, {tool};"
+            event = sync_at(ir, pt)
+            if event:
+                role = "WAIT FOR" if pt.phase == "sync_wait" else "RELEASE"
+                yield f"! SYNC {event.sync_id} {role} ARM-{event.partner_slot} (planned wait {event.wait_s:.6f}s)"
+                yield f"WaitSyncTask sync{event.sync_id}, sync_tasks;"
             continue
         # ArcL requires a robtarget even when approach and retract use joint targets.
         proc = pt.process
@@ -102,7 +107,7 @@ class AbbRapid:
         name = identifier(ir.program_name, 32)
         tool, obj = f"tool{ref.utool_num}", f"wobj{ref.uframe_num}"
         schedules = process_numbers(ir)
-        lines = [f"MODULE {name}", "    ! WeldStudio sampled simulation",
+        lines = [f"MODULE {name}", *("    ! "+s for s in dual_header(ir)), "    ! WeldStudio sampled simulation",
                  "    ! NOT VERIFIED ON CONTROLLER - DO NOT RUN ON REAL EQUIPMENT",
                  *("    ! "+s for s in draft_lines(ir)),
                  f"    ! {timestamp_utc(timestamp):%Y-%m-%d %H:%M:%S} UTC",
@@ -112,6 +117,10 @@ class AbbRapid:
                  "[0.001,[0,0,0],[1,0,0,0],0,0,0]];",
                  f'    PERS wobjdata {obj} := [FALSE,TRUE,"",[{_pose(ref.user_frame_matrix)}],'
                  "[[0,0,0],[1,0,0,0]]];"]
+        events = getattr(ir, "sync_by_point", {})
+        if events:
+            lines.append('    PERS tasks sync_tasks{2} := [["T_ROB1"],["T_ROB2"]];')
+            lines.extend(f"    VAR syncident sync{e.sync_id};" for e in events.values())
         speeds = {"joint": {}, "linear": {}}
         for pt in ir.points:
             if pt.phase == "weld":

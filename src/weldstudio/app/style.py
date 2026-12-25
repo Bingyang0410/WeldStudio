@@ -1,6 +1,21 @@
 """Original line icons and workspace theme."""
 from PySide6.QtGui import QIcon, QPixmap
 
+ARM_COLORS = ("#1763b8", "#0b8272")
+UNREACHABLE_COLOR = "#d6760c"
+
+
+def assignment_badge(result, weld):
+    if not weld.enabled:
+        return "禁用", "#a7afb7"
+    rid = result.assignments.get(weld.id)
+    if rid is None:
+        return "不可达", UNREACHABLE_COLOR
+    slot = result.robot_ids.index(rid)
+    manual = "·手动" if weld.robot_id else ""
+    return f"A{slot+1}{manual}", ARM_COLORS[slot]
+
+
 PATHS = {
     "robot": "M3 21H16M5 21V17L12 9 8 6 6 9 11 13M9 5L17 5 20 10 17 13 14 10 16 8 12 8M7 18H14V21",
     "path": "M3 16L8 6 16 18 21 9M2 16H5V19H2ZM7 3H10V6H7ZM15 17H18V20H15Z",

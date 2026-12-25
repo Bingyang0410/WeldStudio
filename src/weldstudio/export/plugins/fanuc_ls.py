@@ -2,7 +2,7 @@
 from math import floor
 
 from weldstudio.core.models import WeldError
-from .common import (draft_lines, external_values, identifier, number as _number,
+from .common import (draft_lines, dual_header, sync_at, external_values, identifier, number as _number,
                      process_numbers, result, timestamp_utc)
 
 
@@ -33,6 +33,8 @@ def _position(ir, point, mode):
 
 
 def _instructions(ir, schedules):
+    for note in dual_header(ir):
+        yield "! "+note
     yield "! WeldStudio sampled simulation"
     yield "! NOT VERIFIED ON CONTROLLER"
     yield "! DO NOT RUN ON REAL EQUIPMENT"
@@ -46,6 +48,14 @@ def _instructions(ir, schedules):
             yield f"J P[{pt.index}] {pt.speed_pct}% FINE"
         else:
             yield f"L P[{pt.index}] {_number(pt.speed_mm_s)}mm/sec FINE"
+        event = sync_at(ir, pt)
+        if event:
+            if event.role == "signal":
+                yield f"! SYNC {event.sync_id} RELEASE ARM-{event.partner_slot}"
+                yield f"DO[{event.signal_num}]=PULSE,0.5sec"
+            else:
+                yield f"! SYNC {event.sync_id} WAIT ARM-{event.partner_slot} {event.wait_s:.6f}s"
+                yield f"WAIT DI[{event.signal_num}]=ON"
         if pt.arc_event == "none":
             continue
         proc = pt.process
@@ -88,6 +98,8 @@ class FanucLS:
         instructions = list(_instructions(ir, schedules))
         group = "1,1,*,*,*" if ir.external_units else "1,*,*,*,*"
         title = "UNSAFE DRAFT" if ir.unsafe else "WeldStudio simulation"
+        if hasattr(ir, "arm_slot"):
+            title = "DUAL OFFLINE DO NOT RUN"
         lines = [
             f"/PROG  {name}", "/ATTR",
             "OWNER       = MNEDITOR;", f'COMMENT     = "{title}";',

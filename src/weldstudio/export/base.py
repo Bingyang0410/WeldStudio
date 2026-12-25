@@ -79,8 +79,12 @@ def export_program(plugin_id, project, solved, **options) -> ExportResult:
     ir_keys = ("program_name", "uframe_num", "utool_num", "allow_unsafe", "user_frame_matrix",
                "joint_speed_pct")
     ir = build_ir(project, solved, **{k: options.pop(k) for k in ir_keys if k in options})
+    return _render(plugin, ir, project, **options)
+
+
+def _render(plugin, ir, project, **options):
     result = plugin.process(ir, project, **options)
-    if (not isinstance(result, ExportResult) or result.plugin_id != plugin_id
+    if (not isinstance(result, ExportResult) or result.plugin_id != plugin.plugin_id
             or result.is_complete != plugin.is_complete or result.text.encode(result.encoding) != result.content):
         raise WeldError("ERR_EXPORT_PLUGIN", "后处理器返回值与注册声明或编码不一致")
     return result

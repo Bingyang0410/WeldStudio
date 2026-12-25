@@ -3,7 +3,7 @@ from math import isfinite
 from numbers import Real
 
 from weldstudio.core.models import WeldError
-from .common import (check_options, draft_lines, external_values, identifier, number,
+from .common import (check_options, draft_lines, dual_header, sync_at, external_values, identifier, number,
                      pass_label, process_numbers, result, schedule_label, timestamp_utc)
 
 
@@ -66,6 +66,15 @@ def _instructions(ir, schedules):
             yield f"MOVJ C{idx} VJ={pt.speed_pct:.2f}{station}"
         else:
             yield f"MOVL C{idx} V={_positive(pt.speed_mm_s)}{station}"
+        event = sync_at(ir, pt)
+        if event:
+            if event.role == "signal":
+                yield f"' SYNC {event.sync_id} RELEASE ARM-{event.partner_slot}"
+                yield "' CONFIGURE PULSE OR ACKNOWLEDGED RESET ON SITE"
+                yield f"DOUT OT#({event.signal_num}) ON"
+            else:
+                yield f"' SYNC {event.sync_id} WAIT ARM-{event.partner_slot} {event.wait_s:.6f}s"
+                yield f"WAIT IN#({event.signal_num})=ON"
         if pt.arc_event == "none":
             continue
         proc = pt.process
@@ -105,7 +114,7 @@ class YaskawaInform:
             raise WeldError("ERR_EXPORT_OPTION", "INFORM 点位索引超过 5 位，请拆分程序")
         schedules = process_numbers(ir)
         group = "RB1,ST1" if ir.external_units else "RB1"
-        lines = ["/JOB", f"//NAME {name}", "//POS",
+        lines = ["/JOB", f"//NAME {name}", *("' "+s for s in dual_header(ir)), "//POS",
                  f"///NPOS {count},0,{count if ir.external_units else 0},0,0,0",
                  f"///TOOL {ir.frame_ref.utool_num}", *_positions(ir, pulse, scales),
                  "//INST", f"///DATE {timestamp_utc(timestamp):%Y/%m/%d %H:%M}",

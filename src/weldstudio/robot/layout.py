@@ -14,7 +14,8 @@ from weldstudio.core.schema import check_matrix
 from weldstudio.welds.creator import target_bounds, transform_parts, translate_to_surface
 from .platforms import (ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, _base_datum, build_stable_workcell,
                         is_platform, table_dimensions, visible_bounds)
-from .platforms import ENV_GANTRY, GANTRY_TRACK, SADDLE_HEIGHT, _fixture, gantry_frame
+from .platforms import (DEFAULT_MIN_SADDLE_GAP_MM, DUAL_PEDESTALS, DUAL_TRACKS, ENV_GANTRY,
+                        GANTRY_TRACK, SADDLE_HEIGHT, _fixture, _pedestal, gantry_frame)
 
 SIDES = {"front": (0., -1.), "back": (0., 1.), "left": (-1., 0.), "right": (1., 0.)}
 DISCLAIMER = "几何参考环，最终可达与碰撞以 F8 整机规划为准。"
@@ -451,7 +452,7 @@ def place_robot_relative_to_table(project, geometries, kin, *, side="front", cle
                                   table_preset="table_compact", custom_table_mm=None, add_risers=False,
                                   anchor=None):
     """Build at the bearing origin, or reuse the current work surface when present."""
-    if not project.robots or kin.model.id != project.robots[0].id:
+    if len(project.robots) != 1 or kin.model.id != project.robots[0].id:
         raise WeldError("ERR_REFERENCE", "请先选择当前工作站机械臂")
     if anchor is None:
         surface = bearing_surface(project)
@@ -481,12 +482,12 @@ def place_robot_relative_to_table(project, geometries, kin, *, side="front", cle
     draft = replace(project, robots=[model, *project.robots[1:]], fixtures=list(project.fixtures),
                     positioners=[p for p in project.positioners if p.id != GANTRY_TRACK or p.carries_robot != model.id],
                     assets=project.assets.copy())
-    bottom, flange = _base_datum(draft, kin)
+    bottom, flange = _base_datum(draft, kin, model)
     if gap <= flange/2+35:
         raise WeldError("ERR_GEOMETRY", f"基座中心距台缘须大于 {flange/2+35:g} mm，以免底座碰台")
     if bottom[2] < anchor[2]-60*add_risers-dims[2]+60:
         raise WeldError("ERR_GEOMETRY", "基座过低，底座至少需要 60 mm 高度，请提高基座或台高")
-    result = build_stable_workcell(draft, geometries, kin=kin, table_preset=table_preset, anchor=anchor,
+    result = build_stable_workcell(draft, geometries, kin=replace(kin, model=model), table_preset=table_preset, anchor=anchor,
                                    custom_table_mm=custom_table_mm, add_risers=add_risers)
     assessment = assess_table_and_parts_reach(draft, geometries, replace(kin, model=model))
     project.robots[0].base_matrix = kin.model.base_matrix = matrix
@@ -589,7 +590,7 @@ def _inverted_base(project, kin, placement):
     base = np.eye(4)
     base[:3, :3] = placement[:3, :3] @ np.diag([1., -1., -1.])
     model = replace(kin.model, base_matrix=tuple(base.ravel()))
-    top, _ = _base_datum(replace(project, robots=[model]), kin)
+    top, _ = _base_datum(project, kin, model)
     base[:3, 3] = placement[:3, 3]-top
     return tuple(base.ravel().tolist())
 
@@ -601,11 +602,22 @@ def remount_on_gantry(project, kin):
         kin.model.base_matrix = _inverted_base(project, kin, np.reshape(track.placement, (4, 4)))
 
 
+# The local prismatic Z axis points along the beam's X direction.
+RAIL_AXIS = (0., 0., 1., 0., 0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 0., 1.)
+
+
+def _gantry_height(kin, part_height):
+    reach = kin.reach_mm
+    lift = max(.95*reach+kin.reach_center_mm[2], part_height+.72*reach) if reach < 1000 else max(
+        .87*reach, part_height+.595*reach)
+    return float(np.ceil((lift+SADDLE_HEIGHT)/10)*10)
+
+
 def place_gantry_inverted_workcell(project, geometries, kin, *, table_preset="table_adaptive",
                                    custom_table_mm=None, add_risers=False, gantry_stroke_mm=None,
                                    gantry_height_mm=None, gantry_lateral_mm=0., anchor=None):
     """Build a floor-anchored bridge. Height is bearing-to-runner clearance (mm)."""
-    if kin is None or not project.robots or kin.model.id != project.robots[0].id:
+    if kin is None or len(project.robots) != 1 or kin.model.id != project.robots[0].id:
         raise WeldError("ERR_REFERENCE", "请先装配工作站机械臂")
     lo, hi = visible_bounds(project.parts, geometries) if project.parts else (np.zeros(3), np.zeros(3))
     if anchor is None:
@@ -617,10 +629,7 @@ def place_gantry_inverted_workcell(project, geometries, kin, *, table_preset="ta
     lateral = float(gantry_lateral_mm)
     reach = kin.reach_mm
     stroke = max(1200., max(dims[:2])) if gantry_stroke_mm is None else float(gantry_stroke_mm)
-    lift = max(.95*reach+kin.reach_center_mm[2], extent[2]+.72*reach) if reach < 1000 else max(
-        .87*reach, extent[2]+.595*reach)
-    height = (np.ceil((lift+SADDLE_HEIGHT)/10)*10
-              if gantry_height_mm is None else float(gantry_height_mm))
+    height = _gantry_height(kin, extent[2]) if gantry_height_mm is None else float(gantry_height_mm)
     if not np.isfinite([stroke, height, lateral, *anchor]).all() or stroke <= 0 or height <= SADDLE_HEIGHT+extent[2]:
         raise WeldError("ERR_GEOMETRY", "导轨行程必须为正，横梁下方须留出工件与滑鞍净空")
     if any(p.carries_robot == kin.model.id and p.id != GANTRY_TRACK for p in project.positioners):
@@ -638,8 +647,7 @@ def place_gantry_inverted_workcell(project, geometries, kin, *, table_preset="ta
                                    custom_table_mm=custom_table_mm, anchor=anchor,
                                    add_pedestal=False, add_risers=add_risers)
     # Prismatic axes translate along their local +Z. Rotate this onto the beam.
-    axis_frame = (0., 0., 1., 0., 0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 0., 1.)
-    axis = PositionerAxis("prismatic", axis_frame, (-stroke/2, stroke/2))
+    axis = PositionerAxis("prismatic", RAIL_AXIS, (-stroke/2, stroke/2))
     previous = _track(project, kin)
     if previous and previous.axes[0].soft_limit is not None:
         # Rebuilding a support (including during healing) must never widen
@@ -670,3 +678,185 @@ def place_gantry_inverted_workcell(project, geometries, kin, *, table_preset="ta
                   gantry_stroke_mm=stroke, gantry_height_mm=float(height), gantry_lateral_mm=lateral,
                   base_matrix=model.base_matrix, bearing_z=anchor[2], assessment=assessment)
     return result
+
+
+def _dual_draft(project, kins):
+    arms = list(kins.values() if isinstance(kins, dict) else kins)
+    ids = [r.id for r in project.robots]
+    if len(set(ids)) != 2 or len(ids) != 2 or [k.model.id for k in arms] != ids:
+        raise WeldError("ERR_REFERENCE", "双臂构型需要两台独立机器人及顺序一致的运动链")
+    tracks = []
+    for pos in project.positioners:
+        if pos.id in (GANTRY_TRACK, *DUAL_TRACKS) and pos.carries_robot in ids and pos.kind == "linear_track":
+            continue
+        if pos.carries_robot or pos.id in (GANTRY_TRACK, *DUAL_TRACKS):
+            raise WeldError("ERR_REFERENCE", "自定义承载轴与双臂预设冲突")
+        tracks.append(pos)
+    draft = replace(project, robots=[replace(r) for r in project.robots], fixtures=list(project.fixtures),
+                    positioners=tracks, assets=project.assets.copy())
+    return draft, arms, [replace(k, model=r) for k, r in zip(arms, draft.robots)]
+
+
+def _install_fixture(draft, fixture, data):
+    path = fixture.envelope["path"]
+    if any(f.envelope.get("path") == path for f in draft.fixtures):
+        raise WeldError("ERR_ASSET_PATH", "自定义夹具引用了同名平台资产")
+    draft.assets[path] = data
+    draft.fixtures.append(fixture)
+    return fixture
+
+
+def _publish_dual(project, draft, arms, result, assessments):
+    envelopes = tuple(a["envelope"] for a in assessments)
+    # Distance between the two projected shoulder paths (points for floor arms).
+    paths = []
+    for env, a in zip(envelopes, assessments):
+        start = np.asarray(env.shoulder_world_mm[:2])
+        axis = np.asarray(a.get("direction", (0., 0.))[:2])
+        paths.append(start+np.array(a.get("travel_mm", (0., 0.)))[:, None]*axis)
+    # Parallel segments. The closest pair contains at least one endpoint.
+    def nearest(point, segment):
+        d = segment[1]-segment[0]
+        u = np.clip((point-segment[0]) @ d / max(d @ d, 1e-12), 0., 1.)
+        return np.linalg.norm(point-segment[0]-u*d)
+
+    distance = min(nearest(pt, paths[1-i]) for i in (0, 1) for pt in paths[i])
+    width = max(0., min(2*min(e.max_radius_mm for e in envelopes),
+                         sum(e.max_radius_mm for e in envelopes)-distance))
+    shared = set.intersection(*({uid for uid, value in a["welds"].items() if value == 1.} for a in assessments))
+    result.update(assessments=tuple(assessments), envelopes=envelopes,
+                  base_matrices=tuple(r.base_matrix for r in draft.robots),
+                  overlap=dict(intersects=bool(width > 0.), width_mm=float(width), shared_weld_ids=tuple(sorted(shared))))
+    for robot, arm, new in zip(project.robots, arms, draft.robots):
+        robot.base_matrix = arm.model.base_matrix = new.base_matrix
+    project.fixtures[:], project.assets, project.positioners[:] = draft.fixtures, draft.assets, draft.positioners
+    return result
+
+
+def place_dual_floor_workcell(project, geometries, kins, *, opposed_axis="front_back",
+                              table_preset="table_standard", custom_table_mm=None, add_risers=False,
+                              clearance_mm=None, lateral_offset_mm=0., base_z_mm=None, auto_base_z=True,
+                              anchor=None):
+    """Two opposed bases facing the bearing centre, sharing one table and floor."""
+    sides = {"front_back": ("front", "back"), "left_right": ("left", "right")}.get(opposed_axis)
+    if sides is None:
+        raise WeldError("ERR_GEOMETRY", "请选择前后或左右对置")
+    draft, arms, chains = _dual_draft(project, kins)
+    if anchor is None:
+        support = bearing_surface(project)
+        anchor = (*support.center_xy, support.top_z)
+    result = build_stable_workcell(draft, geometries, table_preset=table_preset, custom_table_mm=custom_table_mm,
+                                   add_pedestal=False, add_risers=add_risers, anchor=anchor)
+    dims = result["table_dims_mm"]
+    recommendations = [recommend_robot_placement(k, dims, anchor[2], side) for k, side in zip(chains, sides)]
+    if clearance_mm is None:
+        # Keep both complete Home envelopes on their own side of the centre plane.
+        from .kinematics import link_transforms
+        from weldstudio.collision.torch import envelopes
+        tools = envelopes(project.cell)
+        gap = max(r["clearance_mm"] for r in recommendations)
+        for k, side in zip(chains, sides):
+            frames = link_transforms(k, k.model.joint_zeros or (0.,)*k.dof)
+            tcp = frames["tool_flange"] @ np.reshape(project.cell.tcp_matrix, (4, 4))
+            bodies = [(m, frames[name]) for name in k.links for m in k.collision_meshes[name]]
+            bodies.extend((mesh, tcp) for mesh in tools.values())
+            tip = max((mesh.vertices @ pose[0, :3]).max()+pose[0, 3] for mesh, pose in bodies)
+            gap = max(gap, float(np.ceil(tip+75-abs(_outward(side)) @ dims[:2]/2)))
+    else:
+        gap = float(clearance_mm)
+    lateral = float(lateral_offset_mm)
+    if gap <= 0 or not np.isfinite([gap, lateral, *anchor]).all():
+        raise WeldError("ERR_GEOMETRY", "台缘距离必须为正，偏置与坐标必须有限")
+    supports, assessments = [], []
+    for i, (k, side, rec) in enumerate(zip(chains, sides, recommendations)):
+        axis = _outward(side)
+        delta = axis*(abs(axis) @ dims[:2]/2+gap)+abs(axis[::-1])*lateral
+        x, y = -delta/np.linalg.norm(delta)
+        base = np.eye(4)
+        base[:2, :2] = ((x, -y), (y, x))
+        base[:2, 3] = anchor[:2]+delta
+        base[2, 3] = anchor[2]+(rec["base_z_mm"] if auto_base_z or base_z_mm is None else float(base_z_mm))
+        k.model.base_matrix = tuple(base.ravel().tolist())
+        check_matrix(k.model.base_matrix)
+        bottom, flange = _base_datum(draft, k)
+        height = float(bottom[2]-result["floor_z"])
+        if gap <= flange/2+35 or height < 60:
+            raise WeldError("ERR_GEOMETRY", f"Arm-{i+1} 底座净空不足，请提高标高或增大台缘距离")
+        fixture, data = _fixture(DUAL_PEDESTALS[i], "robot_pedestal", _pedestal(height, flange), bottom)
+        fixture.name = f"Arm-{i+1} · 落地立柱底座"
+        _install_fixture(draft, fixture, data)
+        supports.append(dict(fixture=fixture, height_mm=height, foot_width_mm=flange+70,
+                             robot_bottom_z=float(bottom[2]), floor_z=result["floor_z"]))
+        info = assess_table_and_parts_reach(draft, geometries, k)
+        shoulder = info["envelope"].shoulder_world_mm
+        info["welds"] = {w.id: float(np.mean(np.linalg.norm(np.array([q.xyz for q in w.points])-shoulder,
+                                                            axis=1) <= k.reach_mm))
+                          for w in draft.welds if w.enabled}
+        info["covered_welds"] = sum(v == 1. for v in info["welds"].values())
+        assessments.append(info)
+    result.update(layout_mode="dual_floor_opposed", opposed_axis=opposed_axis, sides=sides, clearance_mm=gap,
+                  lateral_offset_mm=lateral, bearing_z=anchor[2], pedestals=tuple(supports),
+                  pedestal_fixtures=tuple(s["fixture"] for s in supports),
+                  base_z_mm=draft.robots[0].base_matrix[11]-anchor[2])
+    return _publish_dual(project, draft, arms, result, assessments)
+
+
+def minimum_saddle_pitch(kins):
+    """100 mm clearance beyond the longitudinal extent of each saddle/base pair."""
+    radii = [max([325., *(float(np.abs(m.vertices[:, 0]).max()) for m in k.collision_meshes[k.links[0]])])
+             for k in kins]
+    return max(DEFAULT_MIN_SADDLE_GAP_MM, float(np.ceil(sum(radii)+100.)))
+
+
+def place_dual_gantry_workcell(project, geometries, kins, *, table_preset="table_adaptive",
+                               custom_table_mm=None, add_risers=False, gantry_stroke_mm=None,
+                               gantry_height_mm=None, gantry_lateral_mm=0., min_saddle_gap_mm=None, anchor=None):
+    """Absolute rail coordinates in mm. Both carriages have the same zero and limits."""
+    draft, arms, chains = _dual_draft(project, kins)
+    lo, hi = visible_bounds(project.parts, geometries) if project.parts else (np.zeros(3), np.zeros(3))
+    if anchor is None:
+        anchor = (*((lo+hi)[:2]/2), lo[2])
+    result = build_stable_workcell(draft, geometries, table_preset=table_preset, custom_table_mm=custom_table_mm,
+                                   add_pedestal=False, add_risers=add_risers, anchor=anchor)
+    dims = result["table_dims_mm"]
+    pitch = minimum_saddle_pitch(chains)
+    gap = pitch if min_saddle_gap_mm is None else float(min_saddle_gap_mm)
+    reach = max(k.reach_mm for k in chains)
+    stroke = (max(2400., max(dims[:2]), gap+600., 1.6*reach)
+              if gantry_stroke_mm is None else float(gantry_stroke_mm))
+    lateral = float(gantry_lateral_mm)
+    height = (max(_gantry_height(k, hi[2]-lo[2]) for k in chains)
+              if gantry_height_mm is None else float(gantry_height_mm))
+    if not np.isfinite([stroke, height, lateral, gap, *anchor]).all() or height <= SADDLE_HEIGHT+hi[2]-lo[2]:
+        raise WeldError("ERR_GEOMETRY", "导轨参数无效或横梁净高不足")
+    if gap < pitch or stroke < gap+200:
+        raise WeldError("ERR_GEOMETRY", f"滑鞍中心距至少 {pitch:g} mm，行程须比中心距多 200 mm 以保留两端余量")
+    park = min(stroke/2-100., max(gap/2, stroke*.29))
+    placement = np.eye(4)
+    if dims[1] > dims[0]:
+        placement[:2, :2] = ((0., -1.), (1., 0.))
+    placement[:3, 3] = np.asarray(anchor)+placement[:3, :3] @ [0., lateral, height-SADDLE_HEIGHT]
+    tracks = []
+    for i, (k, home) in enumerate(zip(chains, (-park, park))):
+        axis = PositionerAxis("prismatic", RAIL_AXIS, (-stroke/2, stroke/2), home=float(home))
+        pos = Positioner("linear_track", tuple(placement.ravel().tolist()), axes=[axis], id=DUAL_TRACKS[i],
+                         name=("龙门左滑鞍 (Arm-1)", "龙门右滑鞍 (Arm-2)")[i], carries_robot=k.model.id)
+        if gap > pitch:
+            pos.min_saddle_gap_mm = gap
+        tracks.append(pos)
+        seat = placement.copy()
+        seat[:3, 3] += home*placement[:3, 0]
+        k.model.base_matrix = _inverted_base(draft, k, seat)
+    draft.positioners.extend(tracks)
+    span = max(max(dims[:2])/2+480., stroke/2+max(850., .78*reach))
+    mesh = gantry_frame(span, anchor[2]+height-result["floor_z"], stroke, dual=True)
+    f, data = _fixture(ENV_GANTRY, "gantry_frame", mesh, (*placement[:2, 3], result["floor_z"]))
+    pose = np.reshape(f.placement, (4, 4)).copy()
+    pose[:3, :3] = placement[:3, :3]
+    f.placement = tuple(pose.ravel().tolist())
+    f.name = "双滑鞍共梁龙门架"
+    _install_fixture(draft, f, data)
+    result.update(layout_mode="dual_gantry_inverted", gantry=f, tracks=tuple(tracks), min_saddle_gap_mm=gap,
+                  home_positions=(-park, park), half_span_mm=span, gantry_stroke_mm=stroke,
+                  gantry_height_mm=height, gantry_lateral_mm=lateral, bearing_z=anchor[2])
+    return _publish_dual(project, draft, arms, result, [assess_gantry_reach(draft, geometries, k) for k in chains])

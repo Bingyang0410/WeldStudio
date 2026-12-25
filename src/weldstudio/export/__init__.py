@@ -3,6 +3,10 @@ from .base import (
     ExportResult, PostProcessor, discover_plugins, export_program,
     get_plugin, list_plugins, register_plugin,
 )
+from .dual import (
+    DualExportResult, DualTrajectoryIR, IRSyncEvent, build_dual_ir, export_dual_program, require_dual_exportable,
+)
+from .report import export_dual_report
 from .ir import IRFrameRef, IRPoint, IRProcess, TrajectoryIR, build_ir
 from .plugins.fanuc_ls import FanucLS
 from .plugins.abb_rapid import AbbRapid
@@ -13,4 +17,5 @@ for _processor in (FanucLS, AbbRapid, YaskawaInform):
 
 __all__ = ["IRFrameRef", "IRPoint", "IRProcess", "TrajectoryIR", "build_ir",
            "ExportResult", "PostProcessor", "discover_plugins", "register_plugin",
-           "get_plugin", "list_plugins", "export_program"]
+           "get_plugin", "list_plugins", "export_program", "DualTrajectoryIR", "IRSyncEvent", "DualExportResult",
+           "build_dual_ir", "require_dual_exportable", "export_dual_program", "export_dual_report"]

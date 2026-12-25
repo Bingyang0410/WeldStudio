@@ -18,7 +18,7 @@ from weldstudio.core.schema import check_matrix
 from weldstudio.robot.kinematics import (
     ORIENTATION_RAD, POSITION_MM, link_transforms, residuals, solve_ik,
 )
-from weldstudio.robot.platforms import (ENV_GANTRY, ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, GANTRY_TRACK,
+from weldstudio.robot.platforms import (DUAL_PEDESTALS, DUAL_TRACKS, ENV_GANTRY, ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, GANTRY_TRACK,
                                         gantry_saddle, is_platform)
 from weldstudio.robot.limits import check_jump, check_limits, check_singularity, check_wrap
 from . import torch
@@ -117,11 +117,17 @@ def declared_contacts(project, kin):
     ids = {f.id for f in project.fixtures if is_platform(f)}
     for pos in project.positioners:
         if pos.carries_robot == kin.model.id:
+            if len(project.robots) > 1 and (pos.kind != "linear_track" or pos.id not in (GANTRY_TRACK, *DUAL_TRACKS)):
+                continue
             pairs.add(_pair("link:"+kin.links[0], "positioner:"+pos.id))
-            if ENV_GANTRY in ids and pos.id == GANTRY_TRACK and pos.kind == "linear_track":
+            if ENV_GANTRY in ids and pos.id in (GANTRY_TRACK, *DUAL_TRACKS) and pos.kind == "linear_track":
                 pairs.add(_pair("positioner:"+pos.id, "fixture:"+ENV_GANTRY))
-    if ENV_PEDESTAL in ids:
-        pairs.add(_pair("link:"+kin.links[0], "fixture:"+ENV_PEDESTAL))
+    pedestal = ENV_PEDESTAL
+    if len(project.robots) > 1:
+        pedestal = next((key for r, key in zip(project.robots, DUAL_PEDESTALS) if r.id == kin.model.id), None)
+    if pedestal in ids and (len(project.robots) == 1 or
+                            not any(p.carries_robot == kin.model.id for p in project.positioners)):
+        pairs.add(_pair("link:"+kin.links[0], "fixture:"+pedestal))
     if {ENV_TABLE, ENV_RISERS} <= ids:
         pairs.add(_pair("fixture:"+ENV_TABLE, "fixture:"+ENV_RISERS))
     return frozenset(pairs)
@@ -348,6 +354,41 @@ def build_world(project, robot_model, kin, q_deg, *, static_scene=None, position
                 **scene_options) -> CollisionWorld:
     scene = _scene(project, robot_model, kin, static_scene, scene_options)
     return _assemble(scene, q_deg, scene.placement(positioner_joints))
+
+
+def arm_key(slot, key):
+    """Qualify robot geometry only. The two arms share the same environment."""
+    kind, _, name = key.partition(":")
+    return f"{kind}:Arm-{slot}:{name}" if kind in ("link", "torch") else key
+
+
+def build_dual_home_world(project, kins, geometry=None, axes=None):
+    """One set of stationary bodies and saddles, two distinct physical arms."""
+    chains = list(kins.values() if isinstance(kins, dict) else kins)
+    ids = [k.model.id for k in chains]
+    if len(ids) != 2 or len(set(ids)) != 2 or ids != [r.id for r in project.robots]:
+        raise WeldError("ERR_REFERENCE", "双臂检查需要按工程顺序提供两台机器人")
+    links, torches, allowed = [], [], set()
+    for slot, (model, kin) in enumerate(zip(project.robots, chains), 1):
+        program = next((p for p in project.programs if p.robot_id == model.id), None)
+        q = program.home_joints if program else (model.joint_zeros or (0.,)*kin.dof)
+        scene = StaticScene(project, model, kin, geometry=geometry)
+        if scene.missing_links:
+            raise WeldError("ERR_SCENE", f"Arm-{slot} 缺少连杆碰撞几何，无法确认 Home 安全")
+        world = build_world(project, model, kin, q, static_scene=scene, positioner_joints=axes)
+        if world.diagnostics:
+            raise WeldError("ERR_JOINT_VECTOR", "外轴超出工作范围")
+        if slot == 1:
+            shared = world
+        for bodies, output in ((world.robot_links, links), (world.torch, torches)):
+            output.extend(replace(b, key=arm_key(slot, b.key), name=f"Arm-{slot} · {b.name}") for b in bodies)
+        allowed.update(_pair(arm_key(slot, a), arm_key(slot, b)) for a, b in world.allowed_pairs)
+    return replace(shared, robot_links=tuple(links), torch=tuple(torches), allowed_pairs=frozenset(allowed))
+
+
+def check_dual_home_clear(project, kins, geometry=None, axes=None):
+    """Return True only when the shared Home snapshot has no collision."""
+    return not check_world(build_dual_home_world(project, kins, geometry, axes))
 
 
 @lru_cache(maxsize=32)

@@ -64,6 +64,8 @@ def _documents(project):
             del weld["part_ids"]
         if weld["needs_recompute"] is False:
             del weld["needs_recompute"]
+        if weld["robot_id"] is None:
+            del weld["robot_id"]
         if weld["enabled"] is True:
             del weld["enabled"]
         for point in weld["points"]:
@@ -83,6 +85,8 @@ def _documents(project):
         for pos in docs["robot.json"]["positioners"]:
             if pos["carries_robot"] is None:
                 del pos["carries_robot"]
+            if pos["min_saddle_gap_mm"] is None:
+                del pos["min_saddle_gap_mm"]
             if pos["name"] is None:
                 del pos["name"]
             for axis in pos["axes"]:

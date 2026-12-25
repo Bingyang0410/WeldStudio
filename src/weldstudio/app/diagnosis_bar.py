@@ -4,6 +4,8 @@ from functools import partial
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
+from weldstudio.core.models import DUAL_PE_CODES
+from weldstudio.trajectory.diagnostics import dual_explanation
 from weldstudio.robot.platforms import ENV_TABLE, ENV_RISERS, is_platform
 from .properties import button
 
@@ -71,6 +73,27 @@ class DiagnosisBar(QFrame):
         self.advice.setToolTip(advice)
         for key, control in self.buttons.items():
             control.setEnabled(key in actions)
+
+    def present_dual(self, solved, event=None, issue=None):
+        if event and event.code in DUAL_PE_CODES:
+            title, advice = dual_explanation(event)
+            self.message("COLLISION", title, advice, "error")
+            self.details.setText(f"{event.t_s:.3f} s    ·    {event.code}")
+        elif issue:
+            self.message(issue.code, issue.headline_zh, issue.advice_zh, "error")
+        elif solved.status == "CLEAR":
+            wait = sum(b.wait_end_s-b.wait_start_s for b in solved.sync_barriers)
+            title = (f"双臂联合复验通过    ·    总节拍 {solved.duration_s:.2f} s    ·    提效 {solved.speedup_ratio:.2f}×"
+                     f"    ·    同步等待 {len(solved.sync_barriers)} 次 / {wait:.2f} s")
+            advice = f"联合采样 {len(solved.sample_times_s)} 帧，双臂互碰 0 处。"
+            if solved.min_clearance_mm is not None:
+                advice += f"    采样净距下界 {solved.min_clearance_mm:.2f} mm"
+            if solved.min_saddle_gap_mm is not None:
+                advice += (f"    ·    最小滑鞍中心距 {solved.observed_min_saddle_gap_mm:.2f} mm"
+                           f"（要求 ≥ {solved.min_saddle_gap_mm:g} mm）")
+            self.message("CLEAR", title, advice, "clear")
+        else:
+            self.message(solved.status, "双臂联合检查未通过", solved.resolution_log[-1], "error")
 
     def available(self, diagnosis):
         if not diagnosis or not diagnosis.recommended_actions:

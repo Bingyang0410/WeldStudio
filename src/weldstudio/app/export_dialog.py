@@ -1,13 +1,16 @@
 """Desktop export uses the same default-deny gate as the offline API."""
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QLabel, QSpinBox,
+    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QLabel, QMessageBox, QSpinBox,
 )
 
 from weldstudio.core.models import WeldError
-from weldstudio.export import export_program, get_plugin, list_plugins
+from weldstudio.export import (export_dual_program, export_dual_report, export_program, get_plugin,
+                               list_plugins, require_dual_exportable)
+from weldstudio.export.dual import DUAL_WARNING, SUFFIXES
 from weldstudio.export.ir import require_exportable
 from weldstudio.export.report import export_report
 
@@ -21,16 +24,20 @@ class ProgramOptions(QDialog):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("导出机器人程序")
+        self.dual = parent.station.is_dual
+        heading = "导出双臂成对程序" if self.dual else "导出机器人程序"
+        self.setWindowTitle(heading)
         self.setMinimumWidth(420)
         layout = QFormLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setVerticalSpacing(12)
-        title = QLabel("导出机器人程序")
+        title = QLabel(heading)
         title.setStyleSheet("font-size:18px; font-weight:600; color:#144565")
         layout.addRow(title)
         self.plugins = QComboBox()
         for plugin in list_plugins():
+            if self.dual and plugin.plugin_id not in SUFFIXES:
+                continue
             tag = "" if plugin.is_complete else "  ·  骨架"
             self.plugins.addItem(plugin.display_name+tag, plugin.plugin_id)
         self.mode = QComboBox()
@@ -50,7 +57,7 @@ class ProgramOptions(QDialog):
         self.note.setWordWrap(True)
         self.note.setStyleSheet("color:#275372; background:#edf5fb; padding:10px")
         layout.addRow(self.note)
-        caution = QLabel("仅供离线审查，未经实体控制器验证，严禁直接上机。")
+        caution = QLabel(DUAL_WARNING if self.dual else "仅供离线审查，未经实体控制器验证，严禁直接上机。")
         caution.setStyleSheet("color:#963d18; font-weight:600")
         caution.setWordWrap(True)
         layout.addRow(caution)
@@ -88,13 +95,27 @@ class ProgramOptions(QDialog):
             note += "请核对工具负载、工件系、估算构型、外轴与 Arc 焊接计划表。"
         else:
             note = "默认用户系与世界系重合。请核对工装、坐标、构型和焊接计划表。"
+        if self.dual:
+            protocol = {"fanuc_ls": "DO 脉冲与 WAIT DI，须核对脉宽与接收时序。",
+                        "abb_rapid": "T_ROB1 和 T_ROB2 在 WaitSyncTask 屏障会合。",
+                        "yaskawa_inform": "DOUT 与 WAIT IN，须配置复位或脉冲。"}[key]
+            suffix = SUFFIXES[key]
+            note = (f"输出成对文件 {suffix}1 和 {suffix}2。同步握手采用 {protocol}\n"
+                    "无等待屏障时两臂并行，仍须验证共同启动与安全联锁。\n"+note)
         self.note.setText(note)
 
 
-def _ready(window):
+def _ready(window, *, opening=False):
     station = window.station
     if station.busy or station.timer.isActive():
         raise WeldError("ERR_EXPORT_UNSAFE", "整机扫描尚未完成")
+    if station.is_dual:
+        solved = station.dual_solved
+        if not solved or solved.strategy != station.dual_strategy:
+            raise WeldError("ERR_EXPORT_UNSAFE", "双臂尚未完成当前策略的联合扫描，请先按 F8")
+        if opening:
+            require_dual_exportable(window.display_project(), solved)
+        return solved
     solved = station.solved
     require_exportable(solved)
     if solved.correction != window.correction or solved.correction_weld_ids != window.correction_weld_ids:
@@ -116,7 +137,11 @@ def _save(window, path, extension, result):
     if dest.write(result.content) != len(result.content) or not dest.commit():
         raise OSError(dest.errorString())
     note = "  ".join(result.warnings)
-    summary = f"已导出 {result.display_name}    /    {len(window.station.solved.frames)} 点    /    {path}"
+    if window.station.is_dual:
+        summary = (f"已导出双臂联合工艺报表    ·    {result.metadata['point_count']} 点"
+                   f"    ·    同步屏障 {result.metadata['sync_count']} 个    /    {path}")
+    else:
+        summary = f"已导出 {result.display_name}    /    {len(window.station.solved.frames)} 点    /    {path}"
     window.log(summary+("\n                  "+note if note else ""))
     window.statusBar().showMessage(summary)
     if not result.is_complete:
@@ -125,11 +150,82 @@ def _save(window, path, extension, result):
     return result
 
 
+def _pair_paths(path, plugin_id):
+    path = Path(path)
+    ext = get_plugin(plugin_id).file_extension
+    if path.suffix and path.suffix.lower() != ext:
+        raise WeldError("ERR_EXPORT_OPTION", f"保存路径必须使用 {ext} 扩展名")
+    return tuple(path.with_name(f"{path.stem}{SUFFIXES[plugin_id]}{i}{ext}") for i in (1, 2))
+
+
+def _stage(path, content):
+    dest = QSaveFile(str(path))
+    dest.setDirectWriteFallback(False)
+    if not dest.open(QIODevice.WriteOnly):
+        raise OSError(dest.errorString())
+    if dest.write(content) != len(content):
+        dest.cancelWriting()
+        raise OSError(dest.errorString())
+    return dest
+
+
+def _commit_pair(paths, files):
+    """Stage both before publishing either. QSaveFile is atomic per file only."""
+    for path in paths:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise OSError(f"双臂目标不是普通文件，未写入 {path}")
+    first = paths[0]
+    original = first.read_bytes() if first.exists() else None
+    staged = []
+    try:
+        for path, result in zip(paths, files, strict=True):
+            staged.append(_stage(path, result.content))
+        if not staged[0].commit():
+            raise OSError(staged[0].errorString())
+        if not staged[1].commit():
+            # A failed second rename must not leave an apparently valid mixed pair.
+            if first.read_bytes() != files[0].content:
+                raise OSError(f"成对提交失败，目标已被其他进程修改，请隔离检查 {first}")
+            if original is None:
+                first.unlink()  # only this invocation's newly created file
+            else:
+                backup = _stage(first, original)
+                if not backup.commit():
+                    raise OSError(f"恢复第一份程序失败，请隔离检查 {first}")
+            raise OSError("第二份程序提交失败，已回滚第一份。"+staged[1].errorString())
+    finally:
+        for dest in staged:
+            if dest.isOpen():
+                dest.cancelWriting()
+
+
+def _save_pair(window, path, result):
+    paths = _pair_paths(path, result.plugin_id)
+    files = tuple(replace(f, filename=p.name) for p, f in zip(paths, result.files))
+    _commit_pair(paths, files)
+    result = replace(result, files=files, arm_results={f.metadata["robot_id"]: f for f in files},
+                     metadata=dict(result.metadata, paths=tuple(map(str, paths))))
+    count = len(result.sync_barriers)
+    protocol = {"abb_rapid": "WaitSyncTask", "fanuc_ls": "DO / WAIT DI", "yaskawa_inform": "DOUT / WAIT IN"}
+    detail = "、".join(f"#{b.sync_id} 等待 {b.wait_end_s-b.wait_start_s:.3f} s" for b in result.sync_barriers)
+    summary = (f"已导出双臂成对程序    ·    {result.display_name}    ·    {result.metadata['point_count']} 点"
+               f"    ·    同步屏障 {count} 个    ·    {protocol[result.plugin_id]}    {detail}")
+    window.log(summary+"\n"+ "\n".join(f"                  Arm-{i}    {target}" for i, target in enumerate(paths, 1)))
+    for warning in result.warnings:
+        window.log(warning)
+    window.tabs.setCurrentIndex(0)
+    window.statusBar().showMessage(summary)
+    return result
+
+
 def write_program(window, path, plugin_id, **options):
     solved = _ready(window)
     if options.get("allow_unsafe", False) is not False:
         raise WeldError("ERR_EXPORT_UNSAFE", "桌面端仅允许导出已通过扫描的正式结果")
     options.setdefault("program_name", Path(path).stem)
+    if window.station.is_dual:
+        result = export_dual_program(plugin_id, window.display_project(), solved, **options)
+        return _save_pair(window, path, result)
     result = export_program(plugin_id, window.project, solved, **options)
     return _save(window, path, get_plugin(plugin_id).file_extension, result)
 
@@ -137,12 +233,15 @@ def write_program(window, path, plugin_id, **options):
 def write_report(window, path, fmt):
     solved = _ready(window)
     fmt = fmt or Path(path).suffix or "md"
-    result = export_report(window.project, solved, fmt=fmt)
+    if window.station.is_dual:
+        result = export_dual_report(window.display_project(), solved, fmt=fmt)
+    else:
+        result = export_report(window.project, solved, fmt=fmt)
     return _save(window, path, Path(result.filename).suffix, result)
 
 
 def program_dialog(window):
-    _ready(window)
+    _ready(window, opening=True)
     dialog = ProgramOptions(window)
     if not dialog.exec():
         return
@@ -151,6 +250,13 @@ def program_dialog(window):
     path = QFileDialog.getSaveFileName(window, "保存机器人程序", "WELD"+ext,
                                        f"{plugin.display_name} (*{ext})")[0]
     if path:
+        if window.station.is_dual:
+            pair = _pair_paths(path, plugin.plugin_id)
+            if any(p.exists() for p in pair):
+                names = "\n".join(map(str, pair))
+                if QMessageBox.question(window, "替换成对程序", f"输出目标已存在，是否替换以下成对程序？\n{names}",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
         options = dict(uframe_num=dialog.uframe.value(), utool_num=dialog.utool.value())
         if dialog.mode.isEnabled():
             options["pose_mode"] = dialog.mode.currentData()
@@ -160,7 +266,7 @@ def program_dialog(window):
 
 
 def report_dialog(window):
-    _ready(window)
+    _ready(window, opening=True)
     path, selected = QFileDialog.getSaveFileName(window, "导出工艺报表", "report",
                                                  "Markdown (*.md);;JSON (*.json);;CSV (*.csv)")
     if path:

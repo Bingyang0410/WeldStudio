@@ -71,6 +71,7 @@ class Viewport(QtInteractor):
         self.show_frames = self.show_reach = True
         self.frame_actors, self.reach_actors = [], []
         self.carrier_guides = []
+        self.track_guides = {}
         self.parts = {}
         self.weld_actors = {}
         self.weld_pick_points = {}
@@ -307,14 +308,20 @@ class Viewport(QtInteractor):
                              tip_radius=.065, shaft_radius=.018, scale=length)
             self.frame_actors.append(self._annotation(arrow, color, layer=self.guides))
             self._frame_label(axis, origin+direction*length*1.14, color)
-        self._frame_label(" "+title+" ", origin, offset=(0, -54 if title == "Robot Base" else -34))
+        offset = (0, -54 if title == "Robot Base" else -34)
+        if title.startswith("Arm-"):
+            offset = (-88, -22) if basis[2, 2] < 0 else (-34, -67)
+        elif title == "WCS / Table":
+            offset = (-54, -40)
+        self._frame_label(" "+title+" ", origin, offset=offset)
 
-    def draw_guides(self, project, kin=None):
+    def draw_guides(self, project, kin=None, *, kins=None):
         """Independent of path, picking, camera fitting and collision geometry."""
         self.guides.RemoveAllViewProps()
         self.frame_actors.clear()
         self.reach_actors.clear()
         self.carrier_guides.clear()
+        self.track_guides.clear()
         if not project.parts and not project.fixtures and not project.robots:
             return
         surface = bearing_surface(project)
@@ -324,21 +331,36 @@ class Viewport(QtInteractor):
         if surface.holder_fixture and not merged:
             basis = np.reshape(surface.holder_fixture.placement, (4, 4))[:3, :3]
             self._triad("Table", origin, basis)
+        arms = kins if kins is not None else kin
+        if isinstance(arms, dict):
+            arms = list(arms.values())
+        if not isinstance(arms, (tuple, list)):
+            arms = [arms]
+        for i, chain in enumerate(arms, 1):
+            self._arm_guides(project, chain, surface, i, len(arms) > 1)
+        self.update_guides()
+
+    def _arm_guides(self, project, kin, surface, slot, dual):
+        outer, sweet = ("#00867e", "#32a893") if slot == 2 else ("#27639e", "#00878c")
+        if dual and slot == 1:
+            sweet = "#5f8fbd"
+        moving = []
+        start = len(self.reach_actors)
         track = next((p for p in project.positioners if kin and p.carries_robot == kin.model.id
                       and p.kind == "linear_track"), None)
         if project.robots:
-            base = np.reshape(project.robots[0].base_matrix, (4, 4))
+            base = np.reshape(kin.model.base_matrix if kin else project.robots[0].base_matrix, (4, 4))
             first = len(self.frame_actors)
-            self._triad("Robot Base", base[:3, 3], base[:3, :3])
+            self._triad(f"Arm-{slot} Base" if dual else "Robot Base", base[:3, 3], base[:3, :3])
             if track:
-                self.carrier_guides.extend(self.frame_actors[first:])
+                moving.extend(self.frame_actors[first:])
         if kin:
             env = compute_reach_envelope(kin, surface.top_z)
             t = np.linspace(0., 2*np.pi, 361)
             unit = np.column_stack((np.cos(t), np.sin(t)))
-            for radius, color, width in ((env.max_radius_mm, "#27639e", 2.4),
-                                         (env.sweet_outer_mm, "#00878c", 2.1),
-                                         (env.sweet_inner_mm, "#00878c", 2.1),
+            for radius, color, width in ((env.max_radius_mm, outer, 2.4),
+                                         (env.sweet_outer_mm, sweet, 2.1),
+                                         (env.sweet_inner_mm, sweet, 2.1),
                                          (env.dead_radius_mm, "#b87630", 1.8)):
                 if radius <= 0.:
                     continue
@@ -349,20 +371,21 @@ class Viewport(QtInteractor):
                 actor.UseBoundsOff()
                 self.reach_actors.append(actor)
             if track:
-                self.carrier_guides.extend(self.reach_actors)
+                moving.extend(self.reach_actors[start:])
                 direction, shoulder, limits = rail_geometry(project, kin)
                 ends = shoulder+limits[:, None]*direction
                 rail = base[:3, 3]+limits[:, None]*direction
                 self._rail_line(rail, "#df9027")
                 angle = np.arctan2(direction[1], direction[0])
                 arc = angle+np.linspace(-np.pi/2, np.pi/2, 121)
-                for radius, color in ((env.max_radius_mm, "#27639e"), (env.sweet_outer_mm, "#00878c")):
+                for radius, color in ((env.max_radius_mm, outer), (env.sweet_outer_mm, sweet)):
                     if radius <= 0:
                         continue
                     offsets = radius*np.column_stack((np.cos(arc), np.sin(arc)))
                     outline = np.vstack([ends[1, :2]+offsets, ends[0, :2]-offsets, ends[1, :2]+offsets[0]])
                     self._rail_line(np.column_stack((outline, np.full(len(outline), surface.top_z+1.5))), color)
-        self.update_guides()
+                self.track_guides[track.id] = moving
+                self.carrier_guides.extend(moving)
 
     def _rail_line(self, points, color):
         actor = self._annotation(line(points), color, .72, layer=self.guides)
@@ -370,10 +393,10 @@ class Viewport(QtInteractor):
         actor.UseBoundsOff()
         self.reach_actors.append(actor)
 
-    def move_carrier_guides(self, delta):
+    def move_carrier_guides(self, delta, track_id=None):
         transform = vtkMatrix4x4()
         transform.DeepCopy(tuple(delta.ravel()))
-        for actor in self.carrier_guides:
+        for actor in self.track_guides.get(track_id, ()) if track_id else self.carrier_guides:
             actor.SetUserMatrix(transform)
 
     def update_guides(self):

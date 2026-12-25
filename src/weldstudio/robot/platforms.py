@@ -12,8 +12,15 @@ ENV_RISERS = "env_riser_blocks"
 ENV_PEDESTAL = "env_robot_pedestal"
 ENV_GANTRY = "env_gantry_frame"
 GANTRY_TRACK = "gantry_track"
+ENV_PEDESTAL_1 = "env_robot_pedestal_1"
+ENV_PEDESTAL_2 = "env_robot_pedestal_2"
+GANTRY_TRACK_1 = "gantry_track_1"
+GANTRY_TRACK_2 = "gantry_track_2"
+DUAL_PEDESTALS = (ENV_PEDESTAL_1, ENV_PEDESTAL_2)
+DUAL_TRACKS = (GANTRY_TRACK_1, GANTRY_TRACK_2)
+DEFAULT_MIN_SADDLE_GAP_MM = 750.  # centre pitch: 650 mm saddle plus 100 mm clearance
 SADDLE_HEIGHT = 140.
-ENV_IDS = {ENV_TABLE, ENV_RISERS, ENV_PEDESTAL, ENV_GANTRY}
+ENV_IDS = {ENV_TABLE, ENV_RISERS, ENV_PEDESTAL, ENV_GANTRY, *DUAL_PEDESTALS}
 ENV_PATH_PREFIX = "assets/fixtures/env_"
 
 
@@ -103,12 +110,13 @@ def _pedestal(height, flange=320.):
     return _compound(parts)
 
 
-def gantry_frame(half_span, height, stroke):
+def gantry_frame(half_span, height, stroke, *, dual=False):
     """Floor datum at z=0. The two runners contact the top of the moving saddle."""
     if height < 700 or half_span < stroke/2+600:
         raise WeldError("ERR_GEOMETRY", "龙门高度或端部安全空间不足")
     beam = height+42
-    parts = [_box((2*half_span+220, 400, 260), (0, 0, beam+130))]
+    width, depth = (540, 340) if dual else (400, 260)
+    parts = [_box((2*half_span+220, width, depth), (0, 0, beam+depth/2))]
     for side in (-1, 1):
         x = side*half_span
         parts.extend([_box((420, 640, 42), (x, 0, 21)),
@@ -205,8 +213,8 @@ def render_preset_thumbnail(preset_id):
         plot.close()
 
 
-def _base_datum(project, kin):
-    robot = project.robots[0]
+def _base_datum(project, kin, robot=None):
+    robot = robot or (kin.model if kin is not None else next(iter(project.robots)))
     base = np.reshape(robot.base_matrix, (4, 4))
     if kin is None and robot.urdf_file not in project.assets:
         return base[:3, 3], 320.
@@ -224,7 +232,7 @@ def _base_datum(project, kin):
 
 
 def _fixture(key, preset, mesh, xyz, holds=()):
-    path = f"{ENV_PATH_PREFIX}{preset}.stl"
+    path = f"assets/fixtures/{key}.stl" if key in DUAL_PEDESTALS else f"{ENV_PATH_PREFIX}{preset}.stl"
     placement = np.eye(4)
     placement[:3, 3] = xyz
     # STL uses float32. Carry the rounding residual at the near-zero top surface
@@ -251,14 +259,17 @@ def is_platform(fixture):
 
 def cleanup_env_assets(project):
     used = {f.envelope.get("path") for f in project.fixtures}
-    for preset in _PRESETS:
-        path = f"{ENV_PATH_PREFIX}{preset}.stl"
+    paths = {f"{ENV_PATH_PREFIX}{preset}.stl" for preset in _PRESETS}
+    paths.update(f"assets/fixtures/{key}.stl" for key in DUAL_PEDESTALS)
+    for path in paths:
         if path not in used:
             project.assets.pop(path, None)
 
 
 def build_stable_workcell(project, geometries, *, kin=None, table_preset="adaptive",
                           add_pedestal=True, add_risers=False, custom_table_mm=None, anchor=None):
+    if len(project.robots) > 1 and (add_pedestal or any(p.id in DUAL_TRACKS for p in project.positioners)):
+        raise WeldError("ERR_REFERENCE", "请通过双臂工作站向导调整双机平台")
     track = next((p for p in project.positioners if p.id == GANTRY_TRACK and p.carries_robot), None)
     if track:
         from .layout import bearing_surface, place_gantry_inverted_workcell
@@ -282,7 +293,9 @@ def build_stable_workcell(project, geometries, *, kin=None, table_preset="adapti
     pedestal = None
     items = []
     if add_pedestal and project.robots:
-        xyz, flange = _base_datum(project, kin)
+        # The cell editor can pair the live mesh chain with a staged base edit.
+        robot, = project.robots
+        xyz, flange = _base_datum(project, kin, robot)
         floor = min(floor, float(xyz[2])-60.)
         height = top_z-floor
         pedestal = dict(height_mm=float(xyz[2])-floor, robot_bottom_z=float(xyz[2]), floor_z=floor,

@@ -23,6 +23,7 @@ def num(lo=-1e9, hi=1e9):
 
 text = dict(type="string", pattern=r"\S", maxLength=256)
 key = dict(type="string", pattern="^[a-zA-Z0-9_-]{1,64}$")
+nullable_id = {"anyOf": [key, dict(type="null")]}
 boolean = dict(type="boolean")
 vec = array(num(), 3, 3)
 matrix = array(num(), 16, 16)
@@ -34,7 +35,8 @@ point = obj(xyz=vec, direction=vec, groove_angle_deg=num(0, 180), approach_dir=v
 weld = obj(id=key, name=text, group=text, points=array(point, 2), approach_dir=vec,
            part_id={"anyOf": [key, dict(type="null")]}, settings=obj(**dict.fromkeys(KINDS, text)),
            work_angle_deg=work, travel_angle_deg=travel, part_ids=dict(array(key), uniqueItems=True),
-           needs_recompute=boolean, enabled=boolean, optional=("part_ids", "needs_recompute", "enabled"))
+           needs_recompute=boolean, enabled=boolean, robot_id=nullable_id,
+           optional=("part_ids", "needs_recompute", "enabled", "robot_id"))
 pass_fields = dict(lateral_offset_mm=num(), height_offset_mm=num(),
                    work_angle_delta_deg=num(-90, 90), travel_angle_delta_deg=num(-170, 170),
                    speed_mm_s={"anyOf": [num(.001), dict(type="null")]},
@@ -58,7 +60,6 @@ SCHEMAS = {
 # SCHEMAS intentionally contains only the four required MVP-1 documents.
 ROBOT_VERSION = "weldstudio/robot/1"
 PROGRAM_VERSION = "weldstudio/program/1"
-nullable_id = {"anyOf": [key, dict(type="null")]}
 positive = dict(type="number", exclusiveMinimum=0, maximum=1e9)
 asset = obj(path=text, size=dict(type="integer", minimum=1),
             sha256=dict(type="string", pattern="^[a-f0-9]{64}$"))
@@ -67,7 +68,7 @@ axis = obj(kind=dict(enum=["revolute", "prismatic"]), axis_matrix=matrix,
            limit=array(num(), 2, 2), home=num(), soft_limit=array(num(), 2, 2), optional=("soft_limit",))
 positioner = obj(id=key, kind=dict(enum=["turntable", "positioner_2axis", "linear_track"]),
                  placement=matrix, parent=nullable_id, axes=array(axis, 1), name=text, carries_robot=nullable_id,
-                 optional=("parent", "name", "carries_robot"))
+                 min_saddle_gap_mm=positive, optional=("parent", "name", "carries_robot", "min_saddle_gap_mm"))
 envelope = {"oneOf": [
     obj(kind=dict(const="box"), size_mm=array(positive, 3, 3)),
     obj(kind=dict(const="cylinder"), radius_mm=positive, height_mm=positive),
@@ -242,8 +243,11 @@ def validate(docs):
             raise WeldError("ERR_SCHEMA", "只有焊接工艺可以定义道次")
         if setting["kind"] == "weld_process":
             library[setting["name"]] = specs
+    robots = _validate_station(docs["robot.json"], parts) if "robot.json" in docs else {}
     ids = set()
     for w in docs["welds.json"]:
+        if w.get("robot_id") is not None:
+            _reference(w["robot_id"], robots, "weld.robot_id")
         if w["part_id"] is not None and w["part_id"] not in parts:
             raise WeldError("ERR_MISSING_PART", w["part_id"])
         if w["id"] in ids or not set(w["settings"].items()).issubset(names):
@@ -265,6 +269,5 @@ def validate(docs):
             raise WeldError("ERR_DIRECTION", "曲线接近向不完整")
         if any(abs(hypot(*v)-1) > 1e-6 for v in [w["approach_dir"], *local, *(p["direction"] for p in pts)]):
             raise WeldError("ERR_DIRECTION", w["name"])
-    robots = _validate_station(docs["robot.json"], parts) if "robot.json" in docs else {}
     if "program.json" in docs:
         _validate_programs(docs["program.json"]["programs"], robots, ids, passes)

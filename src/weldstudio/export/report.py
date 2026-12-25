@@ -7,7 +7,9 @@ from itertools import groupby
 import json
 
 from weldstudio.core.models import WeldError
+from weldstudio.welds.classify import classify_project_welds
 from .base import ExportResult
+from .dual import DualTrajectoryIR, build_dual_ir
 from .ir import build_ir, require_current_source, require_exportable
 
 DISCLAIMER = ("离散采样仿真仅覆盖已检站位，未验证连续扫掠或实体控制器。"
@@ -169,3 +171,168 @@ def export_report(project, solved, ir=None, *, fmt="md") -> ExportResult:
     return ExportResult("report_"+fmt, "工艺报表", "report."+fmt, text.encode("utf-8"), text,
                         "utf-8", True, ir.warnings, {"point_count": len(ir.points),
                                                   "source_status": ir.source_status, "unsafe": ir.unsafe})
+
+
+def _dual_data(project, solved, ir):
+    labels = classify_project_welds(project)
+    ids = ir.robot_ids
+    slots = {rid: f"Arm-{slot}" for slot, rid in enumerate(ids, 1)}
+    axes = [dict(id=p.id, name=p.name, kind=p.kind, carries_robot=p.carries_robot,
+                 units=["mm" if a.kind == "prismatic" else "deg" for a in p.axes])
+            for p in project.positioners]
+    mode = "dual_gantry_inverted" if ir.min_saddle_gap_mm is not None else "dual_floor_opposed"
+    cell = dict(layout_mode=mode, parts=[p.name for p in project.parts],
+                fixtures=[f.name for f in project.fixtures], positioners=axes)
+    barriers = [dict(asdict(b), waiting_arm=slots[b.waiting_robot_id], releasing_arm=slots[b.releasing_robot_id],
+                     signal_num=100+b.sync_id, wait_s=b.wait_end_s-b.wait_start_s) for b in ir.sync_barriers]
+    roots = {w.id: w for w in project.welds}
+    arms, welds, segments = [], [], []
+    for rid in ids:
+        arm = ir.arm_irs[rid]
+        events = {e.point_index: e for e in ir.arm_sync_events[rid]}
+        owner = dict(arm_slot=slots[rid], robot_id=rid, robot_name=arm.robot_name, dof=arm.dof)
+        ordered = solved.assignment.arm_weld_ids[rid]
+        arms.append(dict(owner, duration_s=arm.duration_s, source_status=arm.source_status,
+                         program_id=arm.program_id, point_count=len(arm.points), code_counts=arm.code_counts,
+                         external_units=arm.external_units, weld_ids=ordered,
+                         sync_events=[asdict(e) for e in events.values()]))
+        by_segment = {}
+        for uid in ordered:
+            w, c = roots[uid], labels[uid]
+            row = dict(owner, weld_id=uid, name=w.name, group=w.group, manual=w.robot_id is not None,
+                       ownership="手动" if w.robot_id else "自动", position_code=c.position_code,
+                       position_name=c.position_name, length_mm=w.length, work_angle_deg=w.work_angle_deg,
+                       travel_angle_deg=w.travel_angle_deg, process_name=w.settings["weld_process"], passes=[])
+            for item in arm.weld_summaries:
+                if item.weld_id != uid:
+                    continue
+                process = asdict(item.process)
+                process.pop("name")
+                run = dict(process, pass_index=item.pass_index, segment_index=item.segment_index,
+                           first_point=item.first_point, last_point=item.last_point, length_mm=item.length_mm,
+                           work_angle_deg=item.work_angle_deg, travel_angle_deg=item.travel_angle_deg,
+                           lateral_offset_mm=item.lateral_offset_mm, height_offset_mm=item.height_offset_mm)
+                row["passes"].append(run)
+                by_segment[item.segment_index] = dict(row, **run)
+                del by_segment[item.segment_index]["passes"]
+            welds.append(row)
+
+        prior = 0.
+        for index, group in groupby(arm.points, key=lambda pt: pt.segment_index):
+            points = list(group)
+            first, last = points[0], points[-1]
+            row = dict(by_segment.get(index, owner), segment_index=index, phase=first.phase,
+                       first_point=first.index, last_point=last.index, point_count=len(points),
+                       segment_duration_s=last.t_s-prior, arm_duration_s=arm.duration_s,
+                       arm_status=arm.source_status, weld_id=first.weld_id, weld_name=first.weld_name,
+                       sync_event="")
+            prior = last.t_s
+            if last.index in events:
+                e = events[last.index]
+                b = barriers[e.sync_id-1]
+                row.update(b, sync_event=e.role, sync_point=e.point_index)
+            segments.append(row)
+    return {"report-schema": "weldstudio/dual-report/1", "project_name": project.name,
+            "layout_mode": mode, "workstation": cell, "arms": arms, "welds": welds, "segments": segments,
+            "strategy": solved.strategy, "arm_times_s": {r: ir.arm_irs[r].duration_s for r in ids},
+            "duration_s": ir.duration_s, "single_arm_reference_s": ir.single_arm_reference_s,
+            "speedup_ratio": ir.speedup_ratio, "balance_ratio": ir.balance_ratio,
+            "mirror_pair_count": len(solved.assignment.mirror_pairs),
+            "sync_count": len(barriers), "total_wait_s": sum(b["wait_s"] for b in barriers),
+            "sync_barriers": barriers, "min_clearance_mm": ir.min_clearance_mm,
+            "min_saddle_gap_mm": ir.min_saddle_gap_mm, "observed_min_saddle_gap_mm": ir.observed_min_saddle_gap_mm,
+            "source_status": ir.source_status, "code_counts": ir.code_counts, "warnings": ir.warnings,
+            "sample_count": len(solved.sample_times_s), "point_count": sum(a["point_count"] for a in arms),
+            "disclaimer": " ".join(ir.warnings)}
+
+
+def _dual_markdown(data):
+    station = data["workstation"]
+    axes = [f"{_md(a['id'])}（{_md(a['name'] or a['kind'])}，{' / '.join(a['units'])}）"
+            for a in station["positioners"]]
+    lines = [f"# {_md(data['project_name'])} · 双臂联合工艺报表", "",
+             f"> **{data['disclaimer']}**", "", "## 工作站与节拍", "",
+             f"- 构型 `{data['layout_mode']}`　分配策略 `{data['strategy']}`",
+             f"- 工件　{'、'.join(map(_md, station['parts'])) or '无'}",
+             f"- 夹具　{'、'.join(map(_md, station['fixtures'])) or '无'}",
+             f"- 外轴　{'、'.join(axes) or '无'}", "",
+             "| 归属臂 | 机器人 | 自由度 | 焊缝数 | 点数 | 工时 s | 检查 |",
+             "|---|---|---:|---:|---:|---:|---|"]
+    for a in data["arms"]:
+        lines.append(f"| {a['arm_slot']} | {_md(a['robot_name'])} | {a['dof']} | {len(a['weld_ids'])} | "
+                     f"{a['point_count']} | {a['duration_s']:.6f} | {a['source_status']} |")
+    lines.extend(["", f"**联合节拍 {data['duration_s']:.6f} s　·　提效 {data['speedup_ratio']:.6f}×**",
+                  "", f"独立工时之和 {data['single_arm_reference_s']:.6f} s，分配均衡比 {data['balance_ratio']:.6f}，"
+                  f"对称配对 {data['mirror_pair_count']} 对。", "", "## 同步与安全", "",
+                  f"联合检查 **{data['source_status']}**，共 {data['sample_count']} 帧，"
+                  f"采样净距下界 {data['min_clearance_mm']:.6f} mm。",
+                  "", f"同步等待 {data['sync_count']} 次，共 {data['total_wait_s']:.6f} s。"])
+    if data["min_saddle_gap_mm"] is not None:
+        lines += ["", f"最小滑鞍中心距 {data['observed_min_saddle_gap_mm']:.6f} mm，"
+                  f"要求 ≥ {data['min_saddle_gap_mm']:g} mm。"]
+    for b in data["sync_barriers"]:
+        lines.extend(["", f"- 屏障 {b['sync_id']}（信号 {b['signal_num']}）　{b['waiting_arm']} 等待"
+                      f" {b['releasing_arm']} 放行，{b['wait_start_s']:.6f}–{b['wait_end_s']:.6f} s，"
+                      f"{_md(b['reason_zh'])}。"])
+    lines += ["", "## 焊缝分配", "",
+              "| 焊缝 | 分组 | 归属 | 方式 | 位置 | 焊长 mm | 工作角 ° | 行走角 ° | 工艺 |",
+              "|---|---|---|---|---|---:|---:|---:|---|"]
+    for w in data["welds"]:
+        lines.append(f"| {_md(w['name'])} | {_md(w['group'])} | {w['arm_slot']} | {w['ownership']} | "
+                     f"{w['position_name']} {w['position_code']} | {w['length_mm']:.3f} | "
+                     f"{w['work_angle_deg']:g} | {w['travel_angle_deg']:g} | {_md(w['process_name'])} |")
+    lines += ["", "## 道次与实际工艺参数", "",
+              "| 归属 | 焊缝 | 道次 | 点号 | 横移 / 高度 mm | 工作角 / 行走角 ° | 电压 V | 电流 A | 焊速 mm/s | 起弧 / 收弧 s | 摆动 / 幅宽 mm |",
+              "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for w in data["welds"]:
+        for i, p in enumerate(w["passes"], 1):
+            lines.append(f"| {w['arm_slot']} | {_md(w['name'])} | {i} {_md(p['pass_name'] or '单道')} | "
+                         f"{p['first_point']}–{p['last_point']} | {p['lateral_offset_mm']:g} / {p['height_offset_mm']:g} | "
+                         f"{p['work_angle_deg']:g} / {p['travel_angle_deg']:g} | {p['voltage_v']:g} | "
+                         f"{p['current_a']:g} | {p['speed_mm_s']:g} | {p['arc_start_s']:g} / {p['arc_end_s']:g} | "
+                         f"{'开' if p['weave'] else '关'} / {p['weave_width_mm']:g} |")
+    return "\n".join([*lines, "", f"`{data['report-schema']}`", ""])
+
+
+def _dual_csv(data):
+    stream = StringIO(newline="")
+    writer = csv.writer(stream, dialect="excel", lineterminator="\r\n")
+    fields = ("report-schema", "project_name", "layout_mode", "arm_slot", "robot_id", "robot_name", "dof",
+              "arm_status", "arm_duration_s", "segment_index", "phase", "first_point", "last_point",
+              "point_count", "segment_duration_s", "sync_event", "sync_point", "sync_id", "signal_num",
+              "waiting_arm", "releasing_arm", "wait_start_s", "wait_end_s", "wait_s", "reason_zh",
+              "weld_id", "weld_name", "ownership", "position_code", "position_name", "group", "process_name",
+              "length_mm", "work_angle_deg", "travel_angle_deg", *PASS_FIELDS, "speed_mm_s", "current_a",
+              "voltage_v", "arc_start_s", "arc_end_s", "weave", "strategy", "duration_s", "single_arm_reference_s",
+              "speedup_ratio", "balance_ratio", "mirror_pair_count", "sync_count", "total_wait_s", "min_clearance_mm",
+              "observed_min_saddle_gap_mm", "min_saddle_gap_mm", "source_status", "sample_count", "workstation",
+              "disclaimer")
+    writer.writerow(fields)
+    cell = json.dumps(data["workstation"], ensure_ascii=False)
+    for segment in data["segments"]:
+        row = {**data, **segment, "workstation": cell}
+        writer.writerow(_csv_value(row.get(k)) for k in fields)
+    return stream.getvalue()
+
+
+def export_dual_report(project, dual_solved, dual_ir=None, *, fmt="md") -> ExportResult:
+    """Never let a caller-provided IR replace the safety check or relabel a different scan."""
+    if dual_ir is not None and not isinstance(dual_ir, DualTrajectoryIR):
+        raise WeldError("ERR_EXPORT_UNSAFE", "需要双臂联合轨迹")
+    ir = build_dual_ir(project, dual_solved, **(dual_ir._options if dual_ir else {}))
+    if dual_ir is not None and dual_ir != ir:
+        raise WeldError("ERR_EXPORT_UNSAFE", "报表与联合轨迹不一致")
+    data = _dual_data(project, dual_solved, ir)
+    fmt = fmt.lower().lstrip(".")
+    if fmt == "md":
+        text = _dual_markdown(data)
+    elif fmt == "json":
+        text = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2)+"\n"
+    elif fmt == "csv":
+        text = _dual_csv(data)
+    else:
+        raise WeldError("ERR_EXPORT_OPTION", f"未知报表格式 {fmt}")
+    return ExportResult("dual_report_"+fmt, "双臂联合工艺报表", "dual_report."+fmt, text.encode("utf-8"),
+                        text, "utf-8", True, ir.warnings, dict(point_count=data["point_count"],
+                        source_status=ir.source_status, unsafe=False, sync_count=data["sync_count"],
+                        duration_s=ir.duration_s, speedup_ratio=ir.speedup_ratio))

@@ -78,6 +78,14 @@ def _suggest_home(project, kin):
     return tuple(home.tolist())
 
 
+def clear_missing_assignments(project):
+    """Only run during an intentional station replacement, never when reading a file."""
+    valid = {r.id for r in project.robots}
+    for weld in project.welds:
+        if weld.robot_id not in valid:
+            weld.robot_id = None
+
+
 def replace_arm(project, model, assets, tcp_matrix):
     """Replace only the first arm, preserving mount IDs and other robots' programs."""
     candidate = deepcopy(project)
@@ -89,6 +97,7 @@ def replace_arm(project, model, assets, tcp_matrix):
         candidate.programs = [p for p in candidate.programs if p.robot_id != model.id]
     else:
         candidate.robots.append(model)
+    clear_missing_assignments(candidate)
     candidate.assets.update(assets)
     candidate.cell.tcp_matrix = _matrix(tcp_matrix)
     return candidate

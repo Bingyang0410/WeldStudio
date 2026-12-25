@@ -80,6 +80,19 @@ def result(plugin, ir, name, lines, warnings=(), **metadata):
                         text.encode("ascii"), text, "ascii", plugin.is_complete, tuple(notes), metadata)
 
 
+def dual_header(ir):
+    if hasattr(ir, "arm_slot"):
+        yield f"DUAL ARM {ir.arm_slot} - OFFLINE SIMULATION REVIEW ONLY"
+        yield "NOT VERIFIED ON DUAL CONTROLLERS - DO NOT RUN ON REAL EQUIPMENT"
+        yield "VERIFY BOTH E-STOP INTERLOCKS, RAIL HARD LIMITS AND LIGHT CURTAINS"
+        yield "CHECK I/O MAPPING, WIRE FEEDER AND DRESS PACK INTERFERENCE"
+        yield "VALIDATE TIMING, SIGNAL RESET AND CONTINUOUS PATHS BEFORE DEPLOYMENT"
+
+
+def sync_at(ir, point):
+    return getattr(ir, "sync_by_point", {}).get(point.index)
+
+
 def draft_lines(ir):
     if ir.unsafe:
         yield "!!! UNSAFE DRAFT !!!"

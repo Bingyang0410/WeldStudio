@@ -129,4 +129,5 @@ def join_welds(first, second, *, max_gap_mm=5., max_angle_deg=35., name=None) ->
     refs = tuple(dict.fromkeys(ref for w in (left, right) for ref in (w.part_id, *w.part_ids) if ref))
     left.points.extend(right.points[1:] if distance < 1e-8 else right.points)
     return replace(left, id=uid(), name=_name(first.name if name is None else name),
+                   robot_id=left.robot_id if left.robot_id == right.robot_id else None,
                    part_id=refs[0] if refs else None, part_ids=refs)

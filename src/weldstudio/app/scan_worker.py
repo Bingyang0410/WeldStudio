@@ -10,6 +10,7 @@ from weldstudio.cad.importer import read_geometry
 from weldstudio.correction import apply_correction
 from weldstudio.robot import load_robot
 from weldstudio.trajectory.diagnostics import AutoHealResult, auto_heal_plan
+from weldstudio.trajectory.dual_plan import DualSolvedTrajectory, plan_dual_program
 from weldstudio.trajectory.optimize import optimize_torch_angles
 from weldstudio.trajectory.plan import plan_program
 
@@ -28,16 +29,23 @@ class HealScan:
     result: AutoHealResult
 
 
+@dataclass(frozen=True)
+class DualScan:
+    solved: DualSolvedTrajectory
+
+
 class ScanWorker(QObject):
     progress = Signal(int, int, int)
     heal_progress = Signal(int, str, int, int)
     finished = Signal(int, object)
 
     def __init__(self, version, project, program, axes, limits, correction=None, targets=None, optimize_id=None,
-                 heal=False):
+                 heal=False, dual_strategy=None, resolve_conflicts=True):
         super().__init__()
         self.task_version = version
         self.heal = heal
+        self.dual_strategy = dual_strategy
+        self.resolve_conflicts = resolve_conflicts
         self.snapshot = deepcopy((project, program, axes, limits, correction, targets, optimize_id))
         self.stop = Event()
 
@@ -50,6 +58,16 @@ class ScanWorker(QObject):
         v = self.task_version
         try:
             project, program, axes, limits, correction, targets, optimize_id = self.snapshot
+            if self.dual_strategy is not None:
+                chains = [load_robot(r, project.assets) for r in project.robots]
+                fixed = {p.id: axes[p.id] for p in project.positioners
+                         if axes[p.id] != tuple(a.home for a in p.axes)}
+                solved = plan_dual_program(
+                    project, chains, strategy=self.dual_strategy, resolve_conflicts=self.resolve_conflicts,
+                    positioner_joints=fixed, joint_limits={project.robots[0].id: limits},
+                    cancel_check=self.stop.is_set, progress_cb=lambda n, total: self.progress.emit(v, n, total))
+                self.finished.emit(v, DualScan(solved))
+                return
             model = next(r for r in project.robots if r.id == program.robot_id)
             kin = load_robot(model, project.assets)
             # Home is the automatic position in the station panel. A manually

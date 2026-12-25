@@ -13,8 +13,9 @@ from weldstudio.core.schema import validate_pass
 from weldstudio.export.ir import matrix_to_xyz_wpr
 from weldstudio.correction.common import parameters
 from weldstudio.trajectory.program import process_for
+from weldstudio.robot.dual_arm import STRATEGY_NAMES
 from weldstudio.welds.creator import move_part
-from .style import badge, icon
+from .style import ARM_COLORS, assignment_badge, badge, icon
 
 LABELS = dict(zip(KINDS, ["焊接工艺", "标定", "机器人变位机", "工件变位机"]))
 
@@ -69,7 +70,9 @@ class Properties(QScrollArea):
             win.resizeDocks([win.right], [self._previous_width], Qt.Horizontal)
             del self._previous_width
         self.window.hecz_preview.select(target if kind == "part" else None)
-        if kind == "weld":
+        if kind == "robot":
+            self._robot(target)
+        elif kind == "weld":
             self._weld(target)
         elif kind in ("welds_root", "weld_group"):
             self._welds_group(target if kind == "weld_group" else None)
@@ -79,7 +82,7 @@ class Properties(QScrollArea):
             self._setting(target if kind == "setting" else None, target if kind == "library" else target.kind)
         else:
             self._cell()
-        if self.window.station.kin and kind in ("weld", "cell"):
+        if self.window.station.kin and not self.window.station.is_dual and kind in ("weld", "cell"):
             self._station()
         self.column.addStretch()
         previous = self.takeWidget()
@@ -151,6 +154,57 @@ class Properties(QScrollArea):
         self.fields[field] = box
         form.addRow(title, box)
 
+    def _robot(self, robot):
+        from weldstudio.robot.kinematics import link_transforms
+        station = self.window.station
+        arm = station.kins[robot.id]
+        slot = station.robot_order.index(robot.id)+1
+        base = np.reshape(robot.base_matrix, (4, 4))
+        project = self.window.project
+        program = next((p for p in project.programs if p.robot_id == robot.id), None)
+        q = program.home_joints if program else robot.joint_zeros or (0.,)*arm.dof
+        tcp = base @ link_transforms(arm, q)["tool_flange"] @ np.reshape(project.cell.tcp_matrix, (4, 4))
+        track = next((p for p in project.positioners if p.carries_robot == robot.id), None)
+        color = "#086e68" if slot == 2 else "#235789"
+        title = label(f"Arm-{slot}    /    "+("龙门倒挂" if track else "对置落地"))
+        title.setStyleSheet(f"background:{color};color:white;padding:10px;font-weight:700;font-size:16px")
+        self.column.addWidget(title)
+        model = label(robot.name, "title")
+        model.setWordWrap(True)
+        self.column.addWidget(model)
+        self.column.addWidget(label(f"{arm.dof} 轴    ·    参考臂展 {arm.reach_mm:.1f} mm"))
+        carrier = station.view.carriers[robot.id]
+        if carrier:
+            base = carrier.delta(station.axes) @ base
+        for name, pose in (("基座世界坐标", base), (f"Home TCP-{slot} 世界坐标", tcp)):
+            form = self._form(name+"   /   mm")
+            for axis, val in zip("XYZ", pose[:3, 3]):
+                value = label(f"{val:+.2f}")
+                value.setAlignment(Qt.AlignRight)
+                form.addRow(axis, value)
+        if track:
+            axis = track.axes[0]
+            form = self._form("所属外轴   /   mm")
+            form.addRow("导轨", label(track.id))
+            form.addRow("Home", label(f"{axis.home:+.2f}"))
+            form.addRow("工作范围", label(f"{axis.operating_limit[0]:g} 至 {axis.operating_limit[1]:g}"))
+            box = number(station.axes[track.id][0], *axis.operating_limit, " mm", 2)
+            box.setSingleStep(25.)
+            box.valueChanged.connect(partial(station.axis_changed, track.id, 0))
+            self.fields[f"axis_{track.id}_0"] = box
+            form.addRow("静态预览", box)
+            if station.axes[track.id][0] != axis.home:
+                form.addRow(button("回到该轴 Home", lambda: station.axis_changed(track.id, 0, axis.home)))
+        else:
+            self.column.addWidget(label(f"固定安装    ·    Arm-{slot} 落地立柱底座"))
+        status = label(station.home_summary)
+        status.setWordWrap(True)
+        status.setStyleSheet("padding:10px;font-weight:700;"+(
+            "color:#a22e22;background:#fff0e9" if station.home_hits else "color:#09694f;background:#dff7ed"))
+        status.setToolTip("\n".join(" / ".join(h.names) for h in station.home_hits))
+        self.column.addWidget(status)
+        self.column.addWidget(label("静态检查仅覆盖当前姿态。"))
+
     def _station(self):
         station = self.window.station
         form = self._form("工作站  /  调整后自动重算")
@@ -192,7 +246,7 @@ class Properties(QScrollArea):
                                      "primary", "settings"))
         cell = self.window.project.cell
         kin = self.window.station.kin
-        if kin and kin.model.urdf_file.lower().endswith(COMPONENT_FORMATS):
+        if kin and not self.window.station.is_dual and kin.model.urdf_file.lower().endswith(COMPONENT_FORMATS):
             self.column.addWidget(label("机器人基座  /  世界坐标", "title"))
             form = self._form("核对安装位置，调整后重新规划")
             for i, axis in enumerate("XYZ"):
@@ -224,7 +278,9 @@ class Properties(QScrollArea):
     def _torch_status_card(self):
         win = self.window
         cell = win.project.cell
-        if win.station.kin:
+        if win.station.is_dual:
+            self.column.addWidget(label("Arm-1 与 Arm-2 共用焊枪参数，安装位姿见各自属性。"))
+        elif win.station.kin:
             from weldstudio.robot.kinematics import link_transforms
             kin = win.station.kin
             prog = win.station.program
@@ -248,6 +304,77 @@ class Properties(QScrollArea):
             info.setWordWrap(True)
             self.column.addWidget(info)
 
+    def _ownership(self, w):
+        win = self.window
+        result = win.station.dual_assignment
+        text, color = assignment_badge(result, w)
+        reach = result.reach_info.get(w.id)
+        if reach and w.id in result.assignments:
+            text += "    "+("独占可达" if w.id in result.auto_locked_weld_ids else
+                            "自动分配" if not w.robot_id else "锁定归属")
+        self.column.addWidget(badge(text, color, "#edf4f8"))
+        box = QComboBox()
+        box.addItem("自动分配", None)
+        for i, arm in enumerate(win.project.robots, 1):
+            box.addItem(f"Arm-{i} · {arm.name}", arm.id)
+        box.setCurrentIndex(0 if not w.robot_id else box.findData(w.robot_id))
+        box.currentIndexChanged.connect(lambda: win.assign_welds_to_robot([w], box.currentData()))
+        self.fields["robot_id"] = box
+        self._row(label("归属臂"), box)
+        if reach and (not reach.reachable_robot_ids or w.robot_id and w.robot_id not in reach.reachable_robot_ids):
+            note = label("双臂均不可达，未计入工时。" if not reach.reachable_robot_ids else
+                         "手动指定的机械臂几何不可达，请复核归属。")
+            note.setWordWrap(True)
+            note.setStyleSheet("color:#9d460d;background:#fff1dc;padding:7px;font-weight:600")
+            self.column.addWidget(note)
+
+    def _dual_stats(self):
+        win = self.window
+        result = win.station.dual_assignment
+        self.column.addWidget(label("双臂分配    /    全站启用焊缝", "title"))
+        box = QComboBox()
+        for key, text in STRATEGY_NAMES.items():
+            box.addItem(text, key)
+        box.setCurrentIndex(box.findData(result.strategy))
+        box.currentIndexChanged.connect(lambda: win.set_dual_assignment_strategy(box.currentData()))
+        self.fields["dual_strategy"] = box
+        self._row(label("分配策略"), box)
+        solved = win.station.dual_solved
+        for i, rid in enumerate(result.robot_ids):
+            n, seconds = len(result.arm_weld_ids[rid]), result.estimated_times_s[rid]
+            line = label(f"Arm-{i+1}　　{n} 条焊缝　　预计 {seconds:.1f} s")
+            if solved:
+                line.setText(f"Arm-{i+1}　　{n} 条焊缝　　轨迹 {solved.arm_trajectories[rid].duration_s:.2f} s")
+            line.setStyleSheet(f"color:white;background:{ARM_COLORS[i]};padding:10px;font-weight:700;font-size:14px")
+            self.column.addWidget(line)
+        form = self._form("负载估算")
+        for title, text in (("较长单臂工时", f"{result.makespan_s:.1f} s"),
+                            ("均衡比", f"{result.balance_ratio:.3f}"),
+                            ("对称配对", f"{len(result.mirror_pairs)} 对"),
+                            ("手动指派", f"{len(result.manual_weld_ids)} 条"),
+                            ("不可达 · 未分配", f"{len(result.unassigned_weld_ids)} 条")):
+            value = label(text)
+            value.setAlignment(Qt.AlignRight)
+            form.addRow(title, value)
+        if result.warnings:
+            note = label(f"共 {len(result.warnings)} 条告警 · "+result.warnings[0])
+            note.setWordWrap(True)
+            note.setToolTip("\n".join(result.warnings))
+            note.setStyleSheet("color:#a4500f;background:#fff2df;padding:8px")
+            self.column.addWidget(note)
+        hint = label("按几何可达范围预筛。工时含焊接、起收弧、进退枪和缝间空移，未校验运动路径。")
+        if solved:
+            hint.setText(f"联合时空检查    /    {solved.status}\n"
+                         f"{len(solved.sample_times_s)} 帧    ·    {len(solved.conflicts)} 条冲突记录\n"
+                         f"同步等待 {len(solved.sync_barriers)} 次    ·    节拍 {solved.duration_s:.2f} s")
+            tone = "color:#067556;background:#e7f7ef" if solved.status == "CLEAR" else "color:#b83035;background:#fff0ed"
+            hint.setStyleSheet("padding:10px;font-weight:700;"+tone)
+        hint.setWordWrap(True)
+        self.column.addWidget(hint)
+        reset = button("全部恢复自动分配", win.actions_by_key["dual_reset"].trigger, glyph="auto")
+        self.fields["dual_reset"] = reset
+        self.column.addWidget(reset)
+
     def _welds_group(self, group=None):
         win = self.window
         welds = [w for w in win.project.welds if group is None or w.group == group]
@@ -255,6 +382,8 @@ class Properties(QScrollArea):
         self.column.addWidget(label(title, "title"))
         total_len = sum(w.length for w in welds)
         self.column.addWidget(label(f"共 {len(welds)} 条焊缝    ·    总长 {total_len:.2f} mm"))
+        if win.station.dual_assignment:
+            self._dual_stats()
         tip = label("提示：在左侧工程树支持 Ctrl / Shift 多选焊缝，按 Delete 键或右键可直接批量删除。")
         tip.setWordWrap(True)
         self.column.addWidget(tip)
@@ -304,6 +433,8 @@ class Properties(QScrollArea):
         check.toggled.connect(lambda enabled: win.set_weld_enabled(w, enabled))
         self.fields["enabled"] = check
         self.column.addWidget(check)
+        if win.station.dual_assignment:
+            self._ownership(w)
         info = win.classifications[w.id]
         tags = [badge(info.display_label, "#11518e", "#e6f1ff")]
         if info.end_wrap:
@@ -379,6 +510,9 @@ class Properties(QScrollArea):
             combo.currentTextChanged.connect(partial(self._bind, w, k))
             form.addRow(title, combo)
             self.fields[k] = combo
+        if win.station.is_dual:
+            self.column.addWidget(button("查看全站分配与负载", lambda: win.select("welds_root", None), "primary"))
+            return
         caption = "整机规划与扫描   F8" if win.station.kin else ("重新检测碰撞" if report else "运行碰撞检测")
         self.column.addWidget(button(caption, win.run_check, "primary"))
 

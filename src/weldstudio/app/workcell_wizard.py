@@ -5,21 +5,22 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QSignalBlocker
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget)
 
 from weldstudio import EXAMPLES
 from weldstudio.cad.importer import import_part
-from weldstudio.collision.scene import build_world, check_world
+from weldstudio.collision.scene import build_dual_home_world, build_world, check_world
 from weldstudio.core.assets import MAX_COMPONENT_BYTES
-from weldstudio.core.models import Project, WeldError
+from weldstudio.core.models import Project, WeldError, uid
 from weldstudio.core.project_io import load_project, validate_project
 from weldstudio.robot import load_robot
 from weldstudio.robot.kinematics import link_transforms
 from weldstudio.robot.layout import DISCLAIMER, center_on_table, place_robot_relative_to_table
-from weldstudio.robot.layout import place_gantry_inverted_workcell
-from weldstudio.robot.mount import component_station, torch_mount
+from weldstudio.robot.layout import (place_gantry_inverted_workcell, place_dual_floor_workcell,
+                                     place_dual_gantry_workcell)
+from weldstudio.robot.mount import clear_missing_assignments, component_station, torch_mount
 from weldstudio.robot.platforms import TABLE_LIMITS, table_dimensions
 from weldstudio.robot.robot_lib import list_robot_components
 from .properties import button, number
@@ -48,6 +49,9 @@ class WorkcellSpec:
     gantry_stroke_mm: float | None = None
     gantry_height_mm: float | None = None
     gantry_lateral_mm: float = 0.
+    robot_2: str | Path | None = None
+    opposed_axis: str = "front_back"
+    min_saddle_gap_mm: float | None = None
 
 
 def _robot_source(robot):
@@ -112,6 +116,45 @@ def prepare_workcell(window, spec, cache=None):
         center_on_table(p, geometry)
     options = dict(table_preset=spec.table_preset, custom_table_mm=spec.custom_table_mm,
                    add_risers=spec.add_risers, anchor=(0., 0., 0.))
+    if spec.layout_mode in ("dual_floor_opposed", "dual_gantry_inverted"):
+        second = spec.robot_2 or spec.robot
+        if second == spec.robot:
+            source_2, arm_2 = source, arm
+        else:
+            if cache.get("robot_2") != second:
+                cache["source_2"] = _robot_source(second)
+                cache["robot_2"] = second
+            source_2, arm_2 = cache["source_2"]
+        if any(p.assets[key] != data for key, data in source_2.assets.items() if key in p.assets):
+            raise WeldError("ERR_ASSET_PATH", "两台机器人使用了同名但不同的资产")
+        p.assets.update(source_2.assets)
+        p.robots.append(replace(arm_2.model, id=uid()))
+        clear_missing_assignments(p)
+        arms = [kin, replace(arm_2, model=p.robots[1])]
+        if spec.layout_mode == "dual_gantry_inverted":
+            layout = place_dual_gantry_workcell(
+                p, geometry, arms, gantry_stroke_mm=spec.gantry_stroke_mm, gantry_height_mm=spec.gantry_height_mm,
+                gantry_lateral_mm=spec.gantry_lateral_mm, min_saddle_gap_mm=spec.min_saddle_gap_mm, **options)
+            p.name = "双臂工作站 · 单梁双滑鞍"
+        else:
+            layout = place_dual_floor_workcell(
+                p, geometry, arms, opposed_axis=spec.opposed_axis, clearance_mm=spec.clearance_mm,
+                lateral_offset_mm=spec.lateral_offset_mm, base_z_mm=spec.base_z_mm, auto_base_z=spec.auto_base_z,
+                **options)
+            p.name = "双臂工作站 · 对置落地"
+        world = build_dual_home_world(p, arms, geometry)
+        hits = check_world(world)
+        layout["home_status"] = "COLLISION" if hits else "CLEAR"
+        layout["home_hits"] = tuple(hits)
+        layout["home_torches"] = []
+        for chain in arms:
+            base = np.reshape(chain.model.base_matrix, (4, 4))
+            links = {key: base @ m for key, m in link_transforms(chain, chain.model.joint_zeros or (0.,)*chain.dof).items()}
+            flange = links["tool_flange"]
+            tcp = flange @ np.reshape(p.cell.tcp_matrix, (4, 4))
+            layout["home_torches"].append(dict(tcp_xyz=tuple(tcp[:3, 3]), flange_xyz=tuple(flange[:3, 3]),
+                                               link_xy=[links[key][:2, 3] for key in chain.links if key in links]))
+        return p, geometry, arms, layout
     if spec.layout_mode == "gantry_inverted":
         layout = place_gantry_inverted_workcell(
             p, geometry, kin, gantry_stroke_mm=spec.gantry_stroke_mm, gantry_height_mm=spec.gantry_height_mm,
@@ -124,6 +167,7 @@ def prepare_workcell(window, spec, cache=None):
             **options)
     else:
         raise WeldError("ERR_REFERENCE", "未知工作站构型")
+    clear_missing_assignments(p)
     q_home = kin.model.joint_zeros or (0.,)*kin.dof
     base = np.reshape(kin.model.base_matrix, (4, 4))
     links = {k: base @ m for k, m in link_transforms(kin, q_home).items()}
@@ -149,6 +193,14 @@ def install_workcell(window, draft):
     validate_project(p)
     window.set_project(p, prepared_kin=kin, prepared_geometry=geometry)
     window.modified()
+    if window.station.is_dual:
+        note = (f"导轨行程 {result['gantry_stroke_mm']:g} mm · Home {result['home_positions'][0]:+.1f} / "
+                f"{result['home_positions'][1]:+.1f} mm" if result.get("tracks") else
+                "双底座高度 "+" / ".join(f"{s['height_mm']:.1f}" for s in result["pedestals"])+" mm")
+        window.log(f"{p.name}    ·    {note}    ·    车间地面 Z {result['floor_z']:.2f} mm")
+        for hit in result["home_hits"]:
+            window.log("Home 干涉    ·    "+" / ".join(hit.names))
+        return result
     if p.parts:
         window.select("part", p.parts[0], reset=True)
     window.viewport.orient()
@@ -175,6 +227,9 @@ class PlanView(QWidget):
         if self.draft is None:
             return
         p, geometry, kin, r = self.draft
+        if "assessments" in r:
+            self._paint_dual(painter, p, geometry, r)
+            return
         w, h, _ = r["table_dims_mm"]
         base = np.reshape(r["base_matrix"], (4, 4))
         envelope = r["assessment"]["envelope"]
@@ -280,6 +335,86 @@ class PlanView(QWidget):
         painter.drawText(heading, Qt.AlignCenter, "俯视   +Y ↑     +X →")
 
 
+    def _paint_dual(self, painter, project, geometry, layout):
+        w, h, _ = layout["table_dims_mm"]
+        gantry = bool(layout.get("tracks"))
+        colors = ("#245e99", "#00796e")
+        bases = [np.reshape(b, (4, 4))[:2, 3] for b in layout["base_matrices"]]
+        bounds = [np.array([-w/2, -h/2]), np.array([w/2, h/2])]
+        bands = []
+        for base, a, torch in zip(bases, layout["assessments"], layout["home_torches"]):
+            center = np.array(a["envelope"].shoulder_world_mm[:2])
+            radius = a["envelope"].max_radius_mm
+            direction = np.array(a.get("direction", (0., 0.))[:2])
+            ends = center+np.array(a.get("travel_mm", (0., 0.)))[:, None]*direction
+            bands.append((ends, radius))
+            bounds.extend((ends[0]-radius, ends[1]+radius, base-340, base+340, torch["tcp_xyz"][:2]))
+        if gantry:
+            beam = np.mean(bases, axis=0)
+            span = layout["half_span_mm"]*direction
+            bounds.extend((beam-span-280, beam+span+280))
+        lo, hi = np.min(bounds, axis=0), np.max(bounds, axis=0)
+        scale = min((self.width()-72)/(hi[0]-lo[0]), (self.height()-74)/(hi[1]-lo[1]))
+        mid = (hi+lo)/2
+
+        def point(xy):
+            x, y = (np.asarray(xy)-mid)*scale
+            return QPointF(self.width()/2+x, self.height()/2-y)
+
+        def rect(center, size):
+            x, y = np.asarray(size)*scale
+            return QRectF(point(center)-QPointF(x/2, y/2), point(center)+QPointF(x/2, y/2))
+
+        painter.setPen(QPen(QColor("#617e98"), 1.5))
+        painter.setBrush(QColor("#d2e1ed"))
+        painter.drawRoundedRect(rect((0, 0), (w, h)), 4, 4)
+        for part in project.parts:
+            if part.visible:
+                a, b = geometry[part.id].world_mesh(part).bounds[:, :2]
+                painter.fillRect(rect((a+b)/2, b-a), QColor("#aabacc"))
+        paths = []
+        for (ends, radius), color in zip(bands, colors):
+            path = QPainterPath()
+            box = rect(ends.mean(axis=0), abs(ends[1]-ends[0])+2*radius)
+            path.addRoundedRect(box, radius*scale, radius*scale)
+            paths.append(path)
+            painter.setPen(QPen(QColor(color), 1.6, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(path)
+        painter.fillPath(paths[0].intersected(paths[1]), QColor(238, 157, 48, 68))
+        if gantry:
+            painter.setPen(QPen(QColor("#52667b"), 8))
+            painter.drawLine(point(beam-span), point(beam+span))
+            for sign in (-1, 1):
+                painter.fillRect(rect(beam+sign*span, (390., 390.)), QColor("#334960"))
+        for i, (base, tcp, color) in enumerate(zip(bases, layout["home_torches"], colors)):
+            side = 1 if i else -1
+            size = 650 if gantry else layout["pedestals"][i]["foot_width_mm"]
+            painter.fillRect(rect(base, (size, size)), QColor(color))
+            pts = [point(a) for a in tcp["link_xy"]]
+            painter.setPen(QPen(QColor(color), 4, Qt.SolidLine, Qt.RoundCap))
+            for x, y in zip(pts, pts[1:]):
+                painter.drawLine(x, y)
+            painter.setBrush(QColor("#f7fbff"))
+            for joint in pts[1:-1]:
+                painter.drawEllipse(joint, 2.8, 2.8)
+            tip = point(tcp["tcp_xyz"][:2])
+            painter.setPen(QPen(QColor("#c65c0c"), 3))
+            painter.drawLine(point(tcp["flange_xyz"][:2]), tip)
+            painter.setBrush(QColor("#ffc45c"))
+            painter.drawEllipse(tip, 4, 4)
+            for center, text, width in ((point(base)+QPointF(0, -21), f"A{i+1}", 27),
+                                        (tip+QPointF(side*34, 19), f"TCP-{i+1}", 54)):
+                tag = QRectF(center-QPointF(width/2, 10), center+QPointF(width/2, 10))
+                painter.fillRect(tag, QColor(color))
+                painter.setPen(Qt.white)
+                painter.drawText(tag, Qt.AlignCenter, text)
+        painter.setPen(QColor("#365169"))
+        painter.drawText(10, 19, "俯视   +Y ↑    +X →")
+        painter.setPen(QColor("#985208"))
+        painter.drawText(10, self.height()-8, "橙色区域 · 共享可达范围，注意双臂互碰")
+
+
 def _row(*items):
     row = QHBoxLayout()
     row.setSpacing(10)
@@ -350,8 +485,10 @@ class WorkcellWizardDialog(QDialog):
             self.table_combo.addItem(name, "table_"+ident)
         self.risers = QCheckBox("加装 60 mm 平行工件垫块")
         self.layout_mode = QComboBox()
-        self.layout_mode.addItem("地面立柱工作站", "floor_pedestal")
-        self.layout_mode.addItem("悬臂龙门倒挂工作站（超大件推荐）", "gantry_inverted")
+        self.layout_mode.addItem("地面立柱工作站（单臂）", "floor_pedestal")
+        self.layout_mode.addItem("悬臂龙门倒挂工作站（单臂 · 超大件）", "gantry_inverted")
+        self.layout_mode.addItem("双臂对置落地工作站", "dual_floor_opposed")
+        self.layout_mode.addItem("双臂单梁倒挂龙门工作站（船舶大件推荐）", "dual_gantry_inverted")
         table.addWidget(self.layout_mode)
         table.addLayout(_row(self.table_combo, self.risers))
         self.dimensions = [number(d, *bounds, " mm", 1) for d, bounds in zip((900, 700, 750), TABLE_LIMITS)]
@@ -370,12 +507,28 @@ class WorkcellWizardDialog(QDialog):
         arm.addLayout(_row(self.robot_search, self.robot_combo))
         arm.addLayout(_row(button("从磁盘浏览 .hecz / .hemz…", self._browse_robot),
                            _heading("组件将随工程一起保存", "muted")))
+        self.same_robot = QCheckBox("Arm-2 与 Arm-1 同型")
+        self.same_robot.setChecked(True)
+        self.robot_2 = QComboBox()
+        self.robot_2.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.robot_2.setMinimumContentsLength(16)
+        for text, value in self.robots:
+            self.robot_2.addItem(text, value)
+        self.browse_second = button("浏览 Arm-2…", self._browse_second)
+        arm.addLayout(_row(self.same_robot, self.robot_2, self.browse_second))
+        self.opposed_axis = QComboBox()
+        self.opposed_axis.addItem("前后对置  −Y / +Y", "front_back")
+        self.opposed_axis.addItem("左右对置  −X / +X", "left_right")
+        self.gap_label = _heading("滑鞍最小中心距", "muted")
+        self.min_saddle_gap = number(0., 0., 50000., " mm")
+        self.min_saddle_gap.setSpecialValueText("按机型自动计算")
+        self.min_saddle_gap.setToolTip("两滑鞍中心距离，750 mm 对应 100 mm 边缘净距")
         self.side = QComboBox()
         for name, key in (("前侧  −Y", "front"), ("后侧  +Y", "back"), ("左侧  −X", "left"), ("右侧  +X", "right")):
             self.side.addItem(name, key)
         self.auto = QCheckBox("自动推荐距离与标高")
         self.auto.setChecked(True)
-        arm.addLayout(_row(self.side, self.auto))
+        arm.addLayout(_row(self.side, self.opposed_axis, self.gap_label, self.min_saddle_gap, self.auto))
         self.clearance = number(180., 1., 20000., " mm")
         self.lateral = number(0., -20000., 20000., " mm")
         self.base_z = number(0., -2000., 10000., " mm")
@@ -420,7 +573,9 @@ class WorkcellWizardDialog(QDialog):
         self.plan = PlanView()
         self.plan.setMinimumSize(375, 192)
         summary.addWidget(self.plan, 1)
-        summary.addWidget(_heading("蓝色 最大截圆 · 青色 推荐环 · 琥珀 内死区 · 橙线+TCP 焊枪初始态", "muted"))
+        self.legend = _heading("蓝色 最大截圆 · 青色 推荐环 · 琥珀 内死区 · 橙线+TCP 焊枪初始态", "muted")
+        self.single_legend = self.legend.text()
+        summary.addWidget(self.legend)
         metrics = QGridLayout()
         self.values = []
         self.metric_labels = []
@@ -433,13 +588,14 @@ class WorkcellWizardDialog(QDialog):
             self.metric_labels.append(_heading(name, "muted"))
             metrics.addWidget(self.metric_labels[-1], i, 0)
             metrics.addWidget(value, i, 1)
+        self.single_metrics = [label.text() for label in self.metric_labels]
         summary.addLayout(metrics)
         self.summary = _heading("", "status")
         self.summary.setWordWrap(True)
         summary.addWidget(self.summary)
-        hint = _heading(DISCLAIMER, "muted")
-        hint.setWordWrap(True)
-        summary.addWidget(hint)
+        self.hint = _heading(DISCLAIMER, "muted")
+        self.hint.setWordWrap(True)
+        summary.addWidget(self.hint)
         footer = QHBoxLayout()
         self.error = _heading("", "muted")
         self.error.setWordWrap(True)
@@ -449,14 +605,14 @@ class WorkcellWizardDialog(QDialog):
         self.create_button = button("一键创建工作站", self.create, "primary")
         footer.addWidget(self.create_button)
         root.addLayout(footer)
-        for box in (self.table_combo, self.side, self.robot_combo, self.part_mode):
+        for box in (self.table_combo, self.side, self.robot_combo, self.part_mode, self.robot_2, self.opposed_axis):
             box.currentIndexChanged.connect(self.refresh)
         self.layout_mode.currentIndexChanged.connect(self._layout_changed)
-        for box in (*self.dimensions, self.clearance, self.lateral, self.base_z,
+        for box in (*self.dimensions, self.clearance, self.lateral, self.base_z, self.min_saddle_gap,
                     self.gantry_stroke, self.gantry_height, self.gantry_lateral,
                     self.torch_length, self.torch_stickout, self.torch_nozzle, self.torch_body):
             box.valueChanged.connect(self.refresh)
-        for box in (self.auto, self.risers, self.auto_center, self.torch_custom):
+        for box in (self.auto, self.risers, self.auto_center, self.torch_custom, self.same_robot):
             box.toggled.connect(self.refresh)
         self.robot_search.textChanged.connect(self._filter)
         self.part_path.textChanged.connect(self.refresh)
@@ -491,13 +647,19 @@ class WorkcellWizardDialog(QDialog):
             self._filter()
             self.robot_combo.setCurrentIndex(0)
 
+    def _browse_second(self):
+        path = QFileDialog.getOpenFileName(self, "加载 Arm-2", "", "机器人 (*.hecz *.hemz)")[0]
+        if path:
+            self.robot_2.addItem(Path(path).name, path)
+            self.robot_2.setCurrentIndex(self.robot_2.count()-1)
+
     def _browse_part(self):
         path = QFileDialog.getOpenFileName(self, "选择 CAD 工件", "", "CAD (*.step *.stp *.igs *.iges *.stl)")[0]
         if path:
             self.part_path.setText(path)
 
     def _layout_changed(self):
-        if self.layout_mode.currentData() == "gantry_inverted":
+        if self.layout_mode.currentData().endswith("gantry_inverted"):
             if self.table_combo.currentData() == "table_compact":
                 self.table_combo.setCurrentIndex(self.table_combo.findData("table_adaptive"))
         self.refresh()
@@ -514,15 +676,31 @@ class WorkcellWizardDialog(QDialog):
                             self.torch_body.value() if custom_torch else None,
                             self.torch_stickout.value() if custom_torch else None,
                             self.layout_mode.currentData(), None if self.auto.isChecked() else self.gantry_stroke.value(),
-                            None if self.auto.isChecked() else self.gantry_height.value(), self.gantry_lateral.value())
+                            None if self.auto.isChecked() else self.gantry_height.value(), self.gantry_lateral.value(),
+                            None if self.same_robot.isChecked() else self.robot_2.currentData(),
+                            self.opposed_axis.currentData(), self.min_saddle_gap.value() or None)
 
     def refresh(self):
         spec = self.spec()
-        gantry = spec.layout_mode == "gantry_inverted"
-        self.side.setVisible(not gantry)
+        gantry = spec.layout_mode.endswith("gantry_inverted")
+        dual = spec.layout_mode.startswith("dual_")
+        self.same_robot.setVisible(dual)
+        for box in (self.robot_2, self.browse_second):
+            box.setVisible(dual and not self.same_robot.isChecked())
+        self.gap_label.setVisible(dual and gantry)
+        self.min_saddle_gap.setVisible(dual and gantry)
+        self.opposed_axis.setVisible(dual and not gantry)
+        self.side.setVisible(not gantry and not dual)
+        self.hint.setText("可达范围为几何估算。仅检查双臂 Home 静态干涉，未验证运动路径。" if dual else DISCLAIMER)
+        self.legend.setText("钢蓝 A1   ·   青绿 A2   ·   虚线为几何可达边界" if dual else self.single_legend)
+        for field, title in zip(self.metric_labels, self.single_metrics):
+            field.setText(title)
         self.auto.setText("自动推荐行程与净高" if gantry else "自动推荐距离与标高")
         self.layout_note.setText("沿工作台长轴滑行。净高从承载面量至导轨下缘，F8 按焊缝自动分区。"
                                  if gantry else self.floor_note)
+        if dual:
+            self.layout_note.setText("共用导轨零点，中心距减去 650 mm 即滑鞍边缘净距。"
+                                     if gantry else "两臂面向台心，自动距离考虑两台机器人的 Home 外形。")
         for grid, visible in ((self.gantry_fields, gantry), (self.floor_fields, not gantry)):
             for i in range(grid.count()):
                 grid.itemAt(i).widget().setVisible(visible)
@@ -531,6 +709,7 @@ class WorkcellWizardDialog(QDialog):
         self.metric_labels[3].setText("倒挂导轨行程" if gantry else "朝向台心")
         self.metric_labels[4].setText("横梁净高" if gantry else "立柱底座高度")
         self.draft = None
+        self.summary.setStyleSheet("")
         self.error.clear()
         self.clearance.setEnabled(not spec.auto_base_z)
         self.base_z.setEnabled(not spec.auto_base_z)
@@ -565,6 +744,12 @@ class WorkcellWizardDialog(QDialog):
                 for box, value in zip(self.dimensions, r["table_dims_mm"]):
                     with QSignalBlocker(box):
                         box.setValue(value)
+            if dual:
+                self._dual_summary(p, r, gantry)
+                self.plan.draft = self.draft
+                self.plan.update()
+                self.create_button.setEnabled(True)
+                return
             base = np.reshape(r["base_matrix"], (4, 4))
             env = r["assessment"]["envelope"]
             ht = r["home_torch"]
@@ -596,6 +781,31 @@ class WorkcellWizardDialog(QDialog):
         self.plan.draft = self.draft
         self.plan.update()
         self.create_button.setEnabled(self.draft is not None)
+
+    def _dual_summary(self, project, r, gantry):
+        rows = [("工作台尺寸", " × ".join(f"{d:g}" for d in r["table_dims_mm"])),
+                ("承载面 / 地面", f"Z {r['bearing_z']:g}   /   Z {r['floor_z']:g}"),
+                ("Arm-1", project.robots[0].name), ("Arm-2", project.robots[1].name)]
+        if gantry:
+            rows.extend([("行程 / 净高", f"{r['gantry_stroke_mm']:g} / {r['gantry_height_mm']:g}"),
+                         ("最小中心距", f"{r['min_saddle_gap_mm']:g} mm"),
+                         ("滑鞍 Home", " / ".join(f"{v:+.1f}" for v in r["home_positions"]))])
+        else:
+            rows.extend([("安装方位", self.opposed_axis.currentText()),
+                         ("双底座高度", " / ".join(f"{s['height_mm']:.1f}" for s in r["pedestals"])),
+                         ("基座距台缘", f"{r['clearance_mm']:.1f} mm")])
+        for i, ht in enumerate(r["home_torches"], 1):
+            rows.append((f"Home TCP-{i}", " / ".join(f"{x:.1f}" for x in ht["tcp_xyz"])))
+        rows.extend([("共享范围", f"{r['overlap']['width_mm']:.1f} mm"),
+                     ("双臂互碰与环境检查", f"{r['home_status']} · {len(r['home_hits'])} 对干涉")])
+        for title, value, (name, text) in zip(self.metric_labels, self.values, rows, strict=True):
+            title.setText(name)
+            value.setText(text)
+        self.summary.setText("两臂均已挂载 · Home 静态检查通过" if not r["home_hits"] else "发生干涉，请调整布局")
+        self.summary.setStyleSheet("color:#a23527;background:#fff0e9" if r["home_hits"] else "")
+        self.summary.setToolTip("\n".join(" / ".join(h.names) for h in r["home_hits"]))
+        if r["home_hits"]:
+            self.error.setText("Home 干涉 · "+" / ".join(r["home_hits"][0].names))
 
     def create(self):
         if self.draft and self.window.confirm():

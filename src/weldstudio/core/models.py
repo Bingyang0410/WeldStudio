@@ -32,6 +32,13 @@ PE_CODES = frozenset({
     PE_IK_NO_CONVERGE, PE_NOT_CHECKED, PE_SINGULARITY, PE_CHAIN_UNSUPPORTED, PE_URDF_INVALID,
 })
 
+PE_ARM_INTERFERENCE = "PE_ARM_INTERFERENCE"
+PE_SADDLE_GAP = "PE_SADDLE_GAP"
+DUAL_PE_CODES = frozenset({PE_ARM_INTERFERENCE, PE_SADDLE_GAP})
+ALL_PE_CODES = PE_CODES | DUAL_PE_CODES
+SYNC_WAIT_PHASE = "sync_wait"
+DUAL_PHASES = (*PHASES, SYNC_WAIT_PHASE)
+
 KINDS = ("weld_process", "calibration", "robot_positioner", "workpiece_positioner")
 DEFAULT = "默认"
 Vec = tuple[float, float, float]
@@ -89,6 +96,7 @@ class WeldSeam:
     part_ids: tuple[str, ...] = ()
     needs_recompute: bool = False
     enabled: bool = True
+    robot_id: str | None = None  # Only explicit user choices persist. None follows the active strategy.
 
     def __post_init__(self):
         if not self.part_ids and self.part_id is not None:
@@ -177,6 +185,7 @@ class Positioner:
     id: str = field(default_factory=uid)
     name: str | None = None
     carries_robot: str | None = None
+    min_saddle_gap_mm: float | None = None
 
 
 @dataclass
@@ -294,7 +303,7 @@ class CollisionReport:
 
     @property
     def conflicts(self):
-        return [s for s in self.samples if PE_COLLISION in s.codes]
+        return [s for s in self.samples if ({PE_COLLISION} | DUAL_PE_CODES).intersection(s.codes)]
 
     @property
     def code_counts(self):
@@ -303,7 +312,7 @@ class CollisionReport:
     @property
     def status(self):
         counts = self.code_counts
-        if PE_COLLISION in counts:
+        if counts.keys() & ({PE_COLLISION} | DUAL_PE_CODES):
             return "COLLISION"
         if not self.samples or counts.keys() & {PE_NOT_CHECKED, PE_IK_UNREACHABLE, PE_IK_NO_CONVERGE,
                                                 PE_CHAIN_UNSUPPORTED, PE_URDF_INVALID}:

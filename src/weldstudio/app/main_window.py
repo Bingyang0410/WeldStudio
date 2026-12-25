@@ -24,6 +24,7 @@ from weldstudio.core.schema import validate_pass
 from weldstudio.core.project_io import save_project, load_project
 from weldstudio.robot.mount import component_station, replace_arm, torch_mount
 from weldstudio.robot import layout as cell_layout
+from weldstudio.robot.dual_arm import STRATEGY_NAMES, DualAssignmentResult
 from weldstudio.robot.platforms import build_stable_workcell, mount_platform_preset, visible_bounds
 from weldstudio.trajectory.diagnostics import add_risers
 from weldstudio.trajectory.program import process_for
@@ -35,11 +36,11 @@ from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
 from weldstudio.welds.editor import split_weld, trim_weld, join_welds
 from . import export_dialog
 from .diagnosis_bar import DiagnosisBar
-from .style import icon, STYLE
+from .style import assignment_badge, icon, STYLE
 from .viewport import Viewport
 from .timeline import TimelinePanel, PHASE
 from .hecz_view import HeczPreview
-from .workstation import Workstation, load_arm
+from .workstation import Workstation, load_arm, load_arms
 from .properties import Properties, LABELS, label, button, edit_setting
 
 CHECKED = Qt.CheckState.Checked
@@ -152,9 +153,21 @@ class MainWindow(QMainWindow):
                self.sequence_welds, toolbar=False)
         action(work, "thermal_balanced", "焊缝顺序规划：热分散防变形", "path",
                partial(self.sequence_welds, "thermal_balanced"), toolbar=False)
+        # Keep the submenu owned by the window across project and menu rebuilds.
+        self.dual_menu = QMenu("双臂焊缝分配", self)
+        work.addMenu(self.dual_menu)
+        for strategy, title in STRATEGY_NAMES.items():
+            action(self.dual_menu, strategy, title, "robot",
+                   partial(self.set_dual_assignment_strategy, strategy), toolbar=False)
+        self.dual_menu.addSeparator()
+        action(self.dual_menu, "dual_reset", "全部恢复自动分配", "auto",
+               lambda: self.assign_welds_to_robot(self.project.welds, None), toolbar=False)
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
+        # Keep wrappers alive when callers traverse QAction.menu() between project loads.
+        self._menus_owned = (file, work, view, robot)
+        self._menu_actions = tuple(self.menuBar().actions())
         robot.addAction(wizard)
         robot.addAction(lay_flat)
         action(robot, "recommend_station", "按工件与焊缝重算推荐站位", "fit",
@@ -238,6 +251,7 @@ class MainWindow(QMainWindow):
         self.cad_legend = QLabel('　'.join(f'<font color="{color}">●</font> {txt}'
                                          for txt, color in [("选中", "#0063dc"), ("安全", "#07855e"),
                                                             ("碰撞", "#d12740"), ("禁用", "#788490")]))
+        self.single_legend = self.cad_legend.text()
         legend.addWidget(self.cad_legend)
         self.motion_legend = QLabel('<font color="#0064df">━━</font> TCP 轨迹　'
                                     '<font color="#dd2666">●</font> 当前 TCP')
@@ -246,6 +260,7 @@ class MainWindow(QMainWindow):
         self.reach_legend = QLabel('　'.join(f'<font color="{color}">━</font> {txt}'
                                            for txt, color in [("最大截圆", "#27639e"), ("推荐环", "#00878c"),
                                                               ("内死区", "#b87630")]))
+        self.single_reach_legend = self.reach_legend.text()
         self.reach_legend.setToolTip(cell_layout.DISCLAIMER)
         legend.addWidget(self.reach_legend)
         legend.addStretch()
@@ -341,7 +356,9 @@ class MainWindow(QMainWindow):
     def set_project(self, project, path=None, *, prepared_kin=None, prepared_geometry=None):
         geometry = ({p.id: read_geometry(p) for p in project.parts}
                     if prepared_geometry is None else prepared_geometry)
-        kin = prepared_kin if prepared_kin is not None else load_arm(project)
+        kin = prepared_kin if prepared_kin is not None else load_arms(project)
+        if len(project.robots) > 1 and not isinstance(kin, (list, tuple)):
+            kin = load_arms(project)
         self.hecz_preview.select(None)
         self.station.clear()
         self.correction = self.correction_weld_ids = None
@@ -349,11 +366,22 @@ class MainWindow(QMainWindow):
         self.advanced_button.setVisible(not kin)
         self.project, self.path, self.geometry = project, path, geometry
         self.station.install(kin)
+        self.cad_legend.setText('<font color="#1763b8">● Arm-1</font>　<font color="#0b8272">● Arm-2</font>'
+                                '　<font color="#d6760c">● 不可达</font>　<font color="#788490">● 禁用</font>'
+                                if self.station.is_dual else self.single_legend)
+        self.reach_legend.setText('<font color="#27639e">━</font> Arm-1　<font color="#00867e">━</font> Arm-2'
+                                  '　<font color="#b87630">━</font> 内死区' if self.station.is_dual
+                                  else self.single_reach_legend)
+        self.reach_legend.setToolTip("几何估算，仅检查静态姿态" if self.station.is_dual else cell_layout.DISCLAIMER)
         self.modified(False)
         self.clear_pick()
         self.invalidate()
         self.stage(3 if project.welds else 1)
-        self.select("weld", project.welds[0], reset=True) if project.welds else self.select("cell", None, reset=True)
+        if self.station.is_dual:
+            self.select("robot", project.robots[0], reset=True)
+            self.log(self.station.home_summary)
+        else:
+            self.select("weld", project.welds[0], reset=True) if project.welds else self.select("cell", None, reset=True)
 
     def new(self):
         if self.confirm():
@@ -402,6 +430,7 @@ class MainWindow(QMainWindow):
         self.switch_to_demo_arm()
 
     def switch_to_demo_arm(self):
+        self.station._require_single()
         from weldstudio.core.models import IDENTITY
         template = load_project(EXAMPLES/"demo_mvp2_cell.weldproj")
         cell = self.project.cell
@@ -414,6 +443,8 @@ class MainWindow(QMainWindow):
         self.log("已装配 weld6_demo。请核对基座及 TCP 后重新生成轨迹。")
 
     def cell_builder_dialog(self):
+        if self.station.is_dual:
+            return self.open_workcell_wizard()
         from .cell_builder import CellBuilderDialog
         CellBuilderDialog(self).exec()
 
@@ -442,6 +473,7 @@ class MainWindow(QMainWindow):
                                      base_matrix=base_matrix, tcp_matrix=tcp_matrix)
 
     def _mount_component(self, path, data, **options):
+        self.station._require_single()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             project, kin = component_station(self.project, path, data, **options)
@@ -661,8 +693,10 @@ class MainWindow(QMainWindow):
         self.properties.show_object(self.selected)
         if self.station.kin:
             self.station.rebuild()
-            if self.project.welds:
+            if self.project.welds and not self.station.is_dual:
                 return self.station.start()
+            if self.station.is_dual:
+                self.properties.show_object(self.selected)
         self.draw(reset=True)
 
     def csv_dialog(self):
@@ -673,7 +707,9 @@ class MainWindow(QMainWindow):
     def export_robot_program(self, path, plugin_id="fanuc_ls", **options):
         return export_dialog.write_program(self, path, plugin_id, **options)
 
-    def export_process_report(self, path, fmt=None):
+    def export_process_report(self, path, fmt=None, *, allow_unsafe=False):
+        if allow_unsafe is not False:
+            raise WeldError("ERR_EXPORT_UNSAFE", "桌面端仅允许导出已通过复验的报表")
         return export_dialog.write_report(self, path, fmt)
 
     def export_dialog(self):
@@ -701,7 +737,8 @@ class MainWindow(QMainWindow):
         self.invalidate()
         if self.station.kin:
             self.station.rebuild()
-            self.station.generate()
+            if not self.station.is_dual:
+                self.station.generate()
         self.select("weld", welds[0], reset=True)
         self.stage(3)
         self.log(f"新增 {len(welds)} 条焊缝    /    总长 {sum(w.length for w in welds):.2f} mm    /    可在右侧配置枪姿与工艺")
@@ -890,7 +927,7 @@ class MainWindow(QMainWindow):
             # the emitting item here would leave Qt with a dangling pointer.
             with QSignalBlocker(self.tree):
                 self._update_weld_items()
-                if self.station.kin and not self.station.program:
+                if self.station.kin and not self.station.is_dual and not self.station.program:
                     self.program_root.takeChildren()
                     self.program_root.setText(0, "轨迹程序   ·   0")
                     self.program_root.setToolTip(0, self.program_root.text(0))
@@ -945,6 +982,45 @@ class MainWindow(QMainWindow):
         self.log(f"{source.name} · {position.display_label}    工艺「{setting.name}」已应用至同位置 {len(targets)} 条"
                  f"    工作角 {work:g}°，行走角 {travel:g}°    ·    "+"、".join(w.name for w in targets))
         return targets
+
+    def refresh_dual_assignment(self, strategy=None, *, reason=""):
+        if not self.station.is_dual:
+            raise WeldError("ERR_PROGRAM", "请先建立双臂工作站")
+        if self.station.busy or self.station.dual_solved:
+            self.station.clear()
+        result = self.station.assign_dual(strategy)
+        with QSignalBlocker(self.tree):
+            self._update_weld_items()
+        if self.selected[0] in ("weld", "weld_group", "welds_root"):
+            self.properties.show_object(self.selected)
+        self.draw()
+        if reason:
+            self.log(reason+"    "+result.summary_zh)
+            for warning in result.warnings:
+                self.log("归属告警    "+warning)
+        return result
+
+    def set_dual_assignment_strategy(self, strategy: str) -> DualAssignmentResult:
+        return self.refresh_dual_assignment(strategy, reason="双臂分配")
+
+    def assign_welds_to_robot(self, welds=None, robot_id: str | None = None) -> DualAssignmentResult:
+        if not self.station.is_dual:
+            raise WeldError("ERR_PROGRAM", "请先建立双臂工作站")
+        ids = self.station.robot_order
+        if robot_id is not None and robot_id not in ids:
+            raise WeldError("ERR_REFERENCE", "目标机器人不在当前工作站")
+        if welds is None:
+            welds = self._selected_welds()
+        elif isinstance(welds, str) or hasattr(welds, "points"):
+            welds = [welds]
+        targets = {w.id: w for w in map(self._project_weld, welds)}
+        changed = [w for w in targets.values() if w.robot_id != robot_id]
+        for w in changed:
+            w.robot_id = robot_id
+        if changed:
+            self.modified()
+        action = f"指派给 Arm-{ids.index(robot_id)+1}" if robot_id else "恢复自动分配"
+        return self.refresh_dual_assignment(reason=f"{len(targets)} 条{action}")
 
     def sequence_welds(self, strategy="shortest_travel", allow_flip=True):
         result = order_welds(self.project.welds, strategy=strategy, allow_flip=allow_flip)
@@ -1015,6 +1091,12 @@ class MainWindow(QMainWindow):
                 toggle = menu.addAction(title)
                 toggle.setEnabled(any(w.enabled != state for w in targets))
                 toggle.triggered.connect(lambda checked=False, value=state: self.set_weld_enabled(targets, value))
+            if self.station.is_dual:
+                menu.addSeparator()
+                for i, robot in enumerate(self.project.robots, 1):
+                    menu.addAction(f"指派给 Arm-{i}", partial(self.assign_welds_to_robot, targets, robot.id))
+                menu.addAction("恢复自动分配", partial(self.assign_welds_to_robot, targets, None))
+                menu.addSeparator()
             if len(targets) == 1:
                 src = targets[0]
                 menu.addAction("聚焦焊缝", lambda: self.focus_weld(src))
@@ -1144,8 +1226,8 @@ class MainWindow(QMainWindow):
             self.actions_by_key[key].setEnabled(bool(self.active()) and (key != "join" or len(self.project.welds) > 1))
         self.actions_by_key["delete"].setEnabled(bool(self._selected_welds()))
         self.actions_by_key["clear_welds"].setEnabled(bool(self.project.welds))
-        self.actions_by_key["promote_arm"].setEnabled(bool(preview))
-        self.actions_by_key["switch_demo"].setEnabled(bool(self.station.kin))
+        self.actions_by_key["promote_arm"].setEnabled(bool(preview) and not self.station.is_dual)
+        self.actions_by_key["switch_demo"].setEnabled(bool(self.station.kin) and not self.station.is_dual)
         self.cad_legend.setVisible(not preview)
         self.motion_legend.setVisible(bool(preview))
         self.reach_legend.setVisible(self.viewport.show_reach and bool(self.station.kin))
@@ -1172,8 +1254,13 @@ class MainWindow(QMainWindow):
         if result.affected_weld_ids:
             self.log(f"{len(result.affected_weld_ids)} 条跨件焊缝受影响，请重新识缝。")
         if self.station.kin:
-            assessment = cell_layout.assess_table_and_parts_reach(self.project, self.geometry, self.station.kin)
-            self.log(assessment["status"]+"。"+assessment["disclaimer"])
+            for slot, kin in enumerate(self.station.kins.values(), 1):
+                if self.station.is_dual and any(p.carries_robot == kin.model.id for p in self.project.positioners):
+                    assessment = cell_layout.assess_gantry_reach(self.project, self.geometry, kin)
+                else:
+                    assessment = cell_layout.assess_table_and_parts_reach(self.project, self.geometry, kin)
+                self.log(f"Arm-{slot} · "+assessment["status"] if self.station.is_dual
+                         else assessment["status"]+"。"+assessment["disclaimer"])
         return result
 
     def center_on_table(self, parts=None):
@@ -1244,6 +1331,8 @@ class MainWindow(QMainWindow):
         fixture IDs are replaced, which makes repeated toolbar/menu clicks
         idempotent and keeps project serialization backward compatible.
         """
+        if self.station.is_dual:
+            raise WeldError("ERR_REFERENCE", "请通过双臂向导调整平台")
         if auto_ground and self.project.parts:
             lo, hi = visible_bounds(self.project.parts, self.geometry)
             if np.linalg.norm((lo+hi)[:2]/2) > 1000 or abs(lo[2]) > 500:
@@ -1296,6 +1385,11 @@ class MainWindow(QMainWindow):
         data = item.model_ref
         if data:
             self.clear_pick()
+            if data[0] == "dual_segment":
+                if self.station.dual_solved:
+                    self.station.timeline.pause()
+                    self.station.timeline.seek(data[1])
+                return
             if data[0] == "segment":
                 if self.hecz_preview.part:
                     self.select("cell", None)
@@ -1330,6 +1424,9 @@ class MainWindow(QMainWindow):
             info = self.classifications[w.id]
             position = info.position_name+(" · 端面包角" if info.end_wrap else "")
             title = (f"{index:02}  " if numbered else "")+f"{w.name} · {position} · {w.length:.1f} mm"
+            if self.station.dual_assignment and w.enabled:
+                tag, color = assignment_badge(self.station.dual_assignment, w)
+                title = f"[{tag}]  {title}"
             if not w.enabled:
                 color = "#8c98a6"
                 title += " (禁用)"
@@ -1382,7 +1479,12 @@ class MainWindow(QMainWindow):
                 node(fixtures, fixture.name, "cube", ("cell", None))
         if self.station.kin:
             station = node(self.tree, "机器人工作站", "robot")
-            node(station, self.station.kin.model.name, "robot", ("cell", None))
+            if self.station.is_dual:
+                for i, robot in enumerate(self.project.robots, 1):
+                    node(station, f"Arm-{i}  ·  {robot.name}", "robot", ("robot", robot),
+                         "#137485" if i == 2 else "#2c608c")
+            else:
+                node(station, self.station.kin.model.name, "robot", ("cell", None))
             for pos in self.project.positioners:
                 node(station, f"{pos.id}   ·   {pos.name or pos.kind}", "flip", ("cell", None))
             for fixture in self.project.fixtures:
@@ -1392,6 +1494,30 @@ class MainWindow(QMainWindow):
             root = node(self.tree, f"轨迹程序   ·   {len(segments)}", "path")
             self.program_root = root
             names = {w.id: w.name for w in self.project.welds}
+            if self.station.is_dual:
+                dual = self.station.dual_solved
+                root.setText(0, f"轨迹程序   ·   {2 if dual else len(self.project.programs)}")
+                for slot, robot in enumerate(self.project.robots, 1):
+                    group = node(root, f"Arm-{slot}", "open")
+                    if dual:
+                        arm = dual.arm_trajectories[robot.id]
+                        group.setText(0, f"Arm-{slot}   ·   {len(arm.program.segments)} 段    {arm.duration_s:.2f} s")
+                        for i, seg in enumerate(arm.program.segments):
+                            f = next(f for f in arm.frames if f.segment_index == i)
+                            label = PHASE[seg.phase]
+                            t = f.t_s
+                            if seg.phase == "sync_wait":
+                                wait = next(b for b in dual.sync_barriers if b.waiting_robot_id == robot.id
+                                            and b.wait_end_s == t)
+                                label += f"  同步等待 {t-wait.wait_start_s:.2f} s"
+                                t = (wait.wait_start_s+t)/2
+                            node(group, f"{i+1:02}   {label}   {names.get(seg.weld_id, '')}",
+                                 "play", ("dual_segment", t))
+                        continue
+                    for program in self.project.programs:
+                        if program.robot_id == robot.id:
+                            node(group, f"{program.id} · {len(program.segments)} 段", "path")
+                segments = []
             for i, s in enumerate(segments):
                 prefix = f"道 {s.pass_index+1}   " if s.pass_index is not None else ""
                 node(root, f"{i+1:02}   {prefix}{PHASE[s.phase]}   {names.get(s.weld_id, '')}",
@@ -1415,11 +1541,14 @@ class MainWindow(QMainWindow):
         if not self.correction:
             self.operation_note.clear()
         self.station.clear()
+        if self.station.is_dual:
+            self.station.assign_dual()
         self.reports.clear()
         self.table.setRowCount(0)
         self.sample = None
         self.tabs.setCurrentIndex(0)
-        self.summary.setText("待规划" if self.station.kin else "待检测")
+        self.summary.setText(self.station.home_summary if self.station.is_dual else
+                             "待规划" if self.station.kin else "待检测")
         if refresh_tree:
             self.refresh_tree()
         self.stage(3 if self.project.welds else 2)

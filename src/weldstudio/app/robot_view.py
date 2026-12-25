@@ -1,4 +1,5 @@
 """VTK resources belonging exclusively to the main thread."""
+from bisect import bisect_left
 from collections import defaultdict
 
 import numpy as np
@@ -6,25 +7,32 @@ import pyvista as pv
 from vtkmodules.vtkCommonMath import vtkMatrix4x4
 from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
 
-from weldstudio.collision.scene import _fixture_mesh, _platform, _positioner_pose, carrier_motion
+from weldstudio.collision.scene import arm_key, _fixture_mesh, _platform, _positioner_pose, carrier_motion
 from weldstudio.collision.torch import envelopes
-from weldstudio.core.models import PE_COLLISION
+from weldstudio.core.models import DUAL_PE_CODES, PE_COLLISION
+from weldstudio.trajectory.dual_plan import DualSolvedTrajectory
 from weldstudio.robot.kinematics import link_transforms
-from weldstudio.robot.platforms import ENV_IDS
+from weldstudio.robot.platforms import ENV_IDS, DUAL_PEDESTALS
 from weldstudio.trajectory.program import cell_mounts, home_axes
 from .timeline import COLORS
+from .style import assignment_badge
 from .viewport import RED, GOLD, DISABLED, poly, line
 
 
 class RobotView:
     def __init__(self, viewport, project, kin, geometry):
-        self.v, self.project, self.kin = viewport, project, kin
+        self.kins = list(kin) if isinstance(kin, (list, tuple)) else [kin]
+        self.v, self.project, self.kin = viewport, project, self.kins[0]
+        self.dual = len(self.kins) > 1
+        self.arm_bodies = {}
+        self.tools = {}
+        self.carriers = {k.model.id: carrier_motion(project, k.model) for k in self.kins}
         self.actors, self.palette, self.paths = {}, {}, []
         self.materials = set()
         self.home = {}
         self.mounts = cell_mounts(project)
-        self.base = np.reshape(kin.model.base_matrix, (4, 4))
-        self.carrier = carrier_motion(project, kin.model)
+        self.base = np.reshape(self.kin.model.base_matrix, (4, 4))
+        self.carrier = self.carriers[self.kin.model.id]
         self.parents = {r.id: np.reshape(r.base_matrix, (4, 4)) for r in project.robots}
         self.parents[None] = np.eye(4)
         self.axes_home = home_axes(project)
@@ -36,56 +44,39 @@ class RobotView:
         v.parts.clear()
         v.tools.clear()
         v.robot_mode = True
-        for i, key in enumerate(kin.links):
-            color = ("#294963", "#197b92", "#7699b9", "#8ca9c2", "#236980", "#9db9cd",
-                     "#2a617e", "#364e65")[i % 8]
-            for mesh in kin.collision_meshes[key]:
-                self.add("link:"+key, mesh, color, .87)
-        torch_colors = {"喷嘴": "#e67e22", "鹅颈": "#b8cbe0", "枪体": "#1e6091"}
-        for name, mesh in envelopes(project.cell).items():
-            self.add("torch:"+name, mesh, torch_colors.get(name, "#1e6091"))
+        for slot, chain in enumerate(self.kins, 1):
+            self._add_arm(slot, chain)
         for p in project.parts:
             self.add("part:"+p.id, geometry[p.id].mesh, "#9daec2", edges=True)
             self.home[p.id] = np.reshape(p.matrix, (4, 4))
         for f in project.fixtures:
             color = "#56687a" if f.id in ENV_IDS else "#9b6c3a"
+            if f.id in DUAL_PEDESTALS:
+                color = ("#416e98", "#19887e")[DUAL_PEDESTALS.index(f.id)]
             self.add("fixture:"+f.id, _fixture_mesh(f, project.assets), color, edges=True)
             self.home[f.id] = np.reshape(f.placement, (4, 4))
         for p in project.positioners:
+            color = "#da8733" if p.carries_robot else "#275276"
+            if self.dual and p.carries_robot == self.kins[1].model.id:
+                color = "#159b8a"
             self.add("positioner:"+p.id, _platform(p.kind, p.carries_robot is not None),
-                     "#da8733" if p.carries_robot else "#275276", edges=bool(p.carries_robot))
-        self.wire = v.add_mesh(line([[0, 0, 0], [0, 0, project.cell.stickout_clearance_mm]]),
-                               color=GOLD, line_width=3.2, pickable=False, render=False)
-        self.marker = v._annotation(pv.Sphere(radius=7.), GOLD)
-        self.marker.SetVisibility(False)
-        self.tcp_actors = []
+                     color, edges=bool(p.carries_robot))
+        self.tcp_labels = {uid: tool["label"] for uid, tool in self.tools.items()}
+        primary = self.tools[self.kin.model.id]
+        self.tcp_label, self.tcp_actors = primary["label"], primary["actors"]
+        self.marker, self.wire = primary["marker"], primary["wire"]
         self._last_tcp = None
-        for direction, color in (((1, 0, 0), "#ed3446"), ((0, 1, 0), "#00975e"), ((0, 0, 1), "#1673ff")):
-            arrow = pv.Arrow(start=(0, 0, 0), direction=direction, tip_length=.25,
-                             tip_radius=.075, shaft_radius=.022, scale=85.)
-            self.tcp_actors.append(v._annotation(arrow, color, layer=v.overlay))
-        self.tcp_label = vtkBillboardTextActor3D()
-        self.tcp_label.SetInput(" TCP ")
-        self.tcp_label.SetDisplayOffset(0, 22)
-        prop = self.tcp_label.GetTextProperty()
-        prop.SetFontFamilyToArial()
-        prop.SetFontSize(14)
-        prop.BoldOn()
-        prop.SetJustificationToCentered()
-        prop.SetVerticalJustificationToCentered()
-        prop.SetColor(*pv.Color("#c05800").float_rgb)
-        prop.SetBackgroundColor(1., .97, .91)
-        prop.SetBackgroundOpacity(.9)
-        self.tcp_label.PickableOff()
-        self.tcp_label.UseBoundsOff()
-        v.overlay.AddActor(self.tcp_label)
+        self.home_hits = ()
+        self.tcps = {}
+        self.dual_assignment = None
         self.welds = []
         self.active_weld_id = None
         v.weld_actors.clear()
         v.weld_pick_points.clear()
+        radius = 2.4 if not self.dual else max(3., min(12., .004*max(k.reach_mm for k in self.kins)))
         for w in project.welds:
             coords = np.asarray([p.xyz for p in w.points], float)
-            path = line(coords).tube(radius=2.4 if w.enabled else 1.5)
+            path = line(coords).tube(radius=radius if w.enabled else 1.5)
             actor = v.add_mesh(path, color="#027ee5" if w.enabled else DISABLED,
                                opacity=1. if w.enabled else .78, lighting=False, render=False, pickable=False)
             v.weld_actors[w.id] = actor
@@ -101,6 +92,51 @@ class RobotView:
         v.workshop_floor(lo[2] if v.fit_points is None else v.fit_points[:, 2].min())
         v.draw_guides(project, kin)
         v.orient()
+
+    def _add_arm(self, slot, kin):
+        v, project = self.v, self.project
+        uid = kin.model.id
+        blue = ("#294963", "#197b92", "#7699b9", "#8ca9c2", "#236980", "#9db9cd", "#2a617e", "#364e65")
+        green = ("#185349", "#128474", "#62ad99", "#61bfb3", "#188778", "#85c3b7", "#176457", "#225c54")
+
+        def body(key, mesh, color, opacity=1.):
+            name = arm_key(slot, key) if self.dual else key
+            self.arm_bodies[name] = (uid, key.split(":", 1)[1])
+            self.add(name, mesh, color, opacity)
+
+        for i, key in enumerate(kin.links):
+            for mesh in kin.collision_meshes[key]:
+                body("link:"+key, mesh, (green if slot == 2 else blue)[i % 8], .87)
+        colors = {"喷嘴": "#edac19" if slot == 2 else "#e67e22", "鹅颈": "#b8cbe0",
+                  "枪体": "#097265" if slot == 2 else "#1e6091"}
+        for name, mesh in envelopes(project.cell).items():
+            body("torch:"+name, mesh, colors[name])
+        wire = v.add_mesh(line([[0, 0, 0], [0, 0, project.cell.stickout_clearance_mm]]),
+                          color=GOLD, line_width=3.2, pickable=False, render=False)
+        marker = v._annotation(pv.Sphere(radius=7.), GOLD)
+        marker.SetVisibility(False)
+        actors = []
+        for direction, color in (((1, 0, 0), "#ed3446"), ((0, 1, 0), "#00975e"), ((0, 0, 1), "#1673ff")):
+            arrow = pv.Arrow(start=(0, 0, 0), direction=direction, tip_length=.25,
+                             tip_radius=.075, shaft_radius=.022, scale=85.)
+            actors.append(v._annotation(arrow, color, layer=v.overlay))
+        label = vtkBillboardTextActor3D()
+        label.SetInput(f" TCP-{slot} " if self.dual else " TCP ")
+        offset = (-17 if slot == 1 else 17, 38) if self.dual else (0, 22)
+        label.SetDisplayOffset(*offset)
+        prop = label.GetTextProperty()
+        prop.SetFontFamilyToArial()
+        prop.SetFontSize(15 if self.dual else 14)
+        prop.BoldOn()
+        prop.SetJustificationToCentered()
+        prop.SetVerticalJustificationToCentered()
+        prop.SetColor(*pv.Color("#006955" if slot == 2 else "#c05800").float_rgb)
+        prop.SetBackgroundColor(1., .98, .94)
+        prop.SetBackgroundOpacity(.94)
+        label.PickableOff()
+        label.UseBoundsOff()
+        v.overlay.AddActor(label)
+        self.tools[uid] = dict(wire=wire, marker=marker, label=label, actors=actors)
 
     def world_points(self):
         points = []
@@ -137,56 +173,90 @@ class RobotView:
         self.marker.SetVisibility(False)
         if not solved:
             return
+        if isinstance(solved, DualSolvedTrajectory):
+            times = [c.t_s for c in solved.conflicts]
+            for i, (rid, arm) in enumerate(solved.arm_trajectories.items()):
+                self._add_paths(arm, rid, ("#1466ea", "#009e79")[i], times)
+        else:
+            self._add_paths(solved)
+
+    def _add_paths(self, solved, rid=None, tint=None, times=()):
         groups = defaultdict(list)
         for a, b in zip(solved.frames, solved.frames[1:]):
             if a.joints_deg is None or b.joints_deg is None:
                 continue
             start, end = a.tcp_matrix[:3, 3], b.tcp_matrix[:3, 3]
             if np.linalg.norm(end-start) > .001:
-                hit = "COLLISION" in (a.status, b.status)
+                i = bisect_left(times, a.t_s)
+                hit = "COLLISION" in (a.status, b.status) or (i < len(times) and times[i] <= b.t_s)
                 groups[b.segment_index, hit].extend((start, end))
         for (idx, hit), pts in groups.items():
-            mesh = pv.line_segments_from_points(np.array(pts)).tube(radius=3 if hit else 2, n_sides=10)
-            color = RED if hit else COLORS[solved.program.segments[idx].phase]
-            self.paths.append((idx, self.v._annotation(mesh, color), color))
+            radius = max(3., solved.kin.reach_mm*.003) if rid else 2.
+            mesh = pv.line_segments_from_points(np.array(pts)).tube(radius=radius*(1.5 if hit else 1), n_sides=10)
+            color = RED if hit else tint or COLORS[solved.program.segments[idx].phase]
+            self.paths.append(((rid, idx) if rid else idx, self.v._annotation(mesh, color), color))
 
     def update_home(self, axes):
-        program = next((p for p in self.project.programs if p.robot_id == self.kin.model.id), None)
-        q = program.home_joints if program else (self.kin.model.joint_zeros or (0.,)*self.kin.dof)
-        base = self.carrier.delta(axes) @ self.base if self.carrier else self.base
-        links = {k: base @ m for k, m in link_transforms(self.kin, q).items()}
-        tcp = links["tool_flange"] @ np.reshape(self.project.cell.tcp_matrix, (4, 4))
-        self.update(links, tcp, axes, (), None)
+        poses = {}
+        for k in self.kins:
+            uid = k.model.id
+            program = next((p for p in self.project.programs if p.robot_id == uid), None)
+            q = program.home_joints if program else (k.model.joint_zeros or (0.,)*k.dof)
+            base = np.reshape(k.model.base_matrix, (4, 4))
+            if self.carriers[uid]:
+                base = self.carriers[uid].delta(axes) @ base
+            links = {key: base @ m for key, m in link_transforms(k, q).items()}
+            poses[uid] = (links, links["tool_flange"] @ np.reshape(self.project.cell.tcp_matrix, (4, 4)))
+        self.update_multi(poses, axes, self.home_hits)
 
     def pose(self, frame):
         self.update(frame.link_matrices, frame.tcp_matrix, frame.positioner_joints,
                     frame.diagnostics, frame.segment_index)
 
+    def pose_dual(self, frame):
+        poses = {rid: (f.link_matrices, f.tcp_matrix) for rid, f in frame.arm_frames.items()}
+        active = {(rid, f.segment_index) for rid, f in frame.arm_frames.items()}
+        self.update_multi(poses, frame.positioner_joints, frame.diagnostics, segment=active)
+
     def update_tcp_frame(self):
-        show = self.v.show_torch and self.v.show_frames and self._last_tcp is not None
-        for actor in self.tcp_actors:
-            actor.SetVisibility(show)
-        self.tcp_label.SetVisibility(show)
+        for uid, tool in self.tools.items():
+            show = self.v.show_torch and self.v.show_frames and uid in self.tcps
+            for actor in tool["actors"]:
+                actor.SetVisibility(show)
+            tool["label"].SetVisibility(show)
 
     def set_active_weld(self, weld_id):
         self.active_weld_id = weld_id
 
     def update(self, links, tcp, axes, diagnostics, segment):
+        self.update_multi({self.kin.model.id: (links, tcp)}, axes, diagnostics, segment=segment)
+
+    def update_multi(self, robot_poses, axes, diagnostics, *, segment=None):
+        """robot id -> (world link transforms, world TCP) for a single shared snapshot."""
         v = self.v
         v.update_guides()
-        hit = {key for d in diagnostics if d.code == PE_COLLISION for key in d.detail["pair"]}
+        hit = set()
+        for event in diagnostics:
+            if hasattr(event, "pair"):
+                hit.update(event.pair)
+            elif event.code == PE_COLLISION or event.code in DUAL_PE_CODES:
+                hit.update(event.detail["pair"])
         visible_parts = {p.id for p in self.project.parts if p.visible}
-        platforms = {p.id: _positioner_pose(p, self.parents[p.parent], axes[p.id])
+        platforms = {p.id: _positioner_pose(p, self.parents[p.parent], axes.get(p.id, self.axes_home[p.id]))
                      for p in self.project.positioners}
         deltas = {k: m @ np.linalg.inv(self.zero[k]) for k, m in platforms.items()}
-        if self.carrier:
-            v.move_carrier_guides(deltas[self.carrier.pos.id])
+        for carrier in self.carriers.values():
+            if carrier:
+                v.move_carrier_guides(deltas[carrier.pos.id], carrier.pos.id)
         for key, actors in self.actors.items():
             kind, uid = key.split(":", 1)
-            if kind == "link":
-                visible, pose = v.show_robot and bool(links), links.get(uid)
-            elif kind == "torch":
-                visible, pose = v.show_torch and bool(links), tcp
+            if kind in ("link", "torch"):
+                robot, name = self.arm_bodies[key]
+                links, tcp = robot_poses.get(robot, ({}, None))
+                if kind == "link":
+                    visible, pose = v.show_robot and bool(links), links.get(name)
+                else:
+                    visible, pose = v.show_torch and bool(links), tcp
             elif kind == "positioner":
                 visible, pose = True, platforms[uid]
             else:
@@ -205,23 +275,33 @@ class RobotView:
                     contact_color = "#dcaa8b" if kind == "part" else RED
                     actor.prop.color = contact_color if key in hit else self.palette[key]
                     actor.prop.opacity = .87 if kind == "link" and not material and key not in hit else 1.
-        self.wire.visibility = v.show_torch and bool(links)
-        self.wire.user_matrix = tcp
-        self._last_tcp = tcp if links else None
-        if links:
+        self.tcps = {}
+        for uid, tool in self.tools.items():
+            links, tcp = robot_poses.get(uid, ({}, None))
+            tool["wire"].visibility = v.show_torch and bool(links)
+            tool["marker"].SetVisibility(v.show_torch and bool(links))
+            if not links:
+                continue
+            self.tcps[uid] = tcp
+            tool["wire"].user_matrix = tcp
             mat = vtkMatrix4x4()
-            for r in range(4):
-                for c in range(4):
-                    mat.SetElement(r, c, float(tcp[r, c]))
-            for actor in self.tcp_actors:
+            mat.DeepCopy(tuple(tcp.ravel()))
+            for actor in tool["actors"]:
                 actor.SetUserMatrix(mat)
-            self.tcp_label.SetPosition(*tcp[:3, 3])
+            tool["label"].SetPosition(*tcp[:3, 3])
+            tool["marker"].SetPosition(*tcp[:3, 3])
+            collision = any(self.arm_bodies.get(key, (None,))[0] == uid for key in hit)
+            tool["marker"].GetProperty().SetColor(*pv.Color(RED if collision else GOLD).float_rgb)
+        self._last_tcp = self.tcps.get(self.kin.model.id)
         self.update_tcp_frame()
         for weld, actor in self.welds:
             actor.user_matrix = deltas.get(self.mounts.get(weld.part_id), np.eye(4))
             selected = weld.id == self.active_weld_id
             actor.visibility = v.show_paths and (selected or not self.paths or not weld.enabled)
-            if selected:
+            if self.dual_assignment:
+                color = GOLD if selected and weld.enabled else assignment_badge(self.dual_assignment, weld)[1]
+                opacity = 1. if weld.enabled else .78
+            elif selected:
                 color = GOLD if weld.enabled else "#c99a4a"
                 opacity = 1. if weld.enabled else .9
             else:
@@ -231,12 +311,9 @@ class RobotView:
             actor.prop.opacity = opacity
         for idx, actor, color in self.paths:
             actor.SetVisibility(v.show_paths)
-            active = idx == segment
-            rgb = GOLD if active and color != RED else color
+            active = idx in segment if isinstance(segment, set) else idx == segment
+            rgb = GOLD if active and not self.dual and color != RED else color
             actor.GetProperty().SetColor(*pv.Color(rgb).float_rgb)
-            actor.GetProperty().SetOpacity(1. if active or color == RED else .65)
-        self.marker.SetVisibility(v.show_torch and bool(links))
-        self.marker.SetPosition(*tcp[:3, 3])
-        self.marker.GetProperty().SetColor(*pv.Color(RED if hit else GOLD).float_rgb)
+            actor.GetProperty().SetOpacity(1. if active or color == RED else (.83 if self.dual else .65))
         v.renderer.ResetCameraClippingRange()
         v.render()

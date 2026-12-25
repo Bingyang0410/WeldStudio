@@ -34,5 +34,7 @@ def motion(q0, q1, axes0, axes1, max_step, speed, *, linear_axes=()):
         duration = travel/speed
     for i in range(1, count+1):
         u = i/count
-        yield (blend(q0, q1, u), {k: blend(axes0[k], v, u) for k, v in axes1.items()},
-               duration/count)
+        # A stationary workpiece axis must agree exactly across independent arm grids.
+        axes = {k: tuple(v) if tuple(axes0[k]) == tuple(v) else blend(axes0[k], v, u)
+                for k, v in axes1.items()}
+        yield blend(q0, q1, u), axes, duration/count
