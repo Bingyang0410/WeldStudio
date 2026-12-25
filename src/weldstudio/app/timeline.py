@@ -169,6 +169,9 @@ class TimelinePanel(QWidget):
     def update_frame(self, frame):
         duration = self.timeline.solved.duration_s
         state = "演示 · 未做碰撞检测" if self.preview else frame.status
+        carrier = getattr(self.timeline.solved, "carrier", None)
+        if carrier and carrier.pos.kind == "linear_track":
+            state += f"    ·    龙门 {frame.positioner_joints[carrier.pos.id][0]:+.2f} mm"
         self.clock.setText(f"  {frame.t_s:06.2f} / {duration:.2f} s     {PHASE[frame.phase]}   ·   {state}")
         joints = self.timeline.solved.kin.active
         self.joints.setText("    ".join(f"J{i} {v:+6.1f}{' mm' if joints[i-1].kind == 'prismatic' else '°'}"

@@ -6,8 +6,10 @@ from time import perf_counter
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 
+from weldstudio.cad.importer import read_geometry
 from weldstudio.correction import apply_correction
 from weldstudio.robot import load_robot
+from weldstudio.trajectory.diagnostics import AutoHealResult, auto_heal_plan
 from weldstudio.trajectory.optimize import optimize_torch_angles
 from weldstudio.trajectory.plan import plan_program
 
@@ -20,13 +22,22 @@ class AngleScan:
     solved: object
 
 
+@dataclass(frozen=True)
+class HealScan:
+    source: tuple
+    result: AutoHealResult
+
+
 class ScanWorker(QObject):
     progress = Signal(int, int, int)
+    heal_progress = Signal(int, str, int, int)
     finished = Signal(int, object)
 
-    def __init__(self, version, project, program, axes, limits, correction=None, targets=None, optimize_id=None):
+    def __init__(self, version, project, program, axes, limits, correction=None, targets=None, optimize_id=None,
+                 heal=False):
         super().__init__()
         self.task_version = version
+        self.heal = heal
         self.snapshot = deepcopy((project, program, axes, limits, correction, targets, optimize_id))
         self.stop = Event()
 
@@ -41,6 +52,26 @@ class ScanWorker(QObject):
             project, program, axes, limits, correction, targets, optimize_id = self.snapshot
             model = next(r for r in project.robots if r.id == program.robot_id)
             kin = load_robot(model, project.assets)
+            # Home is the automatic position in the station panel. A manually
+            # moved slide stays fixed until the operator returns it to Home.
+            planning_axes = dict(axes)
+            for pos in project.positioners:
+                if (pos.carries_robot == model.id and pos.kind == "linear_track"
+                        and axes.get(pos.id) == tuple(a.home for a in pos.axes)):
+                    planning_axes.pop(pos.id)
+            if self.heal:
+                # No native geometry, viewer or numerical chain is shared with the UI.
+                geometry = {}
+                for part in project.parts:
+                    if self.stop.is_set():
+                        break
+                    geometry[part.id] = read_geometry(part)
+                result = auto_heal_plan(
+                    project, model, kin, geometry=geometry, positioner_joints=planning_axes, joint_limits=limits,
+                    correction=correction, correction_weld_ids=targets, cancel_check=self.stop.is_set,
+                    progress_cb=lambda label, n, total: self.heal_progress.emit(v, label, n, total))
+                self.finished.emit(v, HealScan((project, axes, limits, correction, targets), result))
+                return
             welds = {w.id: w for w in project.welds}
             ordered = [welds[s.weld_id] for s in program.segments
                        if s.phase == "weld" and s.pass_index in (None, 0)]
@@ -50,7 +81,7 @@ class ScanWorker(QObject):
                 weld = next(w for w in source.welds if w.id == optimize_id)
                 arm = next(r for r in source.robots if r.id == model.id)
                 angles = optimize_torch_angles(source, arm, kin,
-                                               weld, positioner_joints=axes, joint_limits=limits,
+                                               weld, positioner_joints=planning_axes, joint_limits=limits,
                                                cancel_check=self.stop.is_set)
                 if not angles.feasible:
                     self.finished.emit(v, AngleScan(optimize_id, angles, perf_counter()-start, None))
@@ -59,7 +90,7 @@ class ScanWorker(QObject):
                 welds[optimize_id].travel_angle_deg = angles.travel_angle_deg
             result = plan_program(project, model, kin, ordered, program=program, use_rrt=True,
                                   correction=correction, correction_weld_ids=targets,
-                                  positioner_joints=axes, joint_limits=limits,
+                                  positioner_joints=planning_axes, joint_limits=limits,
                                   cancel_check=self.stop.is_set,
                                   progress_cb=lambda n, total: self.progress.emit(v, n, total))
             if optimize_id:
@@ -71,6 +102,7 @@ class ScanWorker(QObject):
 
 class ScanJobs(QObject):
     progress = Signal(int, int, int)
+    heal_progress = Signal(int, str, int, int)
     finished = Signal(int, object)
 
     def __init__(self, parent):
@@ -97,6 +129,7 @@ class ScanJobs(QObject):
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._progress, Qt.QueuedConnection)
+        worker.heal_progress.connect(self._heal_progress, Qt.QueuedConnection)
         worker.finished.connect(self._finished, Qt.QueuedConnection)
         worker.finished.connect(thread.quit, Qt.DirectConnection)
         thread.finished.connect(worker.deleteLater)
@@ -108,6 +141,11 @@ class ScanJobs(QObject):
     def _progress(self, version, n, total):
         if version == self.current_version and not self.cancelling:
             self.progress.emit(version, n, total)
+
+    @Slot(int, str, int, int)
+    def _heal_progress(self, version, label, n, total):
+        if version == self.current_version and not self.cancelling:
+            self.heal_progress.emit(version, label, n, total)
 
     @Slot(int, object)
     def _finished(self, version, result):

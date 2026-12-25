@@ -34,7 +34,7 @@ point = obj(xyz=vec, direction=vec, groove_angle_deg=num(0, 180), approach_dir=v
 weld = obj(id=key, name=text, group=text, points=array(point, 2), approach_dir=vec,
            part_id={"anyOf": [key, dict(type="null")]}, settings=obj(**dict.fromkeys(KINDS, text)),
            work_angle_deg=work, travel_angle_deg=travel, part_ids=dict(array(key), uniqueItems=True),
-           needs_recompute=boolean, optional=("part_ids", "needs_recompute"))
+           needs_recompute=boolean, enabled=boolean, optional=("part_ids", "needs_recompute", "enabled"))
 pass_fields = dict(lateral_offset_mm=num(), height_offset_mm=num(),
                    work_angle_delta_deg=num(-90, 90), travel_angle_delta_deg=num(-170, 170),
                    speed_mm_s={"anyOf": [num(.001), dict(type="null")]},
@@ -66,7 +66,8 @@ robot = obj(id=key, name=text, urdf_file=text, base_matrix=matrix, joint_zeros=a
 axis = obj(kind=dict(enum=["revolute", "prismatic"]), axis_matrix=matrix,
            limit=array(num(), 2, 2), home=num(), soft_limit=array(num(), 2, 2), optional=("soft_limit",))
 positioner = obj(id=key, kind=dict(enum=["turntable", "positioner_2axis", "linear_track"]),
-                 placement=matrix, parent=nullable_id, axes=array(axis, 1), name=text, optional=("parent", "name"))
+                 placement=matrix, parent=nullable_id, axes=array(axis, 1), name=text, carries_robot=nullable_id,
+                 optional=("parent", "name", "carries_robot"))
 envelope = {"oneOf": [
     obj(kind=dict(const="box"), size_mm=array(positive, 3, 3)),
     obj(kind=dict(const="cylinder"), radius_mm=positive, height_mm=positive),
@@ -153,10 +154,22 @@ def _validate_station(station, part_ids):
         if not r["urdf_file"].lower().endswith((".urdf", *COMPONENT_FORMATS)):
             raise WeldError("ERR_ASSET_PATH", "机器人文件必须为 .urdf / .hecz / .hemz")
         robots[r["id"]] = len(r["joint_zeros"])
+    carriers = {}
     for pos in station["positioners"]:
         check_matrix(pos["placement"])
         if pos.get("parent") is not None:
             _reference(pos["parent"], robots, "positioner.parent")
+        robot = pos.get("carries_robot")
+        if robot is not None:
+            _reference(robot, robots, "positioner.carries_robot")
+            if robot in carriers:
+                raise WeldError("ERR_REFERENCE", "同一机器人不能由多个外轴承载")
+            carriers[robot] = pos.get("parent")
+            parent = robot
+            while parent in carriers:
+                parent = carriers[parent]
+                if parent == robot:
+                    raise WeldError("ERR_REFERENCE", "承载外轴与机器人存在循环引用")
         for ax in pos["axes"]:
             check_matrix(ax["axis_matrix"])
             lo, hi = ax["limit"]

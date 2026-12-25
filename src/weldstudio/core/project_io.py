@@ -64,6 +64,8 @@ def _documents(project):
             del weld["part_ids"]
         if weld["needs_recompute"] is False:
             del weld["needs_recompute"]
+        if weld["enabled"] is True:
+            del weld["enabled"]
         for point in weld["points"]:
             if point["approach_dir"] is None:
                 del point["approach_dir"]
@@ -79,6 +81,8 @@ def _documents(project):
             "assets": list(map(asdict, project.asset_records)),
         }
         for pos in docs["robot.json"]["positioners"]:
+            if pos["carries_robot"] is None:
+                del pos["carries_robot"]
             if pos["name"] is None:
                 del pos["name"]
             for axis in pos["axes"]:

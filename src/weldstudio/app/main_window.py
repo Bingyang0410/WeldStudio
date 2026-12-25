@@ -4,13 +4,13 @@ from functools import partial
 from pathlib import Path
 import numpy as np
 
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QEventLoop, QSignalBlocker
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDockWidget, QTreeWidget, QTreeWidgetItem, QToolBar,
     QHBoxLayout, QVBoxLayout, QLabel, QFileDialog, QMessageBox, QTabWidget,
     QPlainTextEdit, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QComboBox, QDoubleSpinBox,
+    QComboBox, QDoubleSpinBox, QInputDialog, QMenu,
 )
 
 from weldstudio import EXAMPLES
@@ -23,12 +23,18 @@ from weldstudio.core.models import DEFAULT, PassSpec, Project, WeldError
 from weldstudio.core.schema import validate_pass
 from weldstudio.core.project_io import save_project, load_project
 from weldstudio.robot.mount import component_station, replace_arm, torch_mount
+from weldstudio.robot import layout as cell_layout
 from weldstudio.robot.platforms import build_stable_workcell, mount_platform_preset, visible_bounds
+from weldstudio.trajectory.diagnostics import add_risers
+from weldstudio.trajectory.program import process_for
+from weldstudio.welds.classify import classify_project_welds, classify_weld, find_similar_welds
+from weldstudio.welds.sequencing import apply_weld_order, order_welds
 from weldstudio.welds.creator import center_and_ground_parts, from_edge
 from weldstudio.welds.csv_io import read_csv, write_csv
 from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
 from weldstudio.welds.editor import split_weld, trim_weld, join_welds
 from . import export_dialog
+from .diagnosis_bar import DiagnosisBar
 from .style import icon, STYLE
 from .viewport import Viewport
 from .timeline import TimelinePanel, PHASE
@@ -59,6 +65,9 @@ class MainWindow(QMainWindow):
         self.tree.setIndentation(15)
         self.tree.setMinimumWidth(245)
         self.tree.setIconSize(QSize(18, 18))
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.tree.currentItemChanged.connect(self._current)
         self.tree.itemChanged.connect(self._checked)
         self.properties = Properties(self)
@@ -71,7 +80,7 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self.bottom], [212], Qt.Vertical)
         self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-3      mm   ·   deg     "))
         self.set_project(self.project)
-        self.log("工作台已就绪。可导入 STEP，或打开内置示例。")
+        self.log("工作台已就绪。可点击「新建工作站向导」或导入 CAD 开始工作。")
 
     def _dock(self, title, widget, area):
         dock = QDockWidget(title, self)
@@ -84,6 +93,7 @@ class MainWindow(QMainWindow):
 
     def _menus(self):
         bar = QToolBar("工作台")
+        bar.setStyleSheet("QToolBar QToolButton { padding:7px 4px; }")
         bar.setMovable(False)
         bar.setIconSize(QSize(20, 20))
         bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -97,7 +107,8 @@ class MainWindow(QMainWindow):
 
         def action(menu, key, title, glyph, fn, shortcut=None, toolbar=True):
             a = QAction(icon(glyph, "#b9dafb" if toolbar else "#2b638d"), title, self)
-            a.triggered.connect(lambda checked=False: self.guard(fn))
+            if fn is not None:
+                a.triggered.connect(lambda checked=False: self.guard(fn))
             if shortcut:
                 a.setShortcut(shortcut)
             menu.addAction(a)
@@ -107,17 +118,23 @@ class MainWindow(QMainWindow):
             return a
 
         action(file, "new", "新建", "new", self.new, "Ctrl+N")
+        wizard = action(file, "workcell_wizard", "新建工作站向导…", "robot",
+                        self.open_workcell_wizard, "Ctrl+Shift+W")
+        bar.widgetForAction(wizard).setObjectName("run")
         action(file, "open", "打开", "open", self.open_dialog, "Ctrl+O")
         action(file, "save", "保存", "save", self.save, "Ctrl+S")
         action(file, "saveas", "另存为", "save", lambda: self.save(True), "Ctrl+Shift+S", False)
-        action(file, "demo", "内置示例", "play", self.demo)
-        action(file, "demo_robot", "载入机器人工作站示例", "robot", self.demo_robot)
         bar.addSeparator()
         action(file, "import", "导入 CAD", "cube", self.cad_dialog, "Ctrl+I")
+        self.stitch_gap_mm = .01
+        action(file, "stitch_gap", "CAD 导入缝合间隙 (mm)…", "cube", self.configure_stitch_gap, toolbar=False)
         action(file, "xcaf", "导入 XCAF 装配体 (STEP)…", "cube", self.xcaf_dialog, toolbar=False)
         ground = action(file, "center_and_ground", "一键居中落台 (归零原点)", "fit",
                         self.center_and_ground_parts, toolbar=False)
         ground.setStatusTip("将全部可见部件作为一个整体平移，XY 居中，最低点落到 Z=0")
+        lay_flat = action(file, "auto_lay_flat", "一键自动放平贴台 (消除倾角)", "fit",
+                          self.auto_lay_flat, toolbar=False)
+        lay_flat.setStatusTip("自动识别工件自带倾角与平面斜置，使底面严丝合缝贴合载物台且长边沿 X 摆正")
         lib_action = action(file, "model_library", "模型库", "library", self.open_library, "Ctrl+L")
         action(file, "csv", "导入 CSV", "csv", self.csv_dialog)
         action(file, "export", "导出 CSV", "csv", self.export_dialog)
@@ -129,10 +146,19 @@ class MainWindow(QMainWindow):
         from .weld_dialog import edit_weld
         for key, title in (("split", "拆分 (Split)"), ("trim", "端剪 (Trim)"), ("join", "合并 (Join)")):
             action(work, key, title+"…", "seam", partial(edit_weld, self, key), toolbar=False)
-        action(work, "delete", "删除焊缝", "trash", self.remove_weld, None, False)
+        action(work, "delete", "删除焊缝", "trash", self.remove_weld, "Delete", True)
+        action(work, "clear_welds", "清空全部焊缝", "trash", self.clear_welds, None, False)
+        action(work, "shortest_travel", "焊缝顺序规划：最短空程", "path",
+               self.sequence_welds, toolbar=False)
+        action(work, "thermal_balanced", "焊缝顺序规划：热分散防变形", "path",
+               partial(self.sequence_welds, "thermal_balanced"), toolbar=False)
         check = action(work, "check", "碰撞检测", "check", self.run_check, "F7")
         bar.widgetForAction(check).setObjectName("run")
         robot = self.menuBar().addMenu("工作站")
+        robot.addAction(wizard)
+        robot.addAction(lay_flat)
+        action(robot, "recommend_station", "按工件与焊缝重算推荐站位", "fit",
+               self.recompute_recommended_station, toolbar=False)
         environment = action(robot, "stable_workcell", "搭建工作环境", "settings", self.setup_stable_workcell)
         environment.setToolTip("自动居中远坐标工件，搭建带腿工作台与机器人落地底座")
         robot.addAction(lib_action)
@@ -164,10 +190,13 @@ class MainWindow(QMainWindow):
         for key, title in [("iso", "适应窗口"), ("front", "正视"), ("top", "俯视"), ("end", "端视")]:
             action(view, key, title, "fit", lambda k=key: self.viewport.orient(k),
                    "F" if key == "iso" else None, False)
-        for key, title in [("show_paths", "显示焊缝"), ("show_torch", "显示焊枪"), ("show_robot", "显示机器人")]:
-            a = action(view, key, title, "view", partial(self.toggle_scene, key), None, False)
+        for key, title in [("show_paths", "显示焊缝"), ("show_torch", "显示焊枪"), ("show_robot", "显示机器人"),
+                           ("show_frames", "显示坐标系 (WCS / 工作台 / 机器人基座)"),
+                           ("show_reach", "显示机器人可达参考圈")]:
+            a = action(view, key, title, "view", None, toolbar=False)
             a.setCheckable(True)
             a.setChecked(True)
+            a.toggled.connect(lambda checked, k=key: self.guard(partial(self.toggle_scene, k)))
 
     def _scene(self):
         scene = QWidget()
@@ -193,22 +222,32 @@ class MainWindow(QMainWindow):
         self.create_button = button("从选中边创建", lambda: self.guard(self.create_selected))
         self.create_button.setEnabled(False)
         head.addWidget(self.create_button)
+        self.align_face_button = button("选中面贴台", lambda: self.guard(self.align_selected_face_to_table))
+        self.align_face_button.setToolTip("在「拾取面」模式下单击任意平面，一键将该面严丝合缝贴合载物台")
+        self.align_face_button.setEnabled(False)
+        head.addWidget(self.align_face_button)
         layout.addLayout(head)
         self.viewport = Viewport(scene)
         layout.addWidget(self.viewport, 1)
         self.view_mode.activated.connect(lambda i: self.viewport.orient(["iso", "top", "front", "end"][i]))
         self.pick_mode.currentIndexChanged.connect(self._mode)
         self.viewport.picked.connect(self._picked)
+        self.viewport.weld_picked.connect(self._weld_picked)
         legend = QHBoxLayout()
         legend.setContentsMargins(13, 6, 13, 6)
         self.cad_legend = QLabel('　'.join(f'<font color="{color}">●</font> {txt}'
                                          for txt, color in [("选中", "#0063dc"), ("安全", "#07855e"),
-                                                            ("碰撞", "#d12740")]))
+                                                            ("碰撞", "#d12740"), ("禁用", "#788490")]))
         legend.addWidget(self.cad_legend)
         self.motion_legend = QLabel('<font color="#0064df">━━</font> TCP 轨迹　'
                                     '<font color="#dd2666">●</font> 当前 TCP')
         self.motion_legend.hide()
         legend.addWidget(self.motion_legend)
+        self.reach_legend = QLabel('　'.join(f'<font color="{color}">━</font> {txt}'
+                                           for txt, color in [("最大截圆", "#27639e"), ("推荐环", "#00878c"),
+                                                              ("内死区", "#b87630")]))
+        self.reach_legend.setToolTip(cell_layout.DISCLAIMER)
+        legend.addWidget(self.reach_legend)
         legend.addStretch()
         legend.addWidget(label("左键旋转   ·   中键平移   ·   滚轮缩放"))
         layout.addLayout(legend)
@@ -249,7 +288,14 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.cellClicked.connect(self._locate)
         self.tabs.addTab(self.log_box, "操作日志")
-        self.tabs.addTab(self.table, "碰撞诊断")
+        page = QWidget()
+        diagnostics = QVBoxLayout(page)
+        diagnostics.setContentsMargins(0, 0, 0, 0)
+        diagnostics.setSpacing(0)
+        self.diagnostic_bar = DiagnosisBar(self)
+        diagnostics.addWidget(self.diagnostic_bar)
+        diagnostics.addWidget(self.table, 1)
+        self.tabs.addTab(page, "碰撞诊断")
         corner = QWidget()
         row = QHBoxLayout(corner)
         row.setContentsMargins(2, 1, 15, 1)
@@ -292,8 +338,9 @@ class MainWindow(QMainWindow):
                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
         return answer == QMessageBox.Discard or (answer == QMessageBox.Save and bool(self.guard(self.save)))
 
-    def set_project(self, project, path=None, *, prepared_kin=None):
-        geometry = {p.id: read_geometry(p) for p in project.parts}
+    def set_project(self, project, path=None, *, prepared_kin=None, prepared_geometry=None):
+        geometry = ({p.id: read_geometry(p) for p in project.parts}
+                    if prepared_geometry is None else prepared_geometry)
         kin = prepared_kin if prepared_kin is not None else load_arm(project)
         self.hecz_preview.select(None)
         self.station.clear()
@@ -312,6 +359,32 @@ class MainWindow(QMainWindow):
         if self.confirm():
             self.set_project(Project())
             self.log("已新建工程")
+
+    def open_workcell_wizard(self):
+        from .workcell_wizard import WorkcellWizardDialog
+        self.wizard = WorkcellWizardDialog(self)
+        self.wizard.setAttribute(Qt.WA_DeleteOnClose)
+        self.wizard.open()
+        return self.wizard
+
+    def build_workcell_from_spec(self, spec=None, **options):
+        from .workcell_wizard import WorkcellSpec, install_workcell, prepare_workcell
+        if isinstance(spec, dict) or spec is None:
+            spec = WorkcellSpec(**{**(spec or {}), **options})
+        elif options:
+            raise WeldError("ERR_REFERENCE", "请传入工作站配置或单独指定参数")
+        return install_workcell(self, prepare_workcell(self, spec))
+
+    def recompute_recommended_station(self, *, side=None):
+        if not self.station.kin:
+            raise WeldError("ERR_REFERENCE", "请先添加机械臂")
+        result = cell_layout.recompute_recommended_station(self.project, self.geometry, self.station.kin,
+                                                           side=side)
+        self.correction = self.correction_weld_ids = None
+        detail = (result["assessment"]["status"] if result.get("gantry")
+                  else f"基座中心距台缘 {result['clearance_mm']:.1f} mm")
+        self.log(f"已重算站位 · {detail} · {cell_layout.DISCLAIMER}")
+        return self._show_workcell(result)
 
     def demo(self):
         if self.confirm():
@@ -334,7 +407,9 @@ class MainWindow(QMainWindow):
         cell = self.project.cell
         tcp = torch_mount(cell) if self.project.robots or tuple(cell.tcp_matrix) == IDENTITY else cell.tcp_matrix
         project = replace_arm(self.project, template.robots[0], template.assets, tcp)
-        self.set_project(project, self.path)
+        kin = load_arm(project)
+        cell_layout.remount_on_gantry(project, kin)
+        self.set_project(project, self.path, prepared_kin=kin)
         self.modified()
         self.log("已装配 weld6_demo。请核对基座及 TCP 后重新生成轨迹。")
 
@@ -370,6 +445,7 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             project, kin = component_station(self.project, path, data, **options)
+            cell_layout.remount_on_gantry(project, kin)
             self.set_project(project, self.path, prepared_kin=kin)
         finally:
             QApplication.restoreOverrideCursor()
@@ -407,12 +483,27 @@ class MainWindow(QMainWindow):
         if path:
             self.add_part(path)
 
+    def configure_stitch_gap(self):
+        value, ok = QInputDialog.getDouble(self, "CAD 副本修复", "下次导入 STEP / IGES 的缝合间隙 (mm)",
+                                           self.stitch_gap_mm, .0000001, 100., 7)
+        if ok:
+            self.stitch_gap_mm = value
+            self.log(f"本次会话后续 CAD 导入缝合间隙 {value:g} mm，原件保持不变")
+
     def add_part(self, path):
+        def progress(message):
+            self.log(message)
+            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            part, geo = import_part(path)
+            part, geo = import_part(path, gap_mm=self.stitch_gap_mm, progress=progress)
         finally:
             QApplication.restoreOverrideCursor()
+        if geo.repair and geo.repair.issues:
+            self.log(f"{part.name} 存在未修复项，请修复后复检再识缝")
+            for issue in geo.repair.issues:
+                self.log(f"{issue.subshape} {issue.context} · {issue.reason} · {issue.advice}")
         self.geometry[part.id] = geo
         if not self.project.parts and self.project.name == "未命名工程":
             self.project.name = Path(path).stem
@@ -488,6 +579,37 @@ class MainWindow(QMainWindow):
                 closed = "闭合" if w.points[0].xyz == w.points[-1].xyz else "开放"
                 self.log(f"{w.name}    {closed}交线    /    {len(w.points)} 点    /    长度 {w.length:.3f} mm")
         return new
+
+    def start_auto_heal(self):
+        return self.station.start_heal()
+
+    def apply_diagnostic_action(self, action_id):
+        station = self.station
+        if station.busy or not station.kin:
+            raise WeldError("ERR_PROGRAM", "请等待扫描完成并确认当前工作站")
+        if action_id == "auto_heal":
+            return self.start_auto_heal()
+        if action_id in ("optimize_angles", "flip_weld"):
+            target = station.target_weld()
+            if target is None:
+                raise WeldError("ERR_PROGRAM", "请先选择待处理的焊缝")
+            self.select("weld", target)
+            if action_id == "optimize_angles":
+                return self.optimize_selected_weld_angles()
+            return self.flip()
+        if self.correction is not None:
+            raise WeldError("ERR_CORRECTION", "请先核对并清除现有纠偏，再改变工件或工作站位置")
+        if action_id == "recompute_station":
+            return self.recompute_recommended_station()
+        if action_id == "add_risers":
+            return self._show_workcell(add_risers(self.project, self.geometry, station.kin))
+        if action_id == "rotate_part_z90":
+            part = station.target_part()
+            if not part:
+                raise WeldError("ERR_REFERENCE", "未找到关联工件，请先选择工件")
+            self.select("part", part)
+            return self.rotate_part_90(part, "z")
+        raise WeldError("ERR_REFERENCE", "未知诊断动作")
 
     def optimize_selected_weld_angles(self):
         weld = self.active()
@@ -603,15 +725,28 @@ class MainWindow(QMainWindow):
     def clear_pick(self):
         self.viewport.selection = None
         self.create_button.setEnabled(False)
+        self.align_face_button.setEnabled(False)
 
     def _picked(self, pid, kind, key):
         self.create_button.setEnabled(kind == "edge")
+        self.align_face_button.setEnabled(kind == "face")
         part = next(p for p in self.project.parts if p.id == pid)
         self.select("part", part)
         geo = self.geometry[pid]
         info = (f"边 E{key}" if kind == "edge" else
                 f"面 F{key} · {geo.faces[key].kind if geo.faces else '网格三角形'}")
         self.log(f"{part.name}   /   选中{info}")
+
+    def _weld_picked(self, wid):
+        weld = next((w for w in self.project.welds if w.id == wid), None)
+        if weld is None:
+            return
+        self.clear_pick()
+        self.select("weld", weld)
+        info = self.classifications.get(weld.id) or classify_weld(weld, all_welds=self.project.welds)
+        groove = weld.points[len(weld.points)//2].groove_angle_deg if weld.points else 90.
+        state = " (已禁用)" if not weld.enabled else ""
+        self.log(f"3D 选中焊缝   {weld.name} · {info.display_label} · 长度 {weld.length:.1f} mm · 坡口角 {groove:.1f}°{state}")
 
     def create_selected(self):
         selection = self.viewport.selection
@@ -685,22 +820,248 @@ class MainWindow(QMainWindow):
             self.properties.show_object(self.selected)
             self.log("已翻转行走方向")
 
-    def remove_weld(self):
-        if self.active():
-            uid = self.active().id
-            if self.correction_weld_ids and uid in self.correction_weld_ids:
-                self.correction = self.correction_weld_ids = None
-                self.operation_note.clear()
-                self.log("目标焊缝已删除，已清除局部纠偏")
-            self.project.welds.remove(self.active())
-            self.project.programs[:] = [p for p in self.project.programs
-                                       if not any(s.weld_id == uid for s in p.segments)]
-            self.modified()
-            self.invalidate()
-            if self.station.kin:
-                self.station.rebuild()
-            self.first_weld()
-            self.log("已删除所选焊缝")
+    def _selected_welds(self):
+        picked = []
+        seen = set()
+
+        def push(w):
+            if w.id not in seen:
+                seen.add(w.id)
+                picked.append(w)
+
+        for item in self.tree.selectedItems():
+            ref = getattr(item, "model_ref", None)
+            if not ref:
+                continue
+            kind, target = ref
+            if kind == "weld":
+                push(target)
+            elif kind == "weld_group":
+                for w in self.project.welds:
+                    if w.group == target:
+                        push(w)
+            elif kind == "welds_root":
+                for w in self.project.welds:
+                    push(w)
+        if not picked and self.active():
+            push(self.active())
+        return picked
+
+    def remove_weld(self, welds=None):
+        targets = list(welds) if welds is not None else self._selected_welds()
+        if not targets:
+            self.log("请先在左侧工程树选中要删除的焊缝或焊缝分组")
+            return 0
+        ids = {w.id for w in targets}
+        if self.correction_weld_ids and ids.intersection(self.correction_weld_ids):
+            self.correction = self.correction_weld_ids = None
+            self.operation_note.clear()
+            self.log("目标焊缝已删除，已清除局部纠偏")
+        self.project.welds[:] = [w for w in self.project.welds if w.id not in ids]
+        self.project.programs[:] = [p for p in self.project.programs
+                                   if not any(s.weld_id in ids for s in p.segments)]
+        self.modified()
+        self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+        self.first_weld()
+        self.log(f"已删除 {len(ids)} 条焊缝（剩余 {len(self.project.welds)} 条）")
+        return len(ids)
+
+    def clear_welds(self):
+        if not self.project.welds:
+            self.log("当前工程没有可清空的焊缝")
+            return 0
+        return self.remove_weld(list(self.project.welds))
+
+    def _project_weld(self, weld=None):
+        target = weld if weld is not None else self.active()
+        uid = getattr(target, "id", target)
+        for w in self.project.welds:
+            if w.id == uid:
+                return w
+        raise WeldError("ERR_PROGRAM", "请先选择当前工程中的焊缝")
+
+    def _refresh_welds(self, rebuild=False, update_checks=False):
+        self.modified()
+        self.invalidate(refresh_tree=not update_checks)
+        if update_checks:
+            # itemChanged runs inside QTreeWidgetItem.setData. Destroying
+            # the emitting item here would leave Qt with a dangling pointer.
+            with QSignalBlocker(self.tree):
+                self._update_weld_items()
+                if self.station.kin and not self.station.program:
+                    self.program_root.takeChildren()
+                    self.program_root.setText(0, "轨迹程序   ·   0")
+                    self.program_root.setToolTip(0, self.program_root.text(0))
+        if rebuild and self.station.kin:
+            self.station.rebuild()
+        self.properties.show_object(self.selected)
+        self.draw()
+
+    def set_weld_enabled(self, weld, enabled):
+        items = weld if isinstance(weld, (list, tuple)) else [weld]
+        targets = [self._project_weld(w) for w in items]
+        changed = {w.id for w in targets if w.enabled != bool(enabled)}
+        if not changed:
+            return 0
+        for w in targets:
+            w.enabled = bool(enabled)
+        # Re-enabling must also invalidate programs compiled without this seam.
+        self.project.programs[:] = [p for p in self.project.programs if not any(
+            s.weld_id in changed or (enabled and s.phase == "weld") for s in p.segments)]
+        self._refresh_welds(rebuild=True, update_checks=True)
+        count = sum(w.enabled for w in self.project.welds)
+        self.log(f"已{'启用' if enabled else '禁用'} {len(changed)} 条焊缝    ·    参与规划 {count} 条，旧求解已清除")
+        return len(changed)
+
+    def focus_weld(self, weld=None):
+        target = self._project_weld(weld)
+        if target is not self.active():
+            self.select("weld", target)
+        if not self.viewport.show_paths:
+            self.actions_by_key["show_paths"].setChecked(True)
+        displayed = next(w for w in self.display_project().welds if w.id == target.id)
+        return self.viewport.focus_weld(displayed)
+
+    def apply_process_to_same_position(self, weld=None):
+        source = self._project_weld(weld)
+        position = classify_weld(source)
+        targets = [w for w in self.project.welds if classify_weld(w).position_code == position.position_code]
+        setting = process_for(self.project, source)
+        work, travel = source.work_angle_deg, source.travel_angle_deg
+        for target in targets:
+            for spec in setting.passes:
+                try:
+                    validate_pass(asdict(spec), work, travel)
+                except WeldError as exc:
+                    self.log(f"{target.name} 的 {spec.name} 校验失败，未套用工艺。{exc}")
+                    raise
+        for target in targets:
+            target.settings["weld_process"] = setting.name
+            target.work_angle_deg, target.travel_angle_deg = work, travel
+        self.station.sync_process(targets, passes_changed=True)
+        self._refresh_welds()
+        self.log(f"{source.name} · {position.display_label}    工艺「{setting.name}」已应用至同位置 {len(targets)} 条"
+                 f"    工作角 {work:g}°，行走角 {travel:g}°    ·    "+"、".join(w.name for w in targets))
+        return targets
+
+    def sequence_welds(self, strategy="shortest_travel", allow_flip=True):
+        result = order_welds(self.project.welds, strategy=strategy, allow_flip=allow_flip)
+        if not result.enabled_count:
+            raise WeldError("ERR_PROGRAM", "请先启用至少一条焊缝")
+        apply_weld_order(self.project, result)
+        self._refresh_welds(rebuild=True)
+        self.log(result.summary_zh)
+        return result
+
+    def similar_welds(self, weld=None, *, mode="same_size_and_type"):
+        source = self._project_weld(weld)
+        return find_similar_welds(source, self.project.welds, self.classifications, mode=mode)
+
+    def select_similar_welds(self, weld=None, *, mode="same_size_and_type"):
+        source = self._project_weld(weld)
+        matches = self.similar_welds(source, mode=mode)
+        with QSignalBlocker(self.tree):
+            self.tree.clearSelection()
+            first_item = self.weld_items.get(source.id) or next(
+                (self.weld_items[w.id] for w in matches if w.id in self.weld_items), None)
+            if first_item is not None:
+                self.tree.setCurrentItem(first_item)
+            for w in matches:
+                it = self.weld_items.get(w.id)
+                if it is not None:
+                    it.setSelected(True)
+            if first_item is not None:
+                self.tree.scrollToItem(first_item, QAbstractItemView.PositionAtCenter)
+        self.actions_by_key["delete"].setEnabled(bool(matches))
+        self.log(f"已在候选列表选中同类焊缝 {len(matches)} 条（参考 {source.name} · {source.length:.1f} mm）")
+        return matches
+
+    def set_similar_welds_enabled(self, weld=None, enabled=False, *, mode="same_size_and_type"):
+        source = self._project_weld(weld)
+        matches = self.similar_welds(source, mode=mode)
+        changed = self.set_weld_enabled(matches, enabled)
+        labels = {
+            "same_size_and_type": "同尺寸同类",
+            "same_length": "同尺寸",
+            "same_position_and_size": "同焊位同尺寸",
+            "same_position": "同焊位",
+            "end_wrap": "端面包角",
+        }
+        tag = labels.get(mode, mode)
+        self.log(f"批量{'启用' if enabled else '取消'}{tag}焊缝   ·   命中 {len(matches)} 条（变更 {changed} 条）"
+                 f"   ·   参考 {source.name} ({source.length:.1f} mm)")
+        return matches
+
+    def remove_similar_welds(self, weld=None, *, mode="same_size_and_type"):
+        source = self._project_weld(weld)
+        matches = self.similar_welds(source, mode=mode)
+        return self.remove_weld(matches)
+
+    def _tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        ref = getattr(item, "model_ref", None)
+        if not ref or ref[0] not in ("weld", "weld_group", "welds_root"):
+            return
+        if not item.isSelected():
+            self.tree.setCurrentItem(item)
+        menu = QMenu(self)
+        targets = self._selected_welds()
+        if targets:
+            for state, title in ((True, "启用所选焊缝"), (False, "禁用所选焊缝")):
+                toggle = menu.addAction(title)
+                toggle.setEnabled(any(w.enabled != state for w in targets))
+                toggle.triggered.connect(lambda checked=False, value=state: self.set_weld_enabled(targets, value))
+            if len(targets) == 1:
+                src = targets[0]
+                menu.addAction("聚焦焊缝", lambda: self.focus_weld(src))
+                menu.addAction("应用工艺至同位置焊缝",
+                               lambda: self.guard(lambda: self.apply_process_to_same_position(src)))
+                same_type = self.similar_welds(src, mode="same_size_and_type")
+                same_len = self.similar_welds(src, mode="same_length")
+                same_pos = self.similar_welds(src, mode="same_position")
+                batch = menu.addMenu(f"同类候选批量操作（同尺寸同类 {len(same_type)} 条）")
+                act_off = batch.addAction(f"一键取消（禁用）同尺寸同类（{len(same_type)} 条）")
+                act_off.setEnabled(any(w.enabled for w in same_type))
+                act_off.triggered.connect(
+                    lambda checked=False: self.guard(lambda: self.set_similar_welds_enabled(src, False, mode="same_size_and_type")))
+                act_on = batch.addAction(f"一键恢复（启用）同尺寸同类（{len(same_type)} 条）")
+                act_on.setEnabled(any(not w.enabled for w in same_type))
+                act_on.triggered.connect(
+                    lambda checked=False: self.guard(lambda: self.set_similar_welds_enabled(src, True, mode="same_size_and_type")))
+                act_len = batch.addAction(f"一键取消（禁用）同尺寸全部（{len(same_len)} 条）")
+                act_len.setEnabled(any(w.enabled for w in same_len))
+                act_len.triggered.connect(
+                    lambda checked=False: self.guard(lambda: self.set_similar_welds_enabled(src, False, mode="same_length")))
+                pos_name = self.classifications[src.id].position_name
+                act_pos = batch.addAction(f"一键取消全部「{pos_name}」（{len(same_pos)} 条）")
+                act_pos.setEnabled(any(w.enabled for w in same_pos))
+                act_pos.triggered.connect(
+                    lambda checked=False: self.guard(lambda: self.set_similar_welds_enabled(src, False, mode="same_position")))
+                batch.addSeparator()
+                batch.addAction(f"在列表中全选同尺寸同类（{len(same_type)} 条）",
+                                lambda: self.guard(lambda: self.select_similar_welds(src, mode="same_size_and_type")))
+                act_del_sim = batch.addAction(icon("trash", "#bc2439"), f"删除同尺寸同类（{len(same_type)} 条）")
+                act_del_sim.triggered.connect(
+                    lambda checked=False: self.guard(lambda: self.remove_similar_welds(src, mode="same_size_and_type")))
+            menu.addSeparator()
+            label_text = (f"删除所选焊缝（{len(targets)} 条）" if len(targets) > 1
+                          else f"删除焊缝 {targets[0].name}")
+            act_del = menu.addAction(icon("trash", "#bc2439"), label_text)
+            act_del.triggered.connect(lambda: self.guard(lambda: self.remove_weld(targets)))
+        if ref[0] == "weld" and len(targets) == 1:
+            menu.addSeparator()
+            menu.addAction(self.actions_by_key["flip"])
+            for k in ("split", "trim", "join"):
+                menu.addAction(self.actions_by_key[k])
+        if self.project.welds:
+            menu.addSeparator()
+            act_clear = menu.addAction(icon("trash", "#bc2439"), f"清空全部焊缝（{len(self.project.welds)} 条）")
+            act_clear.triggered.connect(lambda: self.guard(self.clear_welds))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def set_process_passes(self, setting, passes):
         if not any(s is setting and s.kind == "weld_process" for s in self.project.settings):
@@ -755,6 +1116,13 @@ class MainWindow(QMainWindow):
 
     def toggle_scene(self, key):
         setattr(self.viewport, key, self.actions_by_key[key].isChecked())
+        if key in ("show_frames", "show_reach"):
+            self.viewport.update_guides()
+            if self.station.view:
+                self.station.view.update_tcp_frame()
+            self.reach_legend.setVisible(self.viewport.show_reach and bool(self.station.kin))
+            self.viewport.render()
+            return
         self.draw()
 
     def set_hecz_joints(self, values):
@@ -774,10 +1142,13 @@ class MainWindow(QMainWindow):
         preview = self.hecz_preview if self.hecz_preview.part else None
         for key in ("split", "trim", "join"):
             self.actions_by_key[key].setEnabled(bool(self.active()) and (key != "join" or len(self.project.welds) > 1))
+        self.actions_by_key["delete"].setEnabled(bool(self._selected_welds()))
+        self.actions_by_key["clear_welds"].setEnabled(bool(self.project.welds))
         self.actions_by_key["promote_arm"].setEnabled(bool(preview))
         self.actions_by_key["switch_demo"].setEnabled(bool(self.station.kin))
         self.cad_legend.setVisible(not preview)
         self.motion_legend.setVisible(bool(preview))
+        self.reach_legend.setVisible(self.viewport.show_reach and bool(self.station.kin))
         if self.station.kin and not preview:
             self.station.draw(reset)
         else:
@@ -786,7 +1157,62 @@ class MainWindow(QMainWindow):
             if active and self.correction:
                 active = next(w for w in project.welds if w.id == active.id)
             self.viewport.draw(project, self.geometry, active, self.reports, self.sample, reset,
-                               preview=preview)
+                               preview=preview, kin=self.station.kin)
+
+    def _aligned(self, action, result):
+        self.correction = self.correction_weld_ids = None
+        self.clear_pick()
+        self.geometry_changed(reset=True)
+        self.properties.show_object(self.selected)
+        shift = ", ".join(f"{v:+.6f}" for v in result.shift_mm)
+        surface = cell_layout.bearing_surface(self.project)
+        delta = result.after_bounds[0][2]-surface.top_z
+        self.log(f"{action} · {len(result.part_ids)} 件 · 中心位移 ({shift}) mm · "
+                 f"承载面 Z {surface.top_z:.6f} mm · 底面高差 {delta:+.6f} mm")
+        if result.affected_weld_ids:
+            self.log(f"{len(result.affected_weld_ids)} 条跨件焊缝受影响，请重新识缝。")
+        if self.station.kin:
+            assessment = cell_layout.assess_table_and_parts_reach(self.project, self.geometry, self.station.kin)
+            self.log(assessment["status"]+"。"+assessment["disclaimer"])
+        return result
+
+    def center_on_table(self, parts=None):
+        return self._aligned("居中落台", cell_layout.center_on_table(self.project, self.geometry, parts))
+
+    def snap_to_table(self, parts=None):
+        return self._aligned("贴合台面", cell_layout.snap_to_table(self.project, self.geometry, parts))
+
+    def rotate_part_90(self, part, axis, *, angle_deg=90., snap=True):
+        result = cell_layout.rotate_part_90(self.project, self.geometry, part, axis, angle_deg=angle_deg, snap=snap)
+        return self._aligned(f"绕世界 {axis.upper()} 轴旋转 {angle_deg:g}°", result)
+
+    def auto_lay_flat(self, parts=None):
+        result = cell_layout.auto_lay_flat_on_table(self.project, self.geometry, parts)
+        before = "×".join(f"{v:.1f}" for v in result.before_extents_mm)
+        after = "×".join(f"{v:.1f}" for v in result.after_extents_mm)
+        self._aligned(
+            f"自动放平贴台（消除倾角 {result.tilt_corrected_deg:.2f}° · 摆正 {result.yaw_corrected_deg:.2f}° · "
+            f"包围盒 {before} → {after} mm）",
+            result,
+        )
+        return result
+
+    def align_selected_face_to_table(self, *, parts=None):
+        sel = self.viewport.selection
+        if not sel or sel[1] != "face":
+            raise WeldError("ERR_REFERENCE", "请先将顶部拾取模式切为「拾取面」，并在 3D 视图中单击一个平面")
+        pid, _, fid = sel
+        part = next((p for p in self.project.parts if p.id == pid), None)
+        if part is None:
+            raise WeldError("ERR_REFERENCE", "未找到选中面所属部件")
+        result = cell_layout.align_face_to_table(self.project, self.geometry, part, fid, parts=parts)
+        gap_note = (f"（该面距台面 +{result.bottom_gap_mm:.2f} mm，已按最低点贴台防穿透）"
+                    if result.bottom_gap_mm > .05 else "（该面与台面严丝合缝贴合）")
+        self._aligned(
+            f"选中面 F{fid} 贴台（消除倾角 {result.tilt_corrected_deg:.2f}° · 摆正 {result.yaw_corrected_deg:.2f}°）{gap_note}",
+            result,
+        )
+        return result
 
     def center_and_ground_parts(self, parts=None):
         result = center_and_ground_parts(self.project, self.geometry, parts)
@@ -818,7 +1244,7 @@ class MainWindow(QMainWindow):
         fixture IDs are replaced, which makes repeated toolbar/menu clicks
         idempotent and keeps project serialization backward compatible.
         """
-        if auto_ground:
+        if auto_ground and self.project.parts:
             lo, hi = visible_bounds(self.project.parts, self.geometry)
             if np.linalg.norm((lo+hi)[:2]/2) > 1000 or abs(lo[2]) > 500:
                 self.center_and_ground_parts()
@@ -832,6 +1258,12 @@ class MainWindow(QMainWindow):
         return self._show_workcell(result)
 
     def _show_workcell(self, result):
+        if result.get("gantry"):
+            track = result["track"]
+            self.station.axes[track.id] = tuple(a.home for a in track.axes)
+            # An old scene has no actor or home transform for the new slide.
+            self.station.view = None
+            self.correction = self.correction_weld_ids = None
         self.clear_pick()
         self.geometry_changed(reset=True)
         self.properties.show_object(self.selected)
@@ -839,6 +1271,8 @@ class MainWindow(QMainWindow):
         dims = result["table_dims_mm"]
         pedestal = result["pedestal"]
         detail = f"底座高度 {pedestal['height_mm']:.1f} mm" if pedestal else "未添加机器人底座"
+        if result.get("gantry"):
+            detail = f"倒挂龙门 · 行程 {result['gantry_stroke_mm']:g} mm · 净高 {result['gantry_height_mm']:g} mm"
         self.log(f"工作环境已搭建 · {result['table'].name} {dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm · "
                  f"统一地面 Z={result['floor_z']:.3f} mm · {detail}")
         return result
@@ -875,6 +1309,9 @@ class MainWindow(QMainWindow):
             self.draw()
 
     def _checked(self, item, column):
+        if item.model_ref and item.model_ref[0] == "weld":
+            self.set_weld_enabled(item.model_ref[1], item.checkState(0) == CHECKED)
+            return
         if item.model_ref and item.model_ref[0] == "part":
             p = item.model_ref[1]
             p.visible = item.checkState(0) == CHECKED
@@ -884,11 +1321,33 @@ class MainWindow(QMainWindow):
                 self.properties.show_object(self.selected)
             self.draw()
 
+    def _update_weld_items(self):
+        numbered = len({w.group for w in self.project.welds}) > 1
+        for index, w in enumerate(self.project.welds, 1):
+            it = self.weld_items[w.id]
+            r = self.reports.get(w.id)
+            color = ("#c72742" if r.conflicts else "#078558") if r else "#1e64b8"
+            info = self.classifications[w.id]
+            position = info.position_name+(" · 端面包角" if info.end_wrap else "")
+            title = (f"{index:02}  " if numbered else "")+f"{w.name} · {position} · {w.length:.1f} mm"
+            if not w.enabled:
+                color = "#8c98a6"
+                title += " (禁用)"
+            elif r:
+                title += " · "+r.status
+            it.setText(0, title)
+            it.setToolTip(0, title)
+            it.setIcon(0, icon("seam", color))
+            it.setCheckState(0, CHECKED if w.enabled else UNCHECKED)
+            it.setForeground(0, QColor(color))
+
     def refresh_tree(self):
         self.tree.blockSignals(True)
         self.tree.clear()
+        selected_item = None
 
         def node(parent, title, glyph, ref=None, color="#436381"):
+            nonlocal selected_item
             it = QTreeWidgetItem(parent, [title])
             it.setIcon(0, icon(glyph, color))
             it.model_ref = ref
@@ -898,6 +1357,7 @@ class MainWindow(QMainWindow):
                 font.setBold(True)
                 it.setFont(0, font)
             if ref and ref[0] == self.selected[0] and ref[1] is self.selected[1]:
+                selected_item = it
                 self.tree.setCurrentItem(it)
             return it
 
@@ -907,16 +1367,15 @@ class MainWindow(QMainWindow):
         for p in self.project.parts:
             it = node(parts, p.name, "cube", ("part", p))
             it.setCheckState(0, CHECKED if p.visible else UNCHECKED)
-        root = node(self.tree, f"焊缝   ·   {len(self.project.welds)}", "seam")
+        root = node(self.tree, f"焊缝   ·   {len(self.project.welds)}", "seam", ("welds_root", None))
+        self.classifications = classify_project_welds(self.project, self.geometry)
+        self.weld_items = {}
         groups = {}
         for w in self.project.welds:
             if w.group not in groups:
-                groups[w.group] = node(root, w.group, "open")
-            r = self.reports.get(w.id)
-            color = ("#c72742" if r.conflicts else "#078558") if r else "#1e64b8"
-            title = f"{w.name}   {r.status}" if r else f"{w.name}   ·   {w.length:.1f} mm"
-            it = node(groups[w.group], title, "seam", ("weld", w), color)
-            it.setForeground(0, QColor(color))
+                groups[w.group] = node(root, w.group, "open", ("weld_group", w.group))
+            self.weld_items[w.id] = node(groups[w.group], "", "seam", ("weld", w))
+        self._update_weld_items()
         if self.project.fixtures and not self.station.kin:
             fixtures = node(self.tree, f"工作环境与夹具   ·   {len(self.project.fixtures)}", "settings")
             for fixture in self.project.fixtures:
@@ -931,6 +1390,7 @@ class MainWindow(QMainWindow):
             program = self.station.program
             segments = program.segments if program else []
             root = node(self.tree, f"轨迹程序   ·   {len(segments)}", "path")
+            self.program_root = root
             names = {w.id: w.name for w in self.project.welds}
             for i, s in enumerate(segments):
                 prefix = f"道 {s.pass_index+1}   " if s.pass_index is not None else ""
@@ -945,9 +1405,13 @@ class MainWindow(QMainWindow):
         self.tree.expandAll()
         if self.station.kin:
             library.setExpanded(False)
+        if selected_item is not None:
+            selected_item.setSelected(True)
+            self.tree.setCurrentItem(selected_item)
+            self.tree.scrollToItem(selected_item, QAbstractItemView.PositionAtCenter)
         self.tree.blockSignals(False)
 
-    def invalidate(self):
+    def invalidate(self, *, refresh_tree=True):
         if not self.correction:
             self.operation_note.clear()
         self.station.clear()
@@ -956,7 +1420,8 @@ class MainWindow(QMainWindow):
         self.sample = None
         self.tabs.setCurrentIndex(0)
         self.summary.setText("待规划" if self.station.kin else "待检测")
-        self.refresh_tree()
+        if refresh_tree:
+            self.refresh_tree()
         self.stage(3 if self.project.welds else 2)
 
     def run_check(self):
@@ -965,13 +1430,17 @@ class MainWindow(QMainWindow):
         if not self.project.welds or not self.project.parts:
             self.log("请先添加工件与焊缝")
             return
+        enabled = [w for w in self.project.welds if w.enabled]
+        if not enabled:
+            self.log("请先启用至少一条焊缝")
+            return
         self.reports = check_project(self.display_project(), self.geometry)
         self.table.setRowCount(0)
         self.rows = []
         total = sum(len(r.samples) for r in self.reports.values())
         count = sum(len(r.conflicts) for r in self.reports.values())
         self.summary.setText(f"{len(self.reports)} 条焊缝     {total} 个姿态     {count} 处干涉")
-        for w in self.project.welds:
+        for w in enabled:
             report = self.reports[w.id]
             for s in report.conflicts or [None]:
                 row = self.table.rowCount()
@@ -988,8 +1457,8 @@ class MainWindow(QMainWindow):
                         item.setForeground(QColor("#c52440" if s else "#007b57"))
                     self.table.setItem(row, col, item)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        first = next((w for w in self.project.welds if self.reports[w.id].conflicts),
-                     self.active() or self.project.welds[0])
+        first = next((w for w in enabled if self.reports[w.id].conflicts),
+                     self.active() if self.active() in enabled else enabled[0])
         self.clear_pick()
         self.select("weld", first)
         self.stage(4)

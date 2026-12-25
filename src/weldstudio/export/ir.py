@@ -246,7 +246,7 @@ def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
         axes = {k: tuple(map(float, f.positioner_joints[k])) for k in external_units}
         world = _matrix(f.tcp_matrix)
         if (not np.allclose(world, _matrix(sample.matrix), atol=1e-6, rtol=0)
-                or not np.allclose(world, world_tcp(solved.kin, q, base, tcp), atol=1e-6, rtol=0)):
+                or not np.allclose(world, world_tcp(solved.kin, q, solved.base_at(axes), tcp), atol=1e-6, rtol=0)):
             _unsafe(f"TCP 与检测记录或 FK 不一致 P[{i}]")
         local = user_world @ world
         xyz, wpr = matrix_to_xyz_wpr(local)

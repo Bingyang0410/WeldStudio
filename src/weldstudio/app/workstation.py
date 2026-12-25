@@ -7,10 +7,12 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
 
 from weldstudio.core.models import PE_COLLISION, PE_JOINT_LIMIT, WeldError, uid
+from weldstudio.core.project_io import validate_project
 from weldstudio.robot import load_robot
+from weldstudio.trajectory.diagnostics import diagnose_plan, fully_clear
 from weldstudio.trajectory.program import home_axes, make_program
 from .robot_view import RobotView
-from .scan_worker import AngleScan, ScanJobs
+from .scan_worker import AngleScan, HealScan, ScanJobs
 from .timeline import PHASE
 
 
@@ -31,6 +33,7 @@ class Workstation(QObject):
         self.w = window
         self.jobs = ScanJobs(self)
         self.jobs.progress.connect(self.progress)
+        self.jobs.heal_progress.connect(self.heal_progress)
         self.jobs.finished.connect(self.finished)
         self.panel = window.timeline_panel
         self.timeline = self.panel.timeline
@@ -41,6 +44,8 @@ class Workstation(QObject):
         self.timer.timeout.connect(lambda: window.guard(self.start))
         self.kin = self.view = self.solved = None
         self.busy = False
+        self.healing = False
+        self.diagnosis = self.last_heal = None
         self.rows = []
         self.last_optimization = None
 
@@ -54,6 +59,7 @@ class Workstation(QObject):
         self.last_optimization = None
         self.axes, self.limits = home_axes(self.w.project), {}
         self.panel.setVisible(bool(kin))
+        self.w.diagnostic_bar.setVisible(bool(kin))
         for step in self.w.steps:
             step.setVisible(not kin)
         self.w.actions_by_key["add_arm"].setEnabled(not kin)
@@ -63,10 +69,11 @@ class Workstation(QObject):
         self.w.actions_by_key["create"].setEnabled(not kin)
         self.w.pick_mode.setVisible(not kin)
         self.w.create_button.setVisible(not kin)
+        self.w.align_face_button.setVisible(not kin)
         self.w.tabs.setTabText(1, "整机诊断" if kin else "碰撞诊断")
         self.w.gap.setVisible(not kin)
         self.w.gap_label.setVisible(not kin)
-        self.w.resizeDocks([self.w.bottom], [280 if kin else 212], Qt.Vertical)
+        self.w.resizeDocks([self.w.bottom], [360 if kin else 212], Qt.Vertical)
         table = self.w.table
         table.setRowCount(0)
         table.setColumnCount(6)
@@ -94,6 +101,9 @@ class Workstation(QObject):
         self.timer.stop()
         self.jobs.invalidate()
         self.busy = False
+        self.healing = False
+        self.diagnosis = self.last_heal = None
+        self.w.diagnostic_bar.reset()
         self.w.actions_by_key["cancel_scan"].setEnabled(False)
         self.solved = None
         self.rows.clear()
@@ -207,12 +217,66 @@ class Workstation(QObject):
         self.limits[joint.name] = (value, joint.upper)
         self.edited()
 
+    def target_weld(self):
+        active = self.w.active()
+        ids = self.diagnosis.affected_weld_ids if self.diagnosis else ()
+        if active and (not ids or active.id in ids):
+            return active
+        return next((w for w in self.w.project.welds if w.id in ids), None)
+
+    def target_part(self):
+        weld = self.target_weld()
+        if weld and (weld.part_id or weld.part_ids):
+            uid = weld.part_id or weld.part_ids[0]
+            return next((p for p in self.w.project.parts if p.id == uid), None)
+        if self.w.selected[0] == "part":
+            return self.w.selected[1]
+        if len(self.w.project.parts) == 1:
+            return self.w.project.parts[0]
+
+    def _enabled_program(self):
+        program = self.program
+        disabled = {w.id for w in self.w.project.welds if not w.enabled}
+        if program and not any(s.weld_id in disabled for s in program.segments):
+            return program
+
+    def start_heal(self):
+        if self.busy or not self.kin:
+            raise WeldError("ERR_PROGRAM", "请等待扫描完成并确认当前工作站")
+        if self.w.hecz_preview.part:
+            self.w.select("cell", None)
+        # A failed attempt must not even install a generated program.
+        program = self._enabled_program() or make_program(self.w.project, self.kin.model, self.w.project.welds)
+        self.timer.stop()
+        self.timeline.pause()
+        self.last_heal = None
+        self.busy = self.healing = True
+        self.w.tabs.setCurrentIndex(1)
+        self.w.actions_by_key["cancel_scan"].setEnabled(True)
+        self.w.summary.setStyleSheet("")
+        version = self.jobs.start(self.w.project, program, self.axes, self.limits, heal=True,
+                                  correction=self.w.correction, targets=self.w.correction_weld_ids)
+        self.w.log("启动自动自愈 · 副本试算，只有全轨迹复验 CLEAR 才会应用")
+        self.heal_progress(version, "载入工作站副本", 0, 3)
+        return version
+
+    @Slot(int, str, int, int)
+    def heal_progress(self, version, label, step, total):
+        if version != self.jobs.current_version or not self.healing or self.jobs.cancelling:
+            return
+        stage = f"自愈 {step}/{total}" if step else "自愈预检"
+        self.w.summary.setText(stage+" · "+label)
+        self.w.statusBar().showMessage(stage+" · "+label)
+        self.w.diagnostic_bar.message(stage, label, "正在工程副本上试算。可随时取消扫描，原工程保持不变。")
+
     def start(self, *, optimize_id=None):
         if not self.kin:
             return
         if self.w.hecz_preview.part:
             self.w.select("cell", None)
-        if not self.program:
+        if optimize_id and not any(w.id == optimize_id and w.enabled for w in self.w.project.welds):
+            raise WeldError("ERR_PROGRAM", "请先启用所选焊缝")
+        if not self._enabled_program():
             self.generate()
         self.pending_program = deepcopy(self.program)
         self.prior_conflicts = len(self.solved.report.conflicts) if self.solved else None
@@ -220,6 +284,12 @@ class Workstation(QObject):
         self.busy = True
         self.w.actions_by_key["cancel_scan"].setEnabled(True)
         self.w.summary.setText("整机扫描中…")
+        for pos in self.w.project.positioners:
+            if pos.carries_robot == self.kin.model.id and pos.kind == "linear_track":
+                value = self.axes[pos.id]
+                mode = ("按焊缝自动分区" if value == tuple(a.home for a in pos.axes)
+                        else f"固定站位 {value[0]:.1f} mm")
+                self.w.log("倒挂龙门 · "+mode)
         version = self.jobs.start(self.w.project, self.program, self.axes, self.limits,
                                   correction=self.w.correction, targets=self.w.correction_weld_ids,
                                   optimize_id=optimize_id)
@@ -233,6 +303,8 @@ class Workstation(QObject):
         if self.busy:
             self.jobs.cancel()
             self.w.summary.setText("正在取消…")
+            if self.healing:
+                self.w.diagnostic_bar.message("取消中", "正在停止自愈", "保留当前工程与原始诊断。")
 
     @Slot(int, int, int)
     def progress(self, version, current, total):
@@ -245,6 +317,10 @@ class Workstation(QObject):
             return
         self.busy = False
         self.w.actions_by_key["cancel_scan"].setEnabled(False)
+        if self.healing:
+            self.healing = False
+            self.finish_heal(result)
+            return
         if isinstance(result, Exception):
             self.w.summary.setText("规划失败")
             self.w.log(str(result))
@@ -301,8 +377,81 @@ class Workstation(QObject):
             self.w.refresh_tree()
         if self.w.hecz_preview.part:
             self.w.select("cell", None)
+        self.show_result(result)
+
+    def _keep_original(self, label, reason):
+        self.w.summary.setText(label+" · 保留原工程")
+        self.w.diagnostic_bar.message(label, reason, "检查上述原因，手动调整后按 F8 重新规划。", "warning",
+                                      actions=self.w.diagnostic_bar.available(self.diagnosis))
+        self.w.log(reason)
+
+    def finish_heal(self, scan):
+        if isinstance(scan, Exception):
+            self._keep_original("自愈失败", str(scan))
+            return
+        if not isinstance(scan, HealScan):
+            self._keep_original("未采纳", "未收到完整自愈结果")
+            return
+        result = scan.result
+        for step in result.attempts:
+            self.w.log(f"自愈 {step.step} · {step.summary_zh} · 干涉站 {step.before_conflicts} → "
+                       f"{step.after_conflicts} · 异常站 {step.before_issues} → {step.after_issues} · "
+                       f"{step.status} · {step.elapsed_s:.2f} s")
+        if self.jobs.cancelling or result.cancelled:
+            self._keep_original("已取消", "已取消自愈，未应用试算结果。")
+            return
+        current = (self.w.project, self.axes, self.limits, self.w.correction, self.w.correction_weld_ids)
+        if scan.source != current:
+            self.clear()
+            self._keep_original("已丢弃", "工程、外轴、限位或纠偏已变化，请重新扫描。")
+            return
+        self.last_heal = result
+        if not result.healed:
+            if result.solved and self.program == result.solved.program:
+                self.show_result(result.solved)
+            self._keep_original("自愈未通过", result.summary_zh)
+            return
+        candidate, solved = result.candidate_project, result.solved
+        if (not candidate or not fully_clear(solved) or solved.program not in candidate.programs
+                or not solved.matches_source(candidate, candidate.robots[0])
+                or solved.correction != self.w.correction or solved.correction_weld_ids != self.w.correction_weld_ids):
+            self._keep_original("未采纳", "候选工程与完整复核结果不一致。")
+            return
+        if candidate != self.w.project:
+            try:
+                validate_project(candidate)
+            except WeldError as exc:
+                self._keep_original("未采纳", str(exc))
+                return
+            # Geometry and the robot chain are unchanged. Keep session-only limits,
+            # axis targets, correction and path while installing the verified poses.
+            target = self.target_weld()
+            first_id = next(s.weld_id for s in solved.program.segments if s.phase == "weld")
+            selected = next(w for w in candidate.welds if w.id == (target.id if target else first_id))
+            self.clear()
+            self.w.clear_pick()
+            self.w.project = candidate
+            self.kin = replace(self.kin, model=candidate.robots[0])
+            self.last_optimization = None
+            if self.w.correction is None:
+                self.w.operation_note.clear()
+            self.w.reports.clear()
+            self.rebuild()
+            self.w.modified(True)
+            self.w.select("weld", selected, reset=True)
+        if solved.carrier and any(a.action == "gantry_stationing" for a in result.attempts):
+            uid = solved.carrier.pos.id
+            self.axes[uid] = home_axes(self.w.project)[uid]
+            self.w.properties.show_object(self.w.selected)
+        self.last_heal = result
+        self.show_result(solved, healed=result.changed)
+        self.w.log(result.summary_zh)
+
+    def show_result(self, result, *, healed=False):
         self.solved = result
         report = result.report
+        self.diagnosis = diagnose_plan(self.w.project, result, self.kin, self.w.geometry)
+        self.w.diagnostic_bar.present(self.diagnosis, healed=healed)
         self.fill_table()
         if not result.cancelled:
             self.view.set_path(result)
@@ -313,7 +462,7 @@ class Workstation(QObject):
                                next(f for f in result.frames if f.phase == "weld"))
                 self.timeline.seek(inspect.t_s)
         count = len(report.conflicts)
-        state = "已取消 · PE_NOT_CHECKED" if result.cancelled else report.status
+        state = "已取消 · PE_NOT_CHECKED" if result.cancelled else self.diagnosis.status
         msg = f"{state}    /    {len(result.frames)} 站    ·    {count} 个干涉站    ·    {len(self.rows)} 条记录"
         self.w.summary.setText(msg)
         self.w.tabs.setCurrentIndex(1)
@@ -341,6 +490,9 @@ class Workstation(QObject):
                 angles = "    ".join(f"{v:+.1f}" for v in f.joints_deg or ()) or "—"
                 values = [code, f"{f.segment_index+1:02}   {PHASE[f.phase]}", f"#{index:03}",
                           f"{f.t_s:.2f} s", angles, describe(event) if event else "该段已检采样站均通过"]
+                if self.solved.carrier and self.solved.carrier.pos.kind == "linear_track":
+                    x = f.positioner_joints[self.solved.carrier.pos.id][0]
+                    values[-1] = f"龙门 {x:+.2f} mm    ·    {values[-1]}"
                 for col, text in enumerate(values):
                     item = QTableWidgetItem("  "+text)
                     item.setToolTip(str(event.detail) if event and col == 5 else text)
@@ -355,17 +507,30 @@ class Workstation(QObject):
             table.setUpdatesEnabled(True)
 
     def locate(self, row):
+        if not self.solved or not 0 <= row < len(self.rows):
+            return
         if self.w.hecz_preview.part:
             self.w.select("cell", None)
+        index = self.rows[row]
+        frame = self.solved.frames[index]
+        if frame.weld_id:
+            weld = next((w for w in self.w.project.welds if w.id == frame.weld_id), None)
+            if weld is not None and self.w.active() is not weld:
+                self.w.select("weld", weld)
         if self.timeline.solved is not None:
             self.timeline.pause()
-            self.timeline.seek(self.solved.frames[self.rows[row]].t_s)
+            self.timeline.seek(frame.t_s)
+        if self.diagnosis and not self.healing:
+            issue = self.diagnosis.issues[row] if self.diagnosis.issues else None
+            self.w.diagnostic_bar.present(self.diagnosis, station=index, issue=issue)
 
     def pose(self, frame):
         if self.view and not self.panel.preview:
             self.view.pose(frame)
 
     def draw(self, reset=False):
+        active = self.w.active()
+        self.view.set_active_weld(active.id if active else None)
         if self.timeline.frame:
             self.pose(self.timeline.frame)
         else:

@@ -60,6 +60,7 @@ class Geometry:
     kinematics: HeczKinematics | None = None
     repaired_solids: int = 0
     inverted_solids: int = 0
+    repair: object = None
 
     def world_mesh(self, part):
         check_matrix(part.matrix)
@@ -79,8 +80,8 @@ def _volume(solid):
     return props.Mass()
 
 
-def _sew(items, *, cut=True):
-    sewing = BRepBuilderAPI_Sewing(.01, True, True, cut, False)
+def _sew(items, *, cut=True, gap_mm=.01):
+    sewing = BRepBuilderAPI_Sewing(gap_mm, True, True, cut, False)
     for item in items:
         sewing.Add(item)
     sewing.Perform()
@@ -198,20 +199,30 @@ def _mesh_params(face_count, tolerance=None):
     return .15, .25, 65
 
 
-def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, source_format="STEP"):
-    shape, repaired, inverted = _normalize(shape)
+def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, source_format="STEP",
+               gap_mm=None, progress=None):
+    result = None
+    if gap_mm is None:
+        shape, repaired, inverted = _normalize(shape)
+    else:
+        from .repair import repair_shape
+        result = repair_shape(shape, gap_mm=gap_mm, progress=progress, tolerance=tolerance, angular=angular)
+        shape, repaired, inverted = result.shape, result.restored, result.inverted
+        if progress:
+            progress("建立曲面、边与显示网格索引")
     face_map = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_FACE, face_map)
     tol, def_ang, def_samples = _mesh_params(face_map.Extent(), tolerance)
     ang = def_ang if angular is None else angular
     samples = def_samples if curve_samples is None else curve_samples
-    mesher = BRepMesh_IncrementalMesh(shape, tol, False, ang, True)
-    if not mesher.IsDone():
+    if result is None and not BRepMesh_IncrementalMesh(shape, tol, False, ang, True).IsDone():
         raise WeldError("ERR_CAD", f"{source_format} 三角化失败")
     index = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_EDGE, index)
     edges, faces = {}, {}
     for i in range(1, index.Extent()+1):
+        if progress and i % 10000 == 0:
+            progress(f"建立边索引 {i}/{index.Extent()}")
         edge = TopoDS.Edge_s(index.FindKey(i))
         if BRep_Tool.Degenerated_s(edge):
             continue
@@ -224,6 +235,8 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, sourc
     ids, vert_blocks, cell_blocks = [], [], []
     vert_offset, skipped = 0, 0
     for i, item in enumerate(_children(shape, TopAbs_FACE), 1):
+        if progress and i % 3000 == 0:
+            progress(f"建立面索引 {i}/{face_map.Extent()}")
         face = TopoDS.Face_s(item)
         surface = BRepAdaptor_Surface(face)
         loc = TopLoc_Location()
@@ -254,10 +267,10 @@ def tessellate(shape, tolerance=None, *, angular=None, curve_samples=None, sourc
         mesh.merge_vertices()
     solids = [TopoDS.Solid_s(s) for s in _children(shape, TopAbs_SOLID)]
     return Geometry(mesh, np.array(ids), edges, faces, solids, shape, skipped_faces=skipped,
-                    repaired_solids=repaired, inverted_solids=inverted)
+                    repaired_solids=repaired, inverted_solids=inverted, repair=result)
 
 
-def read_geometry(part):
+def read_geometry(part, *, gap_mm=.01, progress=None):
     try:
         if part.format in ("hecz", "hemz"):
             mesh, info = read_component(part.data)
@@ -274,7 +287,13 @@ def read_geometry(part):
             return Geometry(mesh, np.arange(1, len(mesh.faces)+1), edges)
         if part.format in ("step", "stp"):
             reader, kind = STEPControl_Reader(), "STEP"
-            if reader.ReadStream("source.step", BytesIO(part.data)) != IFSelect_RetDone or not reader.TransferRoots():
+            if progress:
+                progress(f"读取 {part.name} · {len(part.data)/1e6:.1f} MB")
+            if reader.ReadStream("source.step", BytesIO(part.data)) != IFSelect_RetDone:
+                raise ValueError("STEP 读取失败")
+            if progress:
+                progress("转换 STEP 根节点")
+            if not reader.TransferRoots():
                 raise ValueError("STEP 读取失败")
         elif part.format in ("igs", "iges"):
             reader, kind = IGESControl_Reader(), "IGES"
@@ -285,7 +304,7 @@ def read_geometry(part):
                     raise ValueError("IGES 读取失败")
         else:
             raise ValueError("仅支持 STEP / STP / IGES / IGS / STL / HECZ / HEMZ")
-        geometry = tessellate(reader.OneShape(), source_format=kind)
+        geometry = tessellate(reader.OneShape(), source_format=kind, gap_mm=gap_mm, progress=progress)
         if not np.isfinite(geometry.mesh.vertices).all():
             raise ValueError(f"{kind} 顶点含非有限数值")
         return geometry
@@ -295,13 +314,13 @@ def read_geometry(part):
         raise WeldError("ERR_CAD", f"{part.name} · {exc}") from exc
 
 
-def import_part(filename):
+def import_part(filename, *, gap_mm=.01, progress=None):
     path = Path(filename)
     fmt = path.suffix.lower().lstrip(".")
     with path.open("rb") as source:
         data = source.read(MAX_COMPONENT_BYTES+1) if fmt in ("hecz", "hemz") else source.read()
     part = Workpiece(path.name, fmt, data)
-    return part, read_geometry(part)
+    return part, read_geometry(part, gap_mm=gap_mm, progress=progress)
 
 
 def import_assembly(filename):

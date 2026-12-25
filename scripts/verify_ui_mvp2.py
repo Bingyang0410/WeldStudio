@@ -39,7 +39,7 @@ def capture():
         print(name, image.width(), image.height())
 
     try:
-        win.actions_by_key["demo_robot"].trigger()
+        win.demo_robot()
         assert station.kin and len(station.program.segments) == 5
         save("01_mvp2_robot_cell_assembly.png")
         win.actions_by_key["generate"].trigger()

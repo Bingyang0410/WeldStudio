@@ -36,7 +36,8 @@ def evaluate_timeline(solved: SolvedTrajectory, t_s: float) -> PlaybackFrame:
         # Only the target is known. A viewer must not display an invented robot pose.
         tcp, status = b.tcp_matrix, "NOT_CHECKED"
     else:
-        links = {k: solved.base @ v for k, v in link_transforms(solved.kin, q).items()}
+        base = solved.base_at(axes)
+        links = {k: base @ v for k, v in link_transforms(solved.kin, q).items()}
         tcp = links["tool_flange"] @ solved.flange_tcp
     return PlaybackFrame(t, b.segment_index, b.phase, b.weld_id, q, axes, tcp,
                          events, status, i, links)

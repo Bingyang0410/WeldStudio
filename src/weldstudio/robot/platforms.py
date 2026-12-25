@@ -10,7 +10,10 @@ from weldstudio.core.models import Fixture, WeldError
 ENV_TABLE = "env_welding_table"
 ENV_RISERS = "env_riser_blocks"
 ENV_PEDESTAL = "env_robot_pedestal"
-ENV_IDS = {ENV_TABLE, ENV_RISERS, ENV_PEDESTAL}
+ENV_GANTRY = "env_gantry_frame"
+GANTRY_TRACK = "gantry_track"
+SADDLE_HEIGHT = 140.
+ENV_IDS = {ENV_TABLE, ENV_RISERS, ENV_PEDESTAL, ENV_GANTRY}
 ENV_PATH_PREFIX = "assets/fixtures/env_"
 
 
@@ -33,8 +36,12 @@ PLATFORM_PRESETS = (
     PlatformPreset("riser_blocks", "平行工件垫块 / 支撑条", "支撑", "成对，高 60 mm", "按工件宽度调整间距，台面随之下移 60 mm。"),
     PlatformPreset("robot_pedestal", "机器人落地钢制立柱底座", "底座", "按基座标高定高",
                    "底板、加筋立柱及安装法兰。净高不足时使用低矮钢板，最薄 60 mm。"),
+    PlatformPreset("gantry_frame", "悬臂龙门倒挂工作站", "龙门", "按工件与导轨行程定跨距",
+                   "落地双柱、加筋箱形横梁、直线导轨和倒挂六轴滑鞍。"),
 )
 _PRESETS = {p.id: p for p in PLATFORM_PRESETS}
+_PRESETS["table_custom"] = PlatformPreset("table_custom", "自定义焊接工作台", "工作台", "自定义尺寸", "")
+TABLE_LIMITS = ((500., 10000.), (500., 10000.), (300., 2000.))
 _FIXED = {"table_compact": (900., 700., 750.), "table_standard": (1500., 1200., 750.),
           "table_heavy": (2400., 1600., 650.)}
 
@@ -96,6 +103,31 @@ def _pedestal(height, flange=320.):
     return _compound(parts)
 
 
+def gantry_frame(half_span, height, stroke):
+    """Floor datum at z=0. The two runners contact the top of the moving saddle."""
+    if height < 700 or half_span < stroke/2+600:
+        raise WeldError("ERR_GEOMETRY", "龙门高度或端部安全空间不足")
+    beam = height+42
+    parts = [_box((2*half_span+220, 400, 260), (0, 0, beam+130))]
+    for side in (-1, 1):
+        x = side*half_span
+        parts.extend([_box((420, 640, 42), (x, 0, 21)),
+                      _box((216, 300, beam-42), (x, 0, (beam+42)/2)),
+                      _box((2*half_span-216, 62, 42), (0, side*138, height+21)),
+                      _box((54, 220, 100), (side*(stroke/2+410), 0, beam-50))])
+        corners = [(x-side*108, beam), (x-side*108, beam-320), (x-side*388, beam)]
+        parts.append(trimesh.convex.convex_hull(np.array(
+            [(a, y, z) for y in (-42., 42.) for a, z in corners])))
+    return _compound(parts)
+
+
+def gantry_saddle():
+    # Local +Z is the rail direction, local -X is world up.
+    return _compound([_box((40, 610, 650), (-20, 0, 0)),
+                      _box((70, 390, 490), (-75, 0, 0)),
+                      _box((30, 460, 560), (15-SADDLE_HEIGHT, 0, 0))])
+
+
 def visible_bounds(parts, geometries):
     boxes = []
     for part in parts:
@@ -111,11 +143,19 @@ def visible_bounds(parts, geometries):
     return np.min(boxes, axis=0), np.max(boxes, axis=0)
 
 
-def _dimensions(preset_id, extent):
+def table_dimensions(preset_id, extent=(0., 0.), custom_table_mm=None):
+    if preset_id in ("custom", "table_custom"):
+        try:
+            dims = tuple(map(float, custom_table_mm))
+        except (TypeError, ValueError, OverflowError):
+            dims = ()
+        if len(dims) != 3 or any(not lo <= d <= hi for d, (lo, hi) in zip(dims, TABLE_LIMITS)):
+            raise WeldError("ERR_GEOMETRY", "自定义台面长宽须在 500–10000 mm，高在 300–2000 mm")
+        return dims
     if preset_id in _FIXED:
         return _FIXED[preset_id]
     if preset_id in ("adaptive", "table_adaptive"):
-        width, depth = np.maximum([900., 700.], np.ceil(extent[:2]+500))
+        width, depth = np.maximum([900., 700.], np.ceil(np.asarray(extent[:2])+500))
         return float(width), float(depth), 650. if max(width, depth) > 2200 else 750.
     raise WeldError("ERR_REFERENCE", f"未知工作台预设 {preset_id}")
 
@@ -124,16 +164,18 @@ def mesh_for_preset(preset_id, *, geometries=None, parts=None, pedestal_height=N
     """Build library preview geometry, using representative dimensions without a project."""
     if preset_id == "riser_blocks":
         return _risers()
+    if preset_id == "gantry_frame":
+        return gantry_frame(2400., 2100., 3000.)
     if preset_id == "robot_pedestal":
         return _pedestal(500. if pedestal_height is None else float(pedestal_height))
     extent = np.array([700., 300.])
     if parts is not None:
         lo, hi = visible_bounds(parts, geometries or {})
         extent = hi-lo
-    return _table(*_dimensions(preset_id, extent))
+    return _table(*table_dimensions(preset_id, extent))
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=8)
 def render_preset_thumbnail(preset_id):
     """Render the actual mesh with depth testing. Cache PNG bytes, never a live VTK context."""
     import pyvista as pv
@@ -175,8 +217,8 @@ def _base_datum(project, kin):
     if not meshes:
         return base[:3, 3], 320.
     vertices = np.vstack([m.vertices for m in meshes]) @ base[:3, :3].T
-    z = float(vertices[:, 2].min())
-    rim = vertices[vertices[:, 2] <= z+1.]
+    z = float(vertices[:, 2].max() if base[2, 2] < 0 else vertices[:, 2].min())
+    rim = vertices[abs(vertices[:, 2]-z) <= 1.]
     flange = max(240., 2*np.ceil(abs(rim[:, :2]).max()+12))
     return base[:3, 3]+[0, 0, z], float(flange)
 
@@ -216,15 +258,26 @@ def cleanup_env_assets(project):
 
 
 def build_stable_workcell(project, geometries, *, kin=None, table_preset="adaptive",
-                          add_pedestal=True, add_risers=False):
+                          add_pedestal=True, add_risers=False, custom_table_mm=None, anchor=None):
+    track = next((p for p in project.positioners if p.id == GANTRY_TRACK and p.carries_robot), None)
+    if track:
+        from .layout import bearing_surface, place_gantry_inverted_workcell
+        surface = bearing_surface(project)
+        pose = np.reshape(track.placement, (4, 4))
+        lateral = pose[:2, 1] @ (pose[:2, 3]-surface.center_xy)
+        return place_gantry_inverted_workcell(
+            project, geometries, kin, table_preset=table_preset, custom_table_mm=custom_table_mm,
+            add_risers=add_risers, gantry_stroke_mm=float(np.ptp(track.axes[0].limit)),
+            gantry_lateral_mm=lateral, gantry_height_mm=pose[2, 3]-surface.top_z+SADDLE_HEIGHT,
+            anchor=anchor if anchor is not None else (*surface.center_xy, surface.top_z))
     parts = [p for p in project.parts if p.visible]
-    lo, hi = visible_bounds(parts, geometries)
+    lo, hi = visible_bounds(parts, geometries) if project.parts else (np.zeros(3), np.zeros(3))
     extent = hi-lo
-    cx, cy = (lo+hi)[:2]/2
-    if table_preset == "adaptive":
-        table_preset = "table_adaptive"
-    width, depth, height = _dimensions(table_preset, extent)
-    top_z = float(lo[2])-(60. if add_risers else 0.)
+    cx, cy, bearing = (*((lo+hi)[:2]/2), lo[2]) if anchor is None else anchor
+    if table_preset in ("adaptive", "custom"):
+        table_preset = "table_"+table_preset
+    width, depth, height = table_dimensions(table_preset, extent, custom_table_mm)
+    top_z = float(bearing)-(60. if add_risers else 0.)
     floor = top_z-height
     pedestal = None
     items = []
@@ -232,12 +285,16 @@ def build_stable_workcell(project, geometries, *, kin=None, table_preset="adapti
         xyz, flange = _base_datum(project, kin)
         floor = min(floor, float(xyz[2])-60.)
         height = top_z-floor
-        pedestal = dict(height_mm=float(xyz[2])-floor, robot_bottom_z=float(xyz[2]), floor_z=floor)
+        pedestal = dict(height_mm=float(xyz[2])-floor, robot_bottom_z=float(xyz[2]), floor_z=floor,
+                        foot_width_mm=flange+70)
         items.append(_fixture(ENV_PEDESTAL, "robot_pedestal", _pedestal(pedestal["height_mm"], flange), xyz))
-    held = tuple(p.id for p in parts)
+    held = tuple(p.id for p in parts) if abs(lo[2]-bearing) <= 1e-6 else ()
+    pad_dims = None
     if add_risers:
-        pads = _risers(min(width-60, max(100., extent[0]+40)), max(1., min(depth-40, extent[1])))
-        items.append(_fixture(ENV_RISERS, "riser_blocks", pads, (cx, cy, lo[2]), held))
+        length, span = (max(100., extent[0]+40), max(1., extent[1])) if parts else (500., 140.)
+        pad_dims = (min(width-60, length), min(depth-40, span))
+        pads = _risers(*pad_dims)
+        items.append(_fixture(ENV_RISERS, "riser_blocks", pads, (cx, cy, bearing), held))
     items.append(_fixture(ENV_TABLE, table_preset, _table(width, depth, height),
                           (cx, cy, top_z), () if add_risers else held))
     # Finish all mesh generation before publishing any changes to the project.
@@ -253,19 +310,29 @@ def build_stable_workcell(project, geometries, *, kin=None, table_preset="adapti
     project.assets.update(assets)
     cleanup_env_assets(project)
     return dict(table=fixtures[ENV_TABLE], risers=fixtures.get(ENV_RISERS), pedestal_fixture=fixtures.get(ENV_PEDESTAL),
-                table_dims_mm=(width, depth, height), floor_z=floor, top_z=top_z, pedestal=pedestal)
+                table_dims_mm=(width, depth, height), riser_dims_mm=pad_dims,
+                floor_z=floor, top_z=top_z, pedestal=pedestal)
 
 
 def mount_platform_preset(project, geometries, preset_id, *, kin=None):
     if preset_id not in _PRESETS:
         raise WeldError("ERR_REFERENCE", f"未知平台预设 {preset_id}")
+    if preset_id == "gantry_frame":
+        from .layout import place_gantry_inverted_workcell
+        return place_gantry_inverted_workcell(project, geometries, kin)
     if preset_id == "robot_pedestal" and not project.robots:
         raise WeldError("ERR_REFERENCE", "请先装配工作站机器人")
     existing = {f.id: f for f in project.fixtures}
+    if preset_id == "robot_pedestal" and ENV_GANTRY in existing:
+        raise WeldError("ERR_REFERENCE", "请用工作站向导切换到地面立柱构型")
     table = "table_adaptive"
     if ENV_TABLE in existing:
         path = existing[ENV_TABLE].envelope.get("path")
         table = next((p for p in _PRESETS if p.startswith("table_") and path == f"{ENV_PATH_PREFIX}{p}.stl"), table)
-    return build_stable_workcell(project, geometries, kin=kin,
-                                 table_preset=preset_id if preset_id.startswith("table_") else table,
+    preset = preset_id if preset_id.startswith("table_") else table
+    dims = None
+    if preset == "table_custom" and ENV_TABLE in existing:
+        from weldstudio.collision.scene import _fixture_mesh
+        dims = _fixture_mesh(existing[ENV_TABLE], project.assets).extents
+    return build_stable_workcell(project, geometries, kin=kin, table_preset=preset, custom_table_mm=dims,
                                  add_risers=preset_id == "riser_blocks" or ENV_RISERS in existing)

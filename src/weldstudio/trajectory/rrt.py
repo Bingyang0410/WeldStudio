@@ -54,7 +54,7 @@ def _invalid(scene, limits, q, axes, allowed_pairs):
 
 def check_joint_edge(scene, q_a, q_b, axes_a, axes_b, *, max_step_deg=5., joint_limits=None,
                      allowed_pairs=None, cancel_check=None) -> bool:
-    """Test both endpoints, every command and intermediate samples at <= 0.5 deg/mm."""
+    """Check all commands and subdivisions at <=0.5° or <=5 mm for carrier slides."""
     if not isfinite(max_step_deg) or max_step_deg <= 0:
         raise WeldError("ERR_PROGRAM", "转场采样步长必须为正")
     a, b = (tuple(joint_vector(scene.kin, q)) for q in (q_a, q_b))
@@ -66,8 +66,9 @@ def check_joint_edge(scene, q_a, q_b, axes_a, axes_b, *, max_step_deg=5., joint_
     # Subdivide *each* command interval so both the original grid and a denser
     # check are retained. A different uniform grid alone can skip a command.
     previous, external = a, x
-    for q, axes, _ in motion(a, b, x, y, max_step_deg, 1.):
-        for point, pose, _ in motion(previous, q, external, axes, EDGE_CHECK_STEP, 1.):
+    for q, axes, _ in motion(a, b, x, y, max_step_deg, 1., linear_axes=scene.linear_axes):
+        for point, pose, _ in motion(previous, q, external, axes, EDGE_CHECK_STEP, 1.,
+                                     linear_axes=scene.linear_axes):
             if (cancel_check and cancel_check()) or _invalid(scene, limits, point, pose, pairs):
                 return False
         previous, external = q, axes
@@ -172,7 +173,8 @@ def plan_rrt_connect(scene, q_start, q_goal, axes_start, axes_goal, *, max_step_
     pairs = None if allowed_pairs is None else tuple(allowed_pairs)
     qs, qg = (joint_vector(scene.kin, q) for q in (q_start, q_goal))
     xs, xg = _axes(scene, axes_start), _axes(scene, axes_goal)
-    travel = max((abs(a-b) for k in xs for a, b in zip(xs[k], xg[k])), default=0.)
+    travel = max((abs(a-b)/(10. if (k, i) in scene.linear_axes else 1.)
+                  for k in xs for i, (a, b) in enumerate(zip(xs[k], xg[k]))), default=0.)
     start, goal = np.r_[qs, 0.], np.r_[qg, travel]
     rng = np.random.default_rng(seed)
     iteration = 0
@@ -246,7 +248,8 @@ def plan_rrt_connect(scene, q_start, q_goal, axes_start, axes_goal, *, max_step_
         waypoints, axes = unpack(simple)
         dense, dense_axes = [waypoints[0]], [axes[0]]
         for i in range(1, len(simple)):
-            for q, x, _ in motion(waypoints[i-1], waypoints[i], axes[i-1], axes[i], max_step_deg, 1.):
+            for q, x, _ in motion(waypoints[i-1], waypoints[i], axes[i-1], axes[i], max_step_deg, 1.,
+                                  linear_axes=scene.linear_axes):
                 poll()
                 dense.append(q)
                 dense_axes.append(x)

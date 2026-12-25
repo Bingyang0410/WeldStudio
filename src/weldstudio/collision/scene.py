@@ -18,7 +18,8 @@ from weldstudio.core.schema import check_matrix
 from weldstudio.robot.kinematics import (
     ORIENTATION_RAD, POSITION_MM, link_transforms, residuals, solve_ik,
 )
-from weldstudio.robot.platforms import ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, is_platform
+from weldstudio.robot.platforms import (ENV_GANTRY, ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, GANTRY_TRACK,
+                                        gantry_saddle, is_platform)
 from weldstudio.robot.limits import check_jump, check_limits, check_singularity, check_wrap
 from . import torch
 from .checker import Obstacle, _REFERENCE
@@ -51,9 +52,11 @@ def _fixture_mesh(fixture, assets):
     raise WeldError("ERR_SCHEMA", f"未知夹具包络 {fixture.name}")
 
 
-def _platform(kind):
+def _platform(kind, carrier=False):
     # Default local envelope, with mounting surface at z=0. Override for real fixtures.
     if kind == "linear_track":
+        if carrier:
+            return gantry_saddle()
         return trimesh.creation.box([160, 90, 20]).apply_translation([0, 0, -10])
     return trimesh.creation.cylinder(radius=85, height=20, sections=32).apply_translation([0, 0, -10])
 
@@ -74,14 +77,49 @@ def _positioner_pose(pos, parent, values):
     return frame
 
 
+@dataclass(frozen=True)
+class CarrierMotion:
+    """Small playback snapshot, independent of live project edits and collision indices."""
+    pos: object
+    parent: np.ndarray
+    inverse_home: np.ndarray
+
+    def delta(self, axes):
+        values = (axes or {}).get(self.pos.id)
+        if values is None:
+            return np.eye(4)
+        return _positioner_pose(self.pos, self.parent, values) @ self.inverse_home
+
+
+def carrier_motion(project, robot):
+    options = [p for p in project.positioners if p.carries_robot == robot.id]
+    if not options:
+        return None
+    pos = deepcopy(options[0])
+    if len(options) != 1 or pos.parent == robot.id:
+        raise WeldError("ERR_REFERENCE", "承载外轴重复或循环引用")
+    parent = next((_matrix(r.base_matrix) for r in project.robots if r.id == pos.parent), None)
+    if pos.parent is not None and parent is None:
+        raise WeldError("ERR_REFERENCE", "承载外轴父节点不存在")
+    parent = np.eye(4) if parent is None else parent.copy()
+    home = _positioner_pose(pos, parent, [a.home for a in pos.axes])
+    return CarrierMotion(pos, parent, np.linalg.inv(home))
+
+
 def declared_contacts(project, kin):
     """Materialize named exemptions. check_world never infers exemptions by proximity."""
     pairs = {_pair("link:"+j.parent, "link:"+j.child) for j in kin.joints}
     pairs.add(_pair("link:"+kin.flange_mount_link, "torch:枪体"))
     pairs.update(_pair("torch:"+x, "torch:"+y) for x, y in combinations(("喷嘴", "鹅颈", "枪体"), 2))
-    pairs.update(_pair("fixture:"+f.id, "part:"+pid) for f in project.fixtures for pid in f.holds)
+    pairs.update(_pair("fixture:"+f.id, "part:"+pid) for f in project.fixtures
+                 if f.id != ENV_GANTRY for pid in f.holds)
     # Only the two designated installation interfaces are stationary contacts.
     ids = {f.id for f in project.fixtures if is_platform(f)}
+    for pos in project.positioners:
+        if pos.carries_robot == kin.model.id:
+            pairs.add(_pair("link:"+kin.links[0], "positioner:"+pos.id))
+            if ENV_GANTRY in ids and pos.id == GANTRY_TRACK and pos.kind == "linear_track":
+                pairs.add(_pair("positioner:"+pos.id, "fixture:"+ENV_GANTRY))
     if ENV_PEDESTAL in ids:
         pairs.add(_pair("link:"+kin.links[0], "fixture:"+ENV_PEDESTAL))
     if {ENV_TABLE, ENV_RISERS} <= ids:
@@ -130,6 +168,12 @@ class StaticScene:
         self.base = self.parents[robot_model.id]
         self.flange_tcp = _matrix(project.cell.tcp_matrix)
         self.options = {p.id: p for p in project.positioners}
+        self.carrier_motion = carrier_motion(project, robot_model)
+        self.carrier = self.options[self.carrier_motion.pos.id] if self.carrier_motion else None
+        self.linear_axes = {(p.id, i) for p in project.positioners if p.carries_robot
+                            for i, a in enumerate(p.axes) if a.kind == "prismatic"}
+        if any(self.options[k].carries_robot for k in self.mounts.values() if k in self.options):
+            raise WeldError("ERR_REFERENCE", "工件与夹具不能挂在机械臂承载轴上")
         self.platform_home = {}
         self._inverse_home = {}
         if positioner_meshes and not positioner_meshes.keys() <= self.options.keys():
@@ -139,6 +183,13 @@ class StaticScene:
             if key in self.indices or mesh.is_empty or not np.isfinite(mesh.vertices).all():
                 raise WeldError("ERR_SCENE", key)
             self.indices[key] = Obstacle(mesh)
+            if key == "fixture:"+ENV_GANTRY:
+                # The bridge AABB encloses the entire working volume. Only
+                # reject disjoint component boxes when every face is covered.
+                obstacle = self.indices[key]
+                if sum(len(s.faces) for s in obstacle.solids) == len(mesh.faces):
+                    bounds = np.asarray([s.bounds for s in obstacle.solids])
+                    obstacle.bridge_boxes = (bounds.mean(axis=1), (bounds[:, 1]-bounds[:, 0])*.5)
             self.names[key] = name
             if home is not None:
                 self.home[key] = _matrix(home)
@@ -178,13 +229,19 @@ class StaticScene:
                 raise WeldError("ERR_REFERENCE", pos.parent)
             platform = (positioner_meshes or {}).get(pos.id)
             register("positioner:"+pos.id, pos.kind+"/"+pos.id,
-                     _platform(pos.kind) if platform is None else platform)
+                     _platform(pos.kind, pos.carries_robot is not None) if platform is None else platform)
             self.platform_home[pos.id] = _positioner_pose(
                 pos, self.parents[pos.parent], tuple(a.home for a in pos.axes))
             self._inverse_home[pos.id] = np.linalg.inv(self.platform_home[pos.id])
         for obj, platform in self.mounts.items():
             if platform not in self.options or not any(k+obj in self.home for k in ("part:", "fixture:")):
                 raise WeldError("ERR_REFERENCE", f"无效挂载 {obj} → {platform}")
+
+    def base_at(self, axes=None, *, placement=None):
+        if self.carrier is None:
+            return self.base
+        deltas = (placement if placement is not None else self.placement(axes))[1]
+        return deltas[self.carrier.id] @ self.base
 
     def ensure_current(self):
         if self._snapshot != _configuration(self.project, self.robot):
@@ -253,12 +310,13 @@ class CollisionHit:
 def _assemble(scene, q_deg, placement):
     platforms, deltas, diagnostics = placement
     frames = link_transforms(scene.kin, q_deg)
-    tcp = scene.base @ frames["tool_flange"] @ scene.flange_tcp
+    base = scene.base_at(placement=placement)
+    tcp = base @ frames["tool_flange"] @ scene.flange_tcp
     groups = {k: [] for k in ("link", "torch", "part", "fixture", "positioner")}
     for key, obstacle in scene.indices.items():
         kind, uid = key.split(":", 1)
         if kind == "link":
-            matrix = scene.base @ frames[uid]
+            matrix = base @ frames[uid]
         elif kind == "torch":
             matrix = tcp
         elif kind == "positioner":
@@ -311,10 +369,21 @@ def check_world(world, allowed_pairs=None) -> list[CollisionHit]:
     candidates = (abs(center[i]-center[j]) <= radius[i]+radius[j]+1e-7).all(1)
     hits = []
     inverses = {}
+    bridge_boxes = {}
     for a, b in zip(i[candidates], j[candidates]):
         left, right = bodies[a], bodies[b]
         if _pair(left.key, right.key) in allowed:
             continue
+        if not reference and "fixture:"+ENV_GANTRY in (left.key, right.key):
+            idx, other = (a, b) if left.key == "fixture:"+ENV_GANTRY else (b, a)
+            boxes = getattr(bodies[idx].obstacle, "bridge_boxes", None)
+            if boxes is not None:
+                if idx not in bridge_boxes:
+                    centers, radii = boxes
+                    bridge_boxes[idx] = (centers @ rot[idx].T+matrices[idx, :3, 3], radii @ abs(rot[idx]).T)
+                c, r = bridge_boxes[idx]
+                if not np.any((abs(c-center[other]) <= r+radius[other]+1e-6).all(1)):
+                    continue
         # Query the larger body in its local frame, transforming only the smaller mesh.
         tool, target = left, right
         if len(tool.obstacle.mesh.faces) > len(target.obstacle.mesh.faces):
@@ -440,6 +509,8 @@ def scan_stations(project, robot_model, kin, stations, *, weld_id="", static_sce
         q = station.joints_deg
         errors, attempts = [], 0
         if q is None:
+            if scene.carrier is not None:
+                inverse_base = np.linalg.inv(scene.base_at(placement=placement))
             flange = inverse_base @ target @ inverse_tcp
             result = solve_ik(kin, flange, seeds_deg, prev_q=previous, jump_deg=jump_deg,
                               optimizer_budget=optimizer_budget, retry=retry)

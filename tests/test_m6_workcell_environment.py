@@ -208,7 +208,10 @@ def test_cad_auto_ground_static_actors_and_library_install(win, qtbot, tmp_path)
     lib.setAttribute(Qt.WA_DontShowOnScreen)
     lib.show()
     root = lib.asset_tree.topLevelItem(0)
-    assert "标准焊接工作平台与支撑" in root.text(0) and root.childCount() == len(PLATFORM_PRESETS) == 6
+    assert "标准焊接工作平台与支撑" in root.text(0) and root.childCount() == len(PLATFORM_PRESETS) == 7
+    assert [p.id for p in PLATFORM_PRESETS] == [
+        "table_compact", "table_standard", "table_heavy", "table_adaptive", "riser_blocks",
+        "robot_pedestal", "gantry_frame"]
     for text, idx in (("工作台", 1), ("平台", 2), ("垫块", 4), ("底座", 5)):
         lib.asset_search.setText(text)
         assert not root.child(idx).isHidden()

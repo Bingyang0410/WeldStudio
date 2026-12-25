@@ -77,7 +77,7 @@ def _quality(kin, limits, frames, nominal_distance):
 def optimize_torch_angles(project, robot_model, kin, weld, *, work_angle_range=(25., 80.),
                           travel_angle_range=(-25., 25.), positioner_joints=None, joint_limits=None,
                           static_scene=None, mounts=None, approach_mm=30., step_mm=10., seed=20261223,
-                          cancel_check=None, max_evaluations=20) -> AngleOptimizationResult:
+                          cancel_check=None, max_evaluations=20, progress_cb=None) -> AngleOptimizationResult:
     """Rank all stations, including approach, weld, retract and nominal transfer.
 
     Evaluate the clipped nominal and a 5-by-3 grid, then refine locally. Each
@@ -138,6 +138,8 @@ def optimize_torch_angles(project, robot_model, kin, weld, *, work_angle_range=(
         quality = _quality(kin, limits, solved.frames, distance)
         records.append(AngleCandidate(*angles, solved.status, solved.report.code_counts,
                                       *quality, len(solved.frames)))
+        if progress_cb:
+            progress_cb(len(records), max_evaluations)
     best = min(records, key=lambda item: item.rank)
     feasible = best.rank[0] == 0 and best.status in ("CLEAR", "WARNING")
     return AngleOptimizationResult(feasible, "success" if feasible else "no_feasible_candidate",

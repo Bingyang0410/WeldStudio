@@ -7,7 +7,7 @@ import numpy as np
 
 from weldstudio.collision import torch
 from weldstudio.collision.scene import (
-    Station, StaticScene, scan_stations, _add_wraps, _configuration, _scene,
+    CarrierMotion, Station, StaticScene, scan_stations, _add_wraps, _configuration, _scene,
 )
 from weldstudio.core.models import (
     CollisionReport, CollisionSample, CorrectionResult, Diagnostic, IDENTITY, PE_JOINT_WRAP,
@@ -19,6 +19,7 @@ from weldstudio.correction.apply import correction_targets
 from weldstudio.welds.creator import transform_weld
 from weldstudio.robot.kinematics import joint_vector, solve_ik, world_tcp
 from weldstudio.robot.urdf_loader import RobotKin
+from weldstudio.robot.layout import compute_gantry_stationing
 from .program import cell_mounts, expand_legacy_program, home_axes, make_program, pass_weld, weld_runs
 from .interpolation import blend as _blend, motion as _motion
 from .rrt import EDGE_CHECK_STEP, check_joint_edge, plan_rrt_connect
@@ -39,9 +40,11 @@ class SolvedFrame:
 
 def _weld_geometry(project, welds):
     settings = {s.name: s for s in project.settings if s.kind == "weld_process"}
-    return [(w.id, w.part_id, w.part_ids, w.needs_recompute, w.points, w.approach_dir,
-             w.work_angle_deg, w.travel_angle_deg, settings.get(w.settings["weld_process"]))
-            for w in welds]
+    poses = [(w.id, w.part_id, w.part_ids, w.needs_recompute, w.enabled, w.points, w.approach_dir,
+              w.work_angle_deg, w.travel_angle_deg, settings.get(w.settings["weld_process"]))
+             for w in welds]
+    # Also invalidate an enabled-only plan when an excluded seam is switched back on.
+    return poses, tuple((w.id, w.enabled) for w in project.welds)
 
 
 @dataclass(frozen=True)
@@ -60,13 +63,17 @@ class SolvedTrajectory:
     transitions_rrt: tuple[int, ...] = ()
     correction: CorrectionResult | None = None
     correction_weld_ids: tuple | None = None
+    carrier: CarrierMotion | None = field(default=None, repr=False, compare=False)
+
+    def base_at(self, axes):
+        return self.base if self.carrier is None else self.carrier.delta(axes) @ self.base
 
     def matches_source(self, project, robot):
         if not self.source_inputs:
             return False
         welds = {w.id: w for w in project.welds}
         ids = [s.weld_id for s in self.program.segments if s.phase == "weld"]
-        if any(uid not in welds for uid in ids):
+        if any(uid not in welds or not welds[uid].enabled for uid in ids):
             return False
         poses = _weld_geometry(project, (welds[uid] for uid in ids))
         expected = (_configuration(project, robot), poses, self.program)
@@ -98,7 +105,7 @@ def weld_targets(project, weld, step_mm=10.):
 
 
 def _joint_station(scene, q, axes):
-    tcp = world_tcp(scene.kin, q, scene.base, scene.flange_tcp)
+    tcp = world_tcp(scene.kin, q, scene.base_at(axes), scene.flange_tcp)
     return Station(tcp, positioner_joints=axes, joints_deg=q)
 
 
@@ -149,9 +156,9 @@ class _Planner:
         if self.progress and not self.cancelled:
             self.progress(index+1, len(self.program.segments))
 
-    def solve(self, tcp):
+    def solve(self, tcp, axes):
         s = self.scene
-        goal = np.linalg.inv(s.base) @ tcp @ np.linalg.inv(s.flange_tcp)
+        goal = np.linalg.inv(s.base_at(axes)) @ tcp @ np.linalg.inv(s.flange_tcp)
         return solve_ik(s.kin, goal, prev_q=self.previous)
 
     def route(self, waypoints, *, step=None):
@@ -159,7 +166,8 @@ class _Planner:
         q0, axes0 = self.previous, self.axes
         requests, durations = [], []
         for q1, axes1, goal in waypoints:
-            for q, axes, dt in _motion(q0, q1, axes0, axes1, step, self.speed):
+            for q, axes, dt in _motion(q0, q1, axes0, axes1, step, self.speed,
+                                       linear_axes=self.scene.linear_axes):
                 requests.append(_joint_station(self.scene, q, axes))
                 durations.append(dt)
             # Recheck the solved endpoint against its requested TCP, not only its FK.
@@ -192,7 +200,7 @@ class _Planner:
                                   cancel_check=self.cancelled_now)
         if not result.success:
             return None
-        waypoints = [(q, x, world_tcp(self.scene.kin, q, self.scene.base, self.scene.flange_tcp))
+        waypoints = [(q, x, world_tcp(self.scene.kin, q, self.scene.base_at(x), self.scene.flange_tcp))
                      for q, x in zip(result.simplified_waypoints[1:], result.simplified_axes[1:])]
         waypoints[-1] = (end_q, axes, tcp)
         verified = self.route(waypoints)
@@ -210,7 +218,7 @@ class _Planner:
             self.append(index, [Station(tcp, positioner_joints=axes)], [0.], [sample])
             return
         if end_q is None:
-            result = self.solve(tcp)
+            result = self.solve(tcp, axes)
             if result.solution is None:
                 diagnostics = tuple(Diagnostic(d.code, dict(d.detail, target_tcp_mm=tcp[:3, 3].tolist()))
                                     for d in result.diagnostics)
@@ -227,9 +235,9 @@ class _Planner:
             via[:3, 3] = (start[:3, 3]+tcp[:3, 3])*.5
             lift = max(30., self.program.segments[index].approach_mm)
             via[2, 3] = max(start[2, 3], tcp[2, 3])+lift
-            raised = self.solve(via)
+            mid = {k: _blend(self.axes[k], v, .5) for k, v in axes.items()}
+            raised = self.solve(via, mid)
             if raised.solution is not None and not self.cancelled_now():
-                mid = {k: _blend(self.axes[k], v, .5) for k, v in axes.items()}
                 alternate = self.fast_route([(raised.solution.q_deg, mid, via), (end_q, axes, tcp)])
                 if not any(s.diagnostics for s in alternate[2]):
                     route = alternate
@@ -290,7 +298,8 @@ class _Planner:
                                       np.reshape(sample.matrix, (4, 4)), sample.diagnostics, status))
         return SolvedTrajectory(self.program, tuple(frames), CollisionReport(self.program.id, self.samples),
                                 self.scene.kin, self.scene.base, self.scene.flange_tcp, self.cancelled,
-                                tuple(self.retried), tuple(self.lifted), source_inputs, tuple(self.rrt))
+                                tuple(self.retried), tuple(self.lifted), source_inputs, tuple(self.rrt),
+                                carrier=self.scene.carrier_motion)
 
 
 def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_speed_mm_s=None,
@@ -303,9 +312,14 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
 
     positioner_joints can be one ID-to-vector mapping or a sequence of mappings
     in weld order. Axes travel from home to each target during transitions.
-    Linear-axis increments/speed use the same numerical limits in mm and mm/s.
+    Omit the carrier target for automatic partitioning. Carrier slides use
+    millimetres at 500 mm/s, with independent 5 mm collision sampling.
     """
     welds = list(welds)
+    disabled = {w.id for w in project.welds if not w.enabled}
+    if (any(not w.enabled or w.id in disabled for w in welds)
+            or program and any(s.weld_id in disabled for s in program.segments)):
+        raise WeldError("ERR_PROGRAM", "轨迹包含已禁用的焊缝，请重新生成程序")
     if not all(isfinite(v) and v > 0 for v in (max_joint_step_deg, transition_speed_deg_s, step_mm)):
         raise WeldError("ERR_PROGRAM", "关节步长与转场速度必须为正")
     if program is None:
@@ -354,7 +368,10 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
                        rrt_max_iters=rrt_max_iters, step_mm=step_mm)
     targets = positioner_joints or {}
     if isinstance(targets, dict):
-        targets = [targets]*len(welds)
+        if scene.carrier and scene.carrier.kind == "linear_track" and scene.carrier.id not in targets:
+            targets = [{**targets, **x} for x in compute_gantry_stationing(project, welds, kin)]
+        else:
+            targets = [targets]*len(welds)
     if len(targets) != len(welds):
         raise WeldError("ERR_PROGRAM", "变位机目标数与焊缝数不一致")
     planner.append(0, [_joint_station(scene, home, planner.axes)], [0.])
@@ -364,7 +381,7 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
         planner.weld(1+4*i, weld, axes, pass_index, spec)
     if park:
         q = tuple(joint_vector(kin, segments[-1].joints).tolist())
-        tcp = world_tcp(kin, q, scene.base, scene.flange_tcp)
+        tcp = world_tcp(kin, q, scene.base_at(home_axes(project)), scene.flange_tcp)
         planner.transition(len(segments)-1, tcp, home_axes(project), q)
     return replace(planner.finish(source_inputs), correction=correction,
                    correction_weld_ids=correction_weld_ids)

@@ -100,6 +100,7 @@ def join_welds(first, second, *, max_gap_mm=5., max_angle_deg=35., name=None) ->
     _lengths(first)
     _lengths(second)
     _require(first.id != second.id, "不能与自身合并")
+    _require(first.enabled == second.enabled, "请先统一两条焊缝的启用状态")
     gap, angle = _number(max_gap_mm), _number(max_angle_deg)
     _require(gap >= 0 and 0 <= angle <= 180, "间距须非负，夹角须在 0–180°")
     candidates = []

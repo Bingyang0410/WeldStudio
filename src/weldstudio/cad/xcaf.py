@@ -117,7 +117,7 @@ def read_assembly(data: bytes, name: str) -> tuple[list[Workpiece], dict[str, Ge
                     else:
                         try:
                             tol, ang, samples = mesh_cfg
-                            geo = tessellate(shape, tolerance=tol, angular=ang, curve_samples=samples)
+                            geo = tessellate(shape, tolerance=tol, angular=ang, curve_samples=samples, gap_mm=.01)
                             def_cache[def_key] = (_step(shape), geo)
                         except WeldError as exc:
                             if exc.detail == "STEP 无有效曲面":

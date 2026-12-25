@@ -10,6 +10,8 @@ from OCP.TopAbs import TopAbs_IN
 from OCP.gp import gp_Pnt
 
 from .creator import from_polyline, transform_weld
+from weldstudio.cad.validation import welding_gate
+from .constants import DEFAULT_WELD_CONSTANTS, WeldDetectionConfig
 
 
 def _clip(start, tangent, length, face):
@@ -62,9 +64,12 @@ def _concave(classifiers, center, n, m, gap):
             and inside(center+side) and inside(center-side))
 
 
-def _candidates(geometry, gap_tol_mm, angle_range):
+def _candidates(geometry, gap_tol_mm, angle_range, config=DEFAULT_WELD_CONSTANTS):
     """Trimmed roots before solid classification, with midpoint and worst endpoint gaps."""
-    faces = [f for f in geometry.faces.values() if f.normal is not None]
+    faces = [f for f in geometry.faces.values()
+             if f.normal is not None and all(
+                 np.linalg.norm(t[1]-t[0]) * np.linalg.norm(t[2]-t[0]) > config.MinTriArea
+                 for t in f.triangles)]
     segments = {}
     for k, edge in geometry.edges.items():
         if edge.straight:
@@ -110,14 +115,16 @@ def _candidates(geometry, gap_tol_mm, angle_range):
                 yield a, b, x, y, angle, gap, maximum
 
 
-def detect_fillets(geometry, part=None, gap_tol_mm=.5, angle_range=(45., 135.), cell=None):
+def detect_fillets(geometry, part=None, gap_tol_mm=.5, angle_range=(45., 135.), cell=None,
+                   config: WeldDetectionConfig = DEFAULT_WELD_CONSTANTS):
     if not 0 <= gap_tol_mm < float("inf") or not 0 < angle_range[0] <= angle_range[1] < 180:
         raise ValueError("角度或间隙范围无效")
+    welding_gate(geometry)
     classifiers = [_classifier(s) for s in geometry.solids]
     if not classifiers:
         return []
     seams = {}
-    for a, b, x, y, angle, gap, _ in _candidates(geometry, gap_tol_mm, angle_range):
+    for a, b, x, y, angle, gap, _ in _candidates(geometry, gap_tol_mm, angle_range, config):
         key = tuple(np.r_[x, y].round(5))
         if key in seams or not _concave(classifiers, (x+y)/2, a.normal, b.normal, gap):
             continue

@@ -24,6 +24,7 @@ from weldstudio.cad.importer import _children
 from weldstudio.core.models import WeldError, WeldPoint, WeldSeam, unit
 from weldstudio.core.schema import check_matrix
 from .detector import _classifier, _concave, detect_fillets
+from weldstudio.cad.validation import welding_gate
 
 
 class _Face:
@@ -193,6 +194,8 @@ def _detect(items, gap, angles, minimum, step, cell):
     if (not 0 <= gap < float("inf") or not 0 < angles[0] <= angles[1] < 180
             or not isfinite(minimum) or minimum < 0 or not 0 < step < float("inf")):
         raise WeldError("ERR_CAD", "间隙、角度、长度或采样步长无效")
+    for _, geometry in items:
+        welding_gate(geometry)
     bodies = [(p, g, _Body(g, p)) for p, g in items if g.solids]
     results, seen = [], set()
 

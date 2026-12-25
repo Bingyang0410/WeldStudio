@@ -19,7 +19,7 @@ from weldstudio.correction import manual_correction
 from weldstudio.correction.common import parameters
 from weldstudio.robot.mount import torch_mount
 from weldstudio.robot.platforms import (
-    ENV_PEDESTAL, PLATFORM_PRESETS, cleanup_env_assets, is_platform, mount_platform_preset,
+    ENV_GANTRY, ENV_PEDESTAL, GANTRY_TRACK, PLATFORM_PRESETS, cleanup_env_assets, is_platform, mount_platform_preset,
     render_preset_thumbnail,
 )
 from .properties import button, label, number
@@ -134,6 +134,9 @@ class _Objects(QWidget):
         col.setSpacing(12)
         if index >= 0:
             item = self.items[index]
+            if ((isinstance(item, Positioner) and item.id == GANTRY_TRACK and item.carries_robot)
+                    or (isinstance(item, Fixture) and item.id == ENV_GANTRY and is_platform(item))):
+                self.remove.setEnabled(False)
             title = QFormLayout()
             name = QLineEdit(item.name or "")
             name.setMaxLength(256)
@@ -200,6 +203,7 @@ class CellBuilderDialog(QDialog):
                                                            partial(setattr, root, "base_matrix"))
         else:
             layout.addWidget(label("加载工作站机器人后可配置基座。"))
+        self._sync_base()
         self.tcp_boxes, self._load_tcp = _pose_fields(layout, "机械法兰 → 焊枪 TCP", self.draft.cell.tcp_matrix,
                                                      partial(setattr, self.draft.cell, "tcp_matrix"))
         self.reset = button("重置为默认法兰焊枪 TCP", self.reset_tcp)
@@ -218,6 +222,14 @@ class CellBuilderDialog(QDialog):
         footer.addWidget(self.apply_button)
         col.addLayout(footer)
 
+    def _sync_base(self):
+        if self.base_boxes:
+            self._load_base(self.draft.robots[0].base_matrix)
+            mounted = any(p.carries_robot == self.draft.robots[0].id for p in self.draft.positioners)
+            for box in self.base_boxes:
+                box.setReadOnly(mounted)
+                box.setToolTip("请在工作站向导中整体调整倒挂基座与导轨" if mounted else "")
+
     def _tab_changed(self, index):
         if index == 1:
             self.positioners.display(self.positioners.list.currentRow())
@@ -226,6 +238,9 @@ class CellBuilderDialog(QDialog):
         env = fixture.envelope
         kind = env["kind"]
         form.addRow("类型", label(FIXTURES.get(kind, "已有网格 · "+env.get("path", ""))))
+        if fixture.id == ENV_GANTRY and is_platform(fixture):
+            col.addWidget(label("龙门架与滑鞍联动安装，请在工作站向导中调整。"))
+            return
         if kind == "box":
             def size(i, value):
                 env["size_mm"][i] = value
@@ -263,6 +278,11 @@ class CellBuilderDialog(QDialog):
 
     def _platform(self, pos, col, form):
         form.addRow("类型", label(PLATFORMS[pos.kind]))
+        if pos.id == GANTRY_TRACK and pos.carries_robot:
+            lo, hi = pos.axes[0].operating_limit
+            form.addRow("导轨范围", label(f"{lo:g} 至 {hi:g} mm"))
+            col.addWidget(label("承载倒挂机器人，F8 按焊缝自动分区。请在工作站向导中调整行程。"))
+            return
         key = QLineEdit(pos.id)
         key.setMaxLength(64)
         key.textChanged.connect(partial(setattr, pos, "id"))
@@ -341,8 +361,14 @@ class CellBuilderDialog(QDialog):
     def add_builtin_platform(self):
         preset_id = self.platform_combo.currentData()
         try:
-            result = mount_platform_preset(self.draft, self.w.geometry, preset_id, kin=self.w.station.kin)
-            field = {"robot_pedestal": "pedestal_fixture", "riser_blocks": "risers"}.get(preset_id, "table")
+            kin = self.w.station.kin
+            arm = replace(kin, model=self.draft.robots[0]) if kin else None
+            result = mount_platform_preset(self.draft, self.w.geometry, preset_id, kin=arm)
+            if result.get("gantry"):
+                self._sync_base()
+                self.positioners.refresh(self.draft.positioners.index(result["track"]))
+            field = {"robot_pedestal": "pedestal_fixture", "riser_blocks": "risers",
+                     "gantry_frame": "gantry"}.get(preset_id, "table")
             self.fixtures.refresh(self.draft.fixtures.index(result[field]))
             self.error.clear()
         except WeldError as exc:

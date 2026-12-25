@@ -21,7 +21,10 @@ def window(qtbot):
 
 def test_demo_and_controls(window, qtbot):
     w = window
-    w.actions_by_key["demo"].trigger()
+    assert "demo" not in w.actions_by_key and "demo_robot" not in w.actions_by_key
+    menu_texts = [a.text() for m in w.menuBar().actions() if m.menu() for a in m.menu().actions()]
+    assert "内置示例" not in menu_texts and "载入机器人工作站示例" not in menu_texts
+    w.demo()
     assert w.active().name == "W001"
     w.actions_by_key["check"].trigger()
     assert w.table.rowCount() == 12 and w.tabs.currentIndex() == 1

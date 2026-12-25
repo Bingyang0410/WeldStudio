@@ -88,6 +88,7 @@ class WeldSeam:
 
     part_ids: tuple[str, ...] = ()
     needs_recompute: bool = False
+    enabled: bool = True
 
     def __post_init__(self):
         if not self.part_ids and self.part_id is not None:
@@ -175,6 +176,7 @@ class Positioner:
     axes: list[PositionerAxis] = field(default_factory=list)
     id: str = field(default_factory=uid)
     name: str | None = None
+    carries_robot: str | None = None
 
 
 @dataclass

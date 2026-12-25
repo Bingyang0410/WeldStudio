@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, Q
 from weldstudio.core.assets import COMPONENT_FORMATS
 from weldstudio.core.models import DEFAULT, KINDS, WeldProcess, WeldError
 from weldstudio.core.schema import validate_pass
+from weldstudio.export.ir import matrix_to_xyz_wpr
 from weldstudio.correction.common import parameters
 from weldstudio.trajectory.program import process_for
 from weldstudio.welds.creator import move_part
@@ -70,6 +71,8 @@ class Properties(QScrollArea):
         self.window.hecz_preview.select(target if kind == "part" else None)
         if kind == "weld":
             self._weld(target)
+        elif kind in ("welds_root", "weld_group"):
+            self._welds_group(target if kind == "weld_group" else None)
         elif kind == "part":
             self._part(target)
         elif kind in ("setting", "library"):
@@ -152,6 +155,8 @@ class Properties(QScrollArea):
         station = self.window.station
         form = self._form("工作站  /  调整后自动重算")
         for p in self.window.project.positioners:
+            if p.carries_robot and p.kind == "linear_track":
+                form.addRow(label(f"龙门轴 {p.axes[0].home:g} mm 自动分区，其他值固定。"))
             for i, axis in enumerate(p.axes):
                 box = number(station.axes[p.id][i], *axis.operating_limit, " °" if axis.kind == "revolute" else " mm")
                 box.setSingleStep(5.)
@@ -193,10 +198,14 @@ class Properties(QScrollArea):
             for i, axis in enumerate("XYZ"):
                 index = 4*i+3
                 box = number(kin.model.base_matrix[index], -100000, 100000, " mm", 3)
+                if any(pos.carries_robot == kin.model.id for pos in self.window.project.positioners):
+                    box.setReadOnly(True)
+                    box.setToolTip("请在工作站向导中整体调整倒挂基座与导轨")
                 box.valueChanged.connect(partial(self._base_offset, index))
                 self.fields["base_"+axis] = box
                 form.addRow(axis, box)
         self.column.addWidget(label("工作单元  /  焊枪", "title"))
+        self._torch_status_card()
         form = self._form("包络尺寸")
         for key, title, lo, hi in [("length_mm", "焊枪长度", 40, 2000),
                                    ("nozzle_radius_mm", "喷嘴半径", .1, 200),
@@ -211,6 +220,55 @@ class Properties(QScrollArea):
             offset = number(cell.tcp_matrix[4*i+3], -10000, 10000, " mm", 3)
             offset.valueChanged.connect(partial(self._offset, 4*i+3))
             form.addRow(axis, offset)
+
+    def _torch_status_card(self):
+        win = self.window
+        cell = win.project.cell
+        if win.station.kin:
+            from weldstudio.robot.kinematics import link_transforms
+            kin = win.station.kin
+            prog = win.station.program
+            q = prog.home_joints if prog else (kin.model.joint_zeros or (0.,)*kin.dof)
+            base = np.reshape(kin.model.base_matrix, (4, 4))
+            flange = base @ link_transforms(kin, q)["tool_flange"]
+            tcp = flange @ np.reshape(cell.tcp_matrix, (4, 4))
+            xyz, wpr = matrix_to_xyz_wpr(tcp)
+            self.column.addWidget(badge(f"已挂载至 {kin.model.name} 机械法兰", "#097450", "#dcf8eb"))
+            info = label(
+                f"Home 位 TCP：{xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f} mm\n"
+                f"WPR：{wpr[0]:.1f}°, {wpr[1]:.1f}°, {wpr[2]:.1f}° · 干伸 {cell.stickout_clearance_mm:g} mm"
+            )
+            info.setWordWrap(True)
+            self.column.addWidget(info)
+        else:
+            self.column.addWidget(badge("独立焊枪配置 · 尚未挂载机器人", "#3a6d9e", "#e9f2ff"))
+            info = label(
+                f"长度 {cell.length_mm:g} mm · 喷嘴 R{cell.nozzle_radius_mm:g} · 枪体 R{cell.body_radius_mm:g} · 干伸 {cell.stickout_clearance_mm:g} mm"
+            )
+            info.setWordWrap(True)
+            self.column.addWidget(info)
+
+    def _welds_group(self, group=None):
+        win = self.window
+        welds = [w for w in win.project.welds if group is None or w.group == group]
+        title = f"焊缝分组  ·  {group}" if group else "全部焊缝管理"
+        self.column.addWidget(label(title, "title"))
+        total_len = sum(w.length for w in welds)
+        self.column.addWidget(label(f"共 {len(welds)} 条焊缝    ·    总长 {total_len:.2f} mm"))
+        tip = label("提示：在左侧工程树支持 Ctrl / Shift 多选焊缝，按 Delete 键或右键可直接批量删除。")
+        tip.setWordWrap(True)
+        self.column.addWidget(tip)
+        if welds:
+            self.column.addWidget(label("全部启用焊缝的加工顺序", "label"))
+            for key in ("shortest_travel", "thermal_balanced"):
+                action = win.actions_by_key[key]
+                self.fields[key] = button(action.text(), action.trigger, glyph="path")
+                self.column.addWidget(self.fields[key])
+            del_label = f"删除分组 {group} 全部焊缝（{len(welds)} 条）" if group else f"清空全部焊缝（{len(welds)} 条）"
+            self.fields["clear_welds"] = button(
+                del_label, lambda: win.guard(lambda: win.remove_weld(welds)), "danger", "trash"
+            )
+            self.column.addWidget(self.fields["clear_welds"])
 
     def _base_offset(self, index, value):
         model = self.window.station.kin.model
@@ -229,7 +287,9 @@ class Properties(QScrollArea):
     def _weld(self, w):
         win = self.window
         report = win.reports.get(w.id)
-        if win.station.kin:
+        if not w.enabled:
+            self.status = badge("已禁用", "#586573", "#ebeff4")
+        elif win.station.kin:
             self.status = badge("整机模式", "#096757", "#dcf8eb")
         elif report and report.conflicts:
             self.status = badge("碰撞  COLLISION", "#bc2439", "#ffe6e9")
@@ -239,6 +299,54 @@ class Properties(QScrollArea):
             self.status = badge("待检测", "#3a6d9e", "#e9f2ff")
         self._row(label(f"{w.name}  /  焊缝", "title"), self.status)
         self.column.addWidget(label(f"长度  {w.length:.2f} mm    ·    坡口角  {w.points[0].groove_angle_deg:.1f}°"))
+        check = QCheckBox("参与规划与焊接（启用）")
+        check.setChecked(w.enabled)
+        check.toggled.connect(lambda enabled: win.set_weld_enabled(w, enabled))
+        self.fields["enabled"] = check
+        self.column.addWidget(check)
+        info = win.classifications[w.id]
+        tags = [badge(info.display_label, "#11518e", "#e6f1ff")]
+        if info.end_wrap:
+            tags.append(badge("端面包角", "#99551c", "#fff0dc"))
+        if info.travel_vertical:
+            tags.append(badge("向上行走" if info.travel_vertical == "up" else "向下行走", "#395377", "#edf2fa"))
+        self._row(*tags)
+        values = info.plate_thickness_mm
+        caption = f"估算板厚    {values[0]:g} mm  /  {values[1]:g} mm" if values else "板厚未唯一判定"
+        self.column.addWidget(label(caption, "label"))
+        self.fields["focus_weld"] = button("聚焦焊缝", lambda: win.focus_weld(w))
+        self.fields["apply_process_to_same_position"] = button(
+            "应用工艺至同位置焊缝", lambda: win.guard(lambda: win.apply_process_to_same_position(w)))
+        self._row(self.fields["focus_weld"], self.fields["apply_process_to_same_position"])
+        same_type = win.similar_welds(w, mode="same_size_and_type")
+        same_len = win.similar_welds(w, mode="same_length")
+        self.column.addWidget(label("同类候选批量筛选（非真实焊缝一键排除）", "label"))
+        if w.enabled:
+            self.fields["toggle_similar_welds"] = button(
+                f"一键取消同尺寸同类（{len(same_type)} 条）",
+                lambda: win.guard(lambda: win.set_similar_welds_enabled(w, False, mode="same_size_and_type")),
+            )
+        else:
+            self.fields["toggle_similar_welds"] = button(
+                f"恢复启用同尺寸同类（{len(same_type)} 条）",
+                lambda: win.guard(lambda: win.set_similar_welds_enabled(w, True, mode="same_size_and_type")),
+            )
+        self.fields["delete_similar_welds"] = button(
+            f"删除同尺寸同类（{len(same_type)} 条）",
+            lambda: win.guard(lambda: win.remove_similar_welds(w, mode="same_size_and_type")),
+            "danger", "trash",
+        )
+        self._row(self.fields["toggle_similar_welds"], self.fields["delete_similar_welds"])
+        self.fields["disable_same_length"] = button(
+            f"取消同尺寸全部（{len(same_len)} 条）",
+            lambda: win.guard(lambda: win.set_similar_welds_enabled(w, False, mode="same_length")),
+        )
+        self.fields["disable_same_length"].setEnabled(any(s.enabled for s in same_len))
+        self.fields["select_similar_welds"] = button(
+            f"在列表全选同类（{len(same_type)} 条）",
+            lambda: win.guard(lambda: win.select_similar_welds(w, mode="same_size_and_type")),
+        )
+        self._row(self.fields["disable_same_length"], self.fields["select_similar_welds"])
         if len(w.part_ids) > 1:
             closed = w.points[0].xyz == w.points[-1].xyz
             self.column.addWidget(badge(f"{'闭合' if closed else '开放'}相贯线   ·   {len(w.points)} 点",
@@ -322,7 +430,7 @@ class Properties(QScrollArea):
         self.column.addWidget(check)
         matrix = np.reshape(p.matrix, (4, 4))
         xyz = matrix[:3, 3]
-        angles = Rotation.from_matrix(matrix[:3, :3]).as_euler("xyz", degrees=True)
+        _, angles = matrix_to_xyz_wpr(matrix)
         form = self._form("世界坐标位姿")
         boxes = []
         for i, value in enumerate([*xyz, *angles]):
@@ -341,7 +449,35 @@ class Properties(QScrollArea):
             win.geometry_changed(reset=True)
 
         self.column.addWidget(button("应用变换", apply, "primary"))
+        self.fields["auto_lay_flat"] = button(
+            "一键自动放平贴台（消除自带倾角）",
+            partial(win.guard, partial(win.auto_lay_flat, [p])),
+            "primary", "fit",
+        )
+        self.fields["auto_lay_flat"].setToolTip("自动识别底面倾角与平面斜置，使工件严丝合缝贴合载物台且长边沿 X 摆正")
+        self.column.addWidget(self.fields["auto_lay_flat"])
+        self.fields["align_picked_face"] = button(
+            "以 3D 选中平面作为底面贴台",
+            partial(win.guard, partial(win.align_selected_face_to_table, parts=[p])),
+        )
+        self.fields["align_picked_face"].setToolTip("请先在视口顶部切换到「拾取面」并单击目标底面")
+        self.column.addWidget(self.fields["align_picked_face"])
+        for controls in (
+            (("center_on_table", "居中落台", partial(win.center_on_table, [p])),
+             ("snap_to_table", "贴合台面", partial(win.snap_to_table, [p]))),
+            tuple(("rotate_"+axis, f"绕{axis.upper()} 90°", partial(win.rotate_part_90, p, axis))
+                  for axis in "zxy"),
+        ):
+            row = QHBoxLayout()
+            row.setSpacing(5)
+            for key, title, callback in controls:
+                control = button(title, partial(win.guard, callback))
+                control.setToolTip("只移动当前工件，按当前支撑面高度贴合。跨件焊缝可能需重新识别。")
+                self.fields[key] = control
+                row.addWidget(control)
+            self.column.addLayout(row)
         if len(win.project.parts) > 1:
+            self.column.addWidget(button("全部可见件整体居中贴台", partial(win.guard, win.center_on_table)))
             self.fields["ground_visible"] = button("全部可见件整体落台", partial(win.guard, win.center_and_ground_parts))
             self.column.addWidget(self.fields["ground_visible"])
             self.column.addWidget(label("下方按钮只移动当前件，可能改变装配关系。"))

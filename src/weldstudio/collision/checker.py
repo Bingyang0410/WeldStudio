@@ -384,7 +384,7 @@ def check_weld(weld, cell, scene, step_mm=10., frame=None):
     return CollisionReport(weld.id, samples)
 
 
-def check_project(project, geometry, step_mm=10.):
+def check_project(project, geometry, step_mm=10., *, only_enabled=True):
     # Hidden parts remain physical obstacles.
     scene = [(p.name, Obstacle(geometry[p.id].world_mesh(p))) for p in project.parts]
     # F7 is also a physical workcell check.  Fixture meshes are transformed
@@ -397,4 +397,4 @@ def check_project(project, geometry, step_mm=10.):
         mesh.apply_transform(np.asarray(fixture.placement, dtype=float).reshape(4, 4))
         scene.append((fixture.name, Obstacle(mesh)))
     return {w.id: check_weld(w, project.cell, scene, step_mm, work_frame(project, w))
-            for w in project.welds}
+            for w in project.welds if w.enabled or not only_enabled}

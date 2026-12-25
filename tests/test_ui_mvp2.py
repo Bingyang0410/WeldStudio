@@ -29,7 +29,7 @@ def window(qtbot):
     qtbot.addWidget(w, before_close_func=lambda widget: widget.modified(False))
     w.resize(1580, 1060)
     w.show()
-    w.actions_by_key["demo_robot"].trigger()
+    w.demo_robot()
     assert w.station.kin is not None and len(w.station.program.segments) == 5
     return w
 
@@ -54,7 +54,7 @@ def test_controls_lookup_save_and_reopen(window, tmp_path, monkeypatch):
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(dest), ""))
     w.actions_by_key["save"].trigger()
     assert load_project(dest) == w.project
-    w.actions_by_key["demo"].trigger()
+    w.demo()
     assert not w.viewport.robot_mode and not w.station.kin and w.station.timeline.frame is None
     assert w.timeline_panel.isHidden()
     w.set_project(load_project(dest))

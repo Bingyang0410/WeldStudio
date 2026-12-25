@@ -101,8 +101,8 @@ class GroundingResult:
     affected_weld_ids: tuple[str, ...]
 
 
-def center_and_ground_parts(project, geometries, parts=None):
-    """Translate one assembly in world coordinates, preserving its relative poses."""
+def target_bounds(project, geometries, parts=None):
+    """Validate membership before computing the combined world bounds."""
     targets = [p for p in project.parts if p.visible] if parts is None else list(parts)
     if not targets:
         raise WeldError("ERR_REFERENCE", "没有可落台的部件，请显示或选择工件")
@@ -125,21 +125,41 @@ def center_and_ground_parts(project, geometries, parts=None):
                 or not np.isfinite(box).all() or not np.isfinite(mesh.vertices).all()):
             raise WeldError("ERR_GEOMETRY", f"{part.name} 网格为空或坐标无效，无法落台")
         lo, hi = np.minimum(lo, box[0]), np.maximum(hi, box[1])
-    shift = -(.5*lo + .5*hi)
-    shift[2] = -lo[2]
-    translation = np.eye(4)
-    translation[:3, 3] = shift
-    matrix = tuple(translation.ravel().tolist())
+    return targets, lo, hi
+
+
+def transform_parts(project, targets, transform, before_bounds, after_bounds):
+    """Apply one world-space rigid motion to all targets and dependent seams."""
+    matrix = tuple(transform.ravel().tolist())
+    check_matrix(matrix)
+    ids = tuple(p.id for p in targets)
+    moved = set(ids)
 
     # Compare all dependent parts against the same snapshot, never an intermediate pose.
     previous = {p.id: p.matrix for p in project.parts}
     for part in targets:
-        pose = translation @ np.reshape(previous[part.id], (4, 4))
+        pose = transform @ np.reshape(previous[part.id], (4, 4))
         part.matrix = tuple(pose.ravel().tolist())
     for weld in project.welds:
         if len(weld.part_ids) <= 1 and weld.part_id in moved:
             transform_weld(weld, matrix)
     affected = affected_welds(project, previous)
-    before = (tuple(lo.tolist()), tuple(hi.tolist()))
-    after = (tuple((lo+shift).tolist()), tuple((hi+shift).tolist()))
+    before = tuple(tuple(v.tolist()) for v in before_bounds)
+    after = tuple(tuple(v.tolist()) for v in after_bounds)
+    shift = np.mean(np.subtract(after_bounds, before_bounds), axis=0)
     return GroundingResult(tuple(shift.tolist()), before, after, ids, affected)
+
+
+def translate_to_surface(project, geometries, parts, center_xy, top_z):
+    targets, lo, hi = target_bounds(project, geometries, parts)
+    shift = np.array([0., 0., top_z-lo[2]])
+    if center_xy is not None:
+        shift[:2] = center_xy-(.5*lo[:2] + .5*hi[:2])
+    translation = np.eye(4)
+    translation[:3, 3] = shift
+    return transform_parts(project, targets, translation, (lo, hi), (lo+shift, hi+shift))
+
+
+def center_and_ground_parts(project, geometries, parts=None):
+    """Translate one assembly in world coordinates, preserving its relative poses."""
+    return translate_to_surface(project, geometries, parts, (0., 0.), 0.)

@@ -3,13 +3,17 @@ import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 from PySide6.QtCore import Signal, Qt
-from vtkmodules.vtkRenderingCore import vtkRenderer, vtkActor, vtkPolyDataMapper, vtkCellPicker
+from vtkmodules.vtkRenderingCore import (vtkRenderer, vtkActor, vtkPolyDataMapper, vtkCellPicker,
+                                          vtkBillboardTextActor3D)
 
 from weldstudio.collision.scene import _fixture_mesh
 from weldstudio.robot.platforms import ENV_IDS
+from weldstudio.robot.layout import bearing_surface, compute_reach_envelope, rail_geometry
+from vtkmodules.vtkCommonMath import vtkMatrix4x4
 from weldstudio.collision.torch import envelopes, oriented_stations, pose, work_frame
 
 RED, GREEN, BLUE, GOLD = "#ef3545", "#05ad79", "#0063dc", "#eb8a08"
+DISABLED = "#a7afb7"
 
 
 def poly(mesh):
@@ -42,17 +46,19 @@ def edge_data(geo, matrix):
 
 class Viewport(QtInteractor):
     picked = Signal(str, str, int)
+    weld_picked = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent=parent, auto_update=False, multi_samples=4)
         self.setMinimumSize(360, 300)
         self.set_background("#c6d4e4", top="#f4f7fb")
         self.ren_win.SetNumberOfLayers(max(3, self.ren_win.GetNumberOfLayers()))
-        self.overlay = vtkRenderer()
-        self.overlay.SetLayer(1)
-        self.overlay.InteractiveOff()
-        self.overlay.SetActiveCamera(self.renderer.GetActiveCamera())
-        self.ren_win.AddRenderer(self.overlay)
+        self.guides, self.overlay = vtkRenderer(), vtkRenderer()
+        for layer, renderer in enumerate((self.guides, self.overlay), 1):
+            renderer.SetLayer(layer)
+            renderer.InteractiveOff()
+            renderer.SetActiveCamera(self.renderer.GetActiveCamera())
+            self.ren_win.AddRenderer(renderer)
         self.add_axes(line_width=3, viewport=(0, 0, .14, .19))
         self.camera.parallel_projection = True
         self.pick_mode = "edge"
@@ -62,7 +68,12 @@ class Viewport(QtInteractor):
         self.robot_mode = False
         self.show_torch = True
         self.show_paths = True
+        self.show_frames = self.show_reach = True
+        self.frame_actors, self.reach_actors = [], []
+        self.carrier_guides = []
         self.parts = {}
+        self.weld_actors = {}
+        self.weld_pick_points = {}
         self.fixture_actors = {}
         self.floor_actor = self.grid_actor = None
         self.fit_points = None
@@ -83,7 +94,49 @@ class Viewport(QtInteractor):
             self.pick_at(round(event.position().x()*s), round((self.height()-event.position().y())*s)-1)
         self.press = None
 
+    def _pick_weld(self, x, y, hit_radius_px=None):
+        """Screen-space polyline hit test so thin 3D seams remain clickable on large assemblies."""
+        if not self.show_paths or not self.weld_pick_points:
+            return None
+        dpr = max(1., float(self.devicePixelRatioF()))
+        radius = (11.*dpr) if hit_radius_px is None else float(hit_radius_px)
+        renderer = self.renderer
+        target = np.array([float(x), float(y)])
+        best = None
+        for wid, raw in self.weld_pick_points.items():
+            if len(raw) < 2:
+                continue
+            pts = raw
+            if self.robot_mode and wid in self.weld_actors:
+                pose = np.asarray(self.weld_actors[wid].user_matrix, dtype=float)
+                pts = pts @ pose[:3, :3].T + pose[:3, 3]
+            disp = np.empty((len(pts), 3), dtype=float)
+            for i, p in enumerate(pts):
+                renderer.SetWorldPoint(float(p[0]), float(p[1]), float(p[2]), 1.)
+                renderer.WorldToDisplay()
+                disp[i] = renderer.GetDisplayPoint()
+            a, b = disp[:-1, :2], disp[1:, :2]
+            seg = b-a
+            denom = np.sum(seg*seg, axis=1)
+            t = np.where(denom > 1e-12, np.sum((target-a)*seg, axis=1)/np.maximum(denom, 1e-12), 0.)
+            t = np.clip(t, 0., 1.)
+            proj = a+seg*t[:, None]
+            dists = np.linalg.norm(proj-target, axis=1)
+            idx = int(np.argmin(dists))
+            dist_px = float(dists[idx])
+            if dist_px <= radius:
+                depth = float(disp[idx, 2]*(1.-t[idx]) + disp[idx+1, 2]*t[idx])
+                key = (dist_px > 3.5*dpr, round(depth, 4), dist_px)
+                if best is None or key < best[0]:
+                    best = (key, wid)
+        return best[1] if best is not None else None
+
     def pick_at(self, x, y):
+        wid = self._pick_weld(x, y)
+        if wid is not None:
+            self.selection = None
+            self.weld_picked.emit(wid)
+            return
         picker = vtkCellPicker()
         picker.PickFromListOn()
         picker.SetTolerance(.0005)
@@ -147,6 +200,35 @@ class Viewport(QtInteractor):
         self.renderer.ResetCameraClippingRange()
         self.render()
 
+    def focus_weld(self, weld):
+        points = np.asarray([p.xyz for p in weld.points], float)
+        actor = self.weld_actors.get(weld.id)
+        if self.robot_mode and actor is not None:
+            pose = actor.user_matrix
+            points = points @ pose[:3, :3].T+pose[:3, 3]
+        center = (points.min(0)+points.max(0))*.5
+        forward = np.asarray(self.camera.direction)
+        up = np.asarray(self.camera.up)
+        axis = points[-1]-points[0]
+        if abs(axis @ forward) > .94*np.linalg.norm(axis):
+            # An end-on view would collapse the seam into a single point.
+            forward = np.cross(forward, up)
+            forward /= np.linalg.norm(forward)
+        right = np.cross(forward, up)
+        right /= np.linalg.norm(right)
+        up = np.cross(right, forward)
+        relative = points-center
+        half_width = abs(relative @ right).max()
+        half_height = abs(relative @ up).max()
+        aspect = self.height()/max(1, self.width())
+        margin = max(4., self.span*.009 if not self.robot_mode else 5.)
+        self.camera_position = (center-forward*max(self.span*3, 100.), center, up)
+        self.camera.parallel_projection = True
+        self.camera.parallel_scale = 1.38*max(half_height+margin, (half_width+margin)*aspect, 12.)
+        self.renderer.ResetCameraClippingRange()
+        self.render()
+        return tuple(center)
+
     def fit_workcell(self, points, direction):
         # Fit the geometry alone. The oversize floor must not shrink the cell.
         direction = np.asarray(direction)/np.linalg.norm(direction)
@@ -186,7 +268,7 @@ class Viewport(QtInteractor):
         width, height = np.ptp(xy, axis=0)
         self.camera.parallel_scale = .59*max(height, width*self.height()/max(1, self.width()))
 
-    def _annotation(self, data, color, opacity=1.):
+    def _annotation(self, data, color, opacity=1., *, layer=None):
         mapper = vtkPolyDataMapper()
         mapper.SetInputData(data)
         mapper.ScalarVisibilityOff()
@@ -196,14 +278,123 @@ class Viewport(QtInteractor):
         actor.GetProperty().SetOpacity(opacity)
         actor.GetProperty().LightingOff()
         actor.PickableOff()
-        self.overlay.AddActor(actor)
+        (self.overlay if layer is None else layer).AddActor(actor)
         return actor
+
+    def _frame_label(self, text, position, color="#193651", offset=(0, 0)):
+        actor = vtkBillboardTextActor3D()
+        actor.SetInput(text)
+        actor.SetPosition(*position)
+        actor.SetDisplayOffset(*offset)
+        prop = actor.GetTextProperty()
+        prop.SetFontFamilyToArial()
+        prop.SetFontSize(15)
+        prop.BoldOn()
+        prop.SetJustificationToCentered()
+        prop.SetVerticalJustificationToCentered()
+        prop.SetColor(*pv.Color(color).float_rgb)
+        prop.SetBackgroundColor(.98, .99, 1.)
+        prop.SetBackgroundOpacity(.88)
+        actor.PickableOff()
+        actor.UseBoundsOff()
+        self.guides.AddActor(actor)
+        self.frame_actors.append(actor)
+
+    def _triad(self, title, origin, basis):
+        length = self.span*.089
+        for axis, direction, color in zip("XYZ", basis.T, ("#ed3446", "#00975e", "#1673ff")):
+            arrow = pv.Arrow(start=origin, direction=direction, tip_length=.23,
+                             tip_radius=.065, shaft_radius=.018, scale=length)
+            self.frame_actors.append(self._annotation(arrow, color, layer=self.guides))
+            self._frame_label(axis, origin+direction*length*1.14, color)
+        self._frame_label(" "+title+" ", origin, offset=(0, -54 if title == "Robot Base" else -34))
+
+    def draw_guides(self, project, kin=None):
+        """Independent of path, picking, camera fitting and collision geometry."""
+        self.guides.RemoveAllViewProps()
+        self.frame_actors.clear()
+        self.reach_actors.clear()
+        self.carrier_guides.clear()
+        if not project.parts and not project.fixtures and not project.robots:
+            return
+        surface = bearing_surface(project)
+        origin = np.array([*surface.center_xy, surface.top_z])
+        merged = surface.holder_fixture is not None and np.linalg.norm(origin) < 1e-6
+        self._triad("WCS / Table" if merged else "WCS", np.zeros(3), np.eye(3))
+        if surface.holder_fixture and not merged:
+            basis = np.reshape(surface.holder_fixture.placement, (4, 4))[:3, :3]
+            self._triad("Table", origin, basis)
+        track = next((p for p in project.positioners if kin and p.carries_robot == kin.model.id
+                      and p.kind == "linear_track"), None)
+        if project.robots:
+            base = np.reshape(project.robots[0].base_matrix, (4, 4))
+            first = len(self.frame_actors)
+            self._triad("Robot Base", base[:3, 3], base[:3, :3])
+            if track:
+                self.carrier_guides.extend(self.frame_actors[first:])
+        if kin:
+            env = compute_reach_envelope(kin, surface.top_z)
+            t = np.linspace(0., 2*np.pi, 361)
+            unit = np.column_stack((np.cos(t), np.sin(t)))
+            for radius, color, width in ((env.max_radius_mm, "#27639e", 2.4),
+                                         (env.sweet_outer_mm, "#00878c", 2.1),
+                                         (env.sweet_inner_mm, "#00878c", 2.1),
+                                         (env.dead_radius_mm, "#b87630", 1.8)):
+                if radius <= 0.:
+                    continue
+                xy = unit*radius+env.shoulder_world_mm[:2]
+                data = line(np.column_stack((xy, np.full(len(t), surface.top_z+1.5))))
+                actor = self.add_mesh(data, color=color, opacity=.78, line_width=width, lighting=False,
+                                      pickable=False, reset_camera=False, render=False)
+                actor.UseBoundsOff()
+                self.reach_actors.append(actor)
+            if track:
+                self.carrier_guides.extend(self.reach_actors)
+                direction, shoulder, limits = rail_geometry(project, kin)
+                ends = shoulder+limits[:, None]*direction
+                rail = base[:3, 3]+limits[:, None]*direction
+                self._rail_line(rail, "#df9027")
+                angle = np.arctan2(direction[1], direction[0])
+                arc = angle+np.linspace(-np.pi/2, np.pi/2, 121)
+                for radius, color in ((env.max_radius_mm, "#27639e"), (env.sweet_outer_mm, "#00878c")):
+                    if radius <= 0:
+                        continue
+                    offsets = radius*np.column_stack((np.cos(arc), np.sin(arc)))
+                    outline = np.vstack([ends[1, :2]+offsets, ends[0, :2]-offsets, ends[1, :2]+offsets[0]])
+                    self._rail_line(np.column_stack((outline, np.full(len(outline), surface.top_z+1.5))), color)
+        self.update_guides()
+
+    def _rail_line(self, points, color):
+        actor = self._annotation(line(points), color, .72, layer=self.guides)
+        actor.GetProperty().SetLineWidth(2.)
+        actor.UseBoundsOff()
+        self.reach_actors.append(actor)
+
+    def move_carrier_guides(self, delta):
+        transform = vtkMatrix4x4()
+        transform.DeepCopy(tuple(delta.ravel()))
+        for actor in self.carrier_guides:
+            actor.SetUserMatrix(transform)
+
+    def update_guides(self):
+        for group, visible in ((self.frame_actors, self.show_frames), (self.reach_actors, self.show_reach)):
+            for actor in group:
+                actor.SetVisibility(visible)
 
     def _path(self, weld, report, active):
         radius = self.span*(.005 if active else .0038)
         coords = np.array([p.xyz for p in weld.points])
+        self.weld_pick_points[weld.id] = coords
         base = GREEN if report else (BLUE if active else "#009fbd")
-        self._annotation(line(coords).tube(radius=radius, n_sides=12), base)
+        if not weld.enabled:
+            self.weld_actors[weld.id] = self._annotation(line(coords).tube(radius=self.span*.0028),
+                                                          DISABLED, .78)
+            if active:
+                self._annotation(line(coords).tube(radius=self.span*.0052), GOLD, .55)
+            return
+        self.weld_actors[weld.id] = self._annotation(line(coords).tube(radius=radius, n_sides=12), base)
+        if active:
+            self._annotation(line(coords).tube(radius=radius*1.48, n_sides=12), GOLD, .42)
         if report:
             for a, b in zip(report.samples, report.samples[1:]):
                 if (a.hits or b.hits) and a.xyz != b.xyz:
@@ -244,13 +435,15 @@ class Viewport(QtInteractor):
                       line_width=3, color="#d6903b", render=False, pickable=False)
 
     def draw(self, project, geometry, active=None, reports=None, sample=None, reset=False,
-             *, preview=None):
+             *, preview=None, kin=None):
         self.robot_mode = False
         self.articulated_id = preview.part.id if preview else None
         self.motion_points = None
         self.renderer.clear_actors()
         self.overlay.RemoveAllViewProps()
         self.parts.clear()
+        self.weld_actors.clear()
+        self.weld_pick_points.clear()
         self.tools.clear()
         self.edge_cells, self.triangle_edges = {}, {}
         self.geometry = geometry
@@ -313,6 +506,7 @@ class Viewport(QtInteractor):
                 self.workshop_floor(self.fit_points[:, 2].min())
             else:
                 self.workshop_floor(lo[2])
+        self.draw_guides(project, kin)
         if preview:
             preview.annotate()
         if self.selection and self.selection[0] in self.parts and self.selection[0] != self.articulated_id:
@@ -328,7 +522,7 @@ class Viewport(QtInteractor):
         for w in project.welds:
             if self.show_paths:
                 self._path(w, reports.get(w.id), w is active)
-            if self.show_torch and w is active and not w.needs_recompute:
+            if self.show_torch and w is active and w.enabled and not w.needs_recompute:
                 self._preview(project, w, reports.get(w.id), sample)
         if reset:
             self.orient()
