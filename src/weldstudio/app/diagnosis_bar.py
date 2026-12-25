@@ -55,6 +55,10 @@ class DiagnosisBar(QFrame):
             control.setToolTip(hint)
             self.buttons[key] = control
             row.addWidget(control)
+        self.positioner_button = button("船形焊寻优", window.actions_by_key["optimize_positioner"].trigger)
+        self.positioner_button.setToolTip("优化变位机船形焊姿态，并复验单缝和整套转场")
+        self.positioner_button.hide()
+        row.addWidget(self.positioner_button)
         column.addLayout(row)
         self.reset()
 

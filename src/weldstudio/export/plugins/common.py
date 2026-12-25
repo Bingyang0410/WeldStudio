@@ -15,6 +15,36 @@ def identifier(raw, length):
     return clean[:length]
 
 
+def setup_stem(ir):
+    """Keep the full clamping suffix outside the controller's short identifier budget."""
+    key = ir.setup_info["setup_id"]
+    return identifier(ir.program_name[:-len(key)-1], 27)+"_"+key
+
+
+def controller_name(ir, length):
+    if not ir.setup_info:
+        return identifier(ir.program_name, length)
+    from hashlib import sha256
+    suffix = f"_{ir.arm_slot}" if hasattr(ir, "arm_slot") else ""
+    if length == 32 and suffix:
+        suffix = f"_ROB{ir.arm_slot}"
+    size = length-len(suffix)
+    key = ir.setup_info["setup_id"]
+    code = identifier(key, 64)
+    if len(code) > size or code != key.upper():
+        code = "S"+sha256(key.encode()).hexdigest()[:size-1].upper()
+    prefix = identifier(ir.program_name[:-len(key)-1], size)
+    room = size-len(code)-1
+    return (prefix[:room]+"_" if room > 0 else "")+code+suffix
+
+
+def setup_header(ir):
+    for key, value in ir.setup_info.items():
+        # Keep user labels inside one comment even for line breaks or LS delimiters.
+        clean = "".join(c if c.isprintable() else " " for c in value).replace(";", "；")
+        yield f"{key} = {clean}"
+
+
 def timestamp_utc(value):
     """Offline defaults are deterministic; normalize explicit offsets before formatting."""
     try:
@@ -76,8 +106,15 @@ def result(plugin, ir, name, lines, warnings=(), **metadata):
     notes.extend(warnings)
     metadata.update(point_count=len(ir.points), source_status=ir.source_status, unsafe=ir.unsafe,
                     code_counts=ir.code_counts, program_name=name)
-    return ExportResult(plugin.plugin_id, plugin.display_name, name+plugin.file_extension,
-                        text.encode("ascii"), text, "ascii", plugin.is_complete, tuple(notes), metadata)
+    filename = name+plugin.file_extension
+    encoding = "ascii"
+    if ir.setup_info:
+        encoding = "utf-8"
+        metadata.update(ir.setup_info)
+        if not hasattr(ir, "arm_slot"):
+            filename = setup_stem(ir)+plugin.file_extension
+    return ExportResult(plugin.plugin_id, plugin.display_name, filename,
+                        text.encode(encoding), text, encoding, plugin.is_complete, tuple(notes), metadata)
 
 
 def dual_header(ir):

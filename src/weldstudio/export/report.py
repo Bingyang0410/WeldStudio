@@ -8,6 +8,8 @@ import json
 
 from weldstudio.core.models import WeldError
 from weldstudio.welds.classify import classify_project_welds
+from weldstudio.welds.setups import active_setup
+from weldstudio.trajectory.positioner_opt import positioner_metrics
 from .base import ExportResult
 from .dual import DualTrajectoryIR, build_dual_ir
 from .ir import build_ir, require_current_source, require_exportable
@@ -16,13 +18,33 @@ DISCLAIMER = ("离散采样仿真仅覆盖已检站位，未验证连续扫掠�
               "严禁直接上机。时间为仿真运动时间，不含控制器等待、起收弧及实际加减速。")
 
 
+SETUP_FIELDS = ("setup_id", "setup_name", "flip_note")
+
+
+def _report_name(data, stem, fmt):
+    suffix = "_"+data["setup_id"] if "setup_id" in data else ""
+    return stem+suffix+"."+fmt
+
+
+def _setup_lines(data):
+    if "setup_id" not in data:
+        return []
+    return [f"## 装夹工步 · {_md(data['setup_id'])}", "",
+            f"**{_md(data['setup_name'])}**　{_md(data['flip_note'])}", ""]
+
+
 def report_data(project, solved, ir):
     require_exportable(solved, allow_unsafe=ir.unsafe)
     require_current_source(project, solved)
+    setup = active_setup(project)
+    expected = dict(setup_id=setup.id, setup_name=setup.name, flip_note=setup.flip_note) if setup else {}
+    if ir.setup_info != expected:
+        raise WeldError("ERR_EXPORT_UNSAFE", "报表工步与当前装夹不一致")
     if (solved.program.id != ir.program_id or len(ir.points) != len(solved.frames)
             or solved.report.status != ir.source_status or solved.report.code_counts != ir.code_counts):
         raise WeldError("ERR_EXPORT_UNSAFE", "报表与轨迹来源不一致")
     welds = []
+    seams = {w.id: w for w in project.welds}
     for summary in ir.weld_summaries:
         row = asdict(summary)
         process = row.pop("process")
@@ -31,6 +53,9 @@ def report_data(project, solved, ir):
         if summary.pass_index is None:
             for key in PASS_FIELDS:
                 del details[key]
+        targets = solved.program.segments[summary.segment_index].positioner_targets
+        for key, q in targets.items():
+            details.update(positioner_metrics(project, seams[summary.weld_id], key, q))
         welds.append(details)
     segments, t = [], 0.
     for index, group in groupby(ir.points, key=lambda p: p.segment_index):
@@ -48,7 +73,7 @@ def report_data(project, solved, ir):
     extra = {"correction": asdict(solved.correction)} if solved.correction is not None else {}
     if solved.correction and solved.correction_weld_ids is not None:
         extra["correction"]["target_weld_ids"] = solved.correction_weld_ids
-    return {**extra, "report-schema": "weldstudio/report/1", "project_name": project.name,
+    return {**ir.setup_info, **extra, "report-schema": "weldstudio/report/1", "project_name": project.name,
             "program_name": ir.program_name, "program_id": ir.program_id, "robot_name": ir.robot_name,
             "dof": ir.dof, "frame_ref": asdict(ir.frame_ref),
             "workstation": dict(parts=[p.name for p in project.parts],
@@ -69,7 +94,7 @@ def _markdown(data):
     cell = data["workstation"]
     ref = data["frame_ref"]
     axes = [f"{_md(p['id'])} ({_md(p['kind'])}, {p['axes']} 轴)" for p in cell["positioners"]]
-    lines = [f"# {_md(data['project_name'])} · 工艺与程序报表", ""]
+    lines = [f"# {_md(data['project_name'])} · 工艺与程序报表", "", *_setup_lines(data)]
     lines.extend(f"> **{_md(w)}**" for w in data["warnings"])
     lines.extend([
         f"- 程序 **{_md(data['program_name'])}** · {_md(data['program_id'])}",
@@ -99,6 +124,16 @@ def _markdown(data):
         row += [f"{w[k]:g}" for k in ("length_mm", "work_angle_deg", "travel_angle_deg", "voltage_v",
                                       "current_a", "speed_mm_s", "arc_start_s", "arc_end_s")]
         lines.append("| "+" | ".join([*row, "开启" if w["weave"] else "关闭"])+" |")
+    rotary = [w for w in data["welds"] if "positioner_angles_deg" in w]
+    if rotary:
+        lines.extend(["", "## 船形焊变位机目标角", "",
+                      "| 焊缝 | 变位机 | 目标角 (deg) | 原焊位 → 焊接焊位 | 与 +Z 夹角 |",
+                      "|---|---|---|---|---|"])
+        for w in rotary:
+            angles = " / ".join(f"A{i} {v:+.9f}°" for i, v in enumerate(w["positioner_angles_deg"], 1))
+            lines.append(f"| {_md(w['name'])} | {_md(w['positioner_id'])} | {angles} | "
+                         f"{w['before_position']} → {w['after_position']} | "
+                         f"{w['before_approach_z_deg']:.3f}° → {w['after_approach_z_deg']:.3f}° |")
     passes = [w for w in data["welds"] if "pass_index" in w]
     if passes:
         lines.extend(["", "## 多道焊明细", "",
@@ -146,10 +181,17 @@ def _csv(data):
             data = dict(data, target_weld_ids=json.dumps(correction["target_weld_ids"]))
         data = dict(data, correction_method=correction["method"], correction_confidence=correction["confidence"],
                     correction_offset_matrix=json.dumps(correction["offset_matrix"]))
+    if "setup_id" in data:
+        fields += SETUP_FIELDS
+    if any("positioner_angles_deg" in w for w in data["welds"]):
+        fields += ("positioner_id", "positioner_angles_deg", "before_position", "after_position",
+                   "before_approach_z_deg", "after_approach_z_deg")
     writer.writerow(fields)
     welds = {w["segment_index"]: w for w in data["welds"]}
     for segment in data["segments"]:
         row = {**data, **welds.get(segment["segment_index"], {}), **segment}
+        if "positioner_angles_deg" in row:
+            row["positioner_angles_deg"] = json.dumps(row["positioner_angles_deg"])
         writer.writerow(_csv_value(row.get(k)) for k in fields)
     return buffer.getvalue()
 
@@ -168,7 +210,7 @@ def export_report(project, solved, ir=None, *, fmt="md") -> ExportResult:
         text = _csv(data)
     else:
         raise WeldError("ERR_EXPORT_OPTION", f"未知报表格式 {fmt}")
-    return ExportResult("report_"+fmt, "工艺报表", "report."+fmt, text.encode("utf-8"), text,
+    return ExportResult("report_"+fmt, "工艺报表", _report_name(data, "report", fmt), text.encode("utf-8"), text,
                         "utf-8", True, ir.warnings, {"point_count": len(ir.points),
                                                   "source_status": ir.source_status, "unsafe": ir.unsafe})
 
@@ -232,7 +274,7 @@ def _dual_data(project, solved, ir):
                 b = barriers[e.sync_id-1]
                 row.update(b, sync_event=e.role, sync_point=e.point_index)
             segments.append(row)
-    return {"report-schema": "weldstudio/dual-report/1", "project_name": project.name,
+    return {**ir.arm_irs[ids[0]].setup_info, "report-schema": "weldstudio/dual-report/1", "project_name": project.name,
             "layout_mode": mode, "workstation": cell, "arms": arms, "welds": welds, "segments": segments,
             "strategy": solved.strategy, "arm_times_s": {r: ir.arm_irs[r].duration_s for r in ids},
             "duration_s": ir.duration_s, "single_arm_reference_s": ir.single_arm_reference_s,
@@ -250,7 +292,7 @@ def _dual_markdown(data):
     station = data["workstation"]
     axes = [f"{_md(a['id'])}（{_md(a['name'] or a['kind'])}，{' / '.join(a['units'])}）"
             for a in station["positioners"]]
-    lines = [f"# {_md(data['project_name'])} · 双臂联合工艺报表", "",
+    lines = [f"# {_md(data['project_name'])} · 双臂联合工艺报表", "", *_setup_lines(data),
              f"> **{data['disclaimer']}**", "", "## 工作站与节拍", "",
              f"- 构型 `{data['layout_mode']}`　分配策略 `{data['strategy']}`",
              f"- 工件　{'、'.join(map(_md, station['parts'])) or '无'}",
@@ -307,6 +349,8 @@ def _dual_csv(data):
               "speedup_ratio", "balance_ratio", "mirror_pair_count", "sync_count", "total_wait_s", "min_clearance_mm",
               "observed_min_saddle_gap_mm", "min_saddle_gap_mm", "source_status", "sample_count", "workstation",
               "disclaimer")
+    if "setup_id" in data:
+        fields += SETUP_FIELDS
     writer.writerow(fields)
     cell = json.dumps(data["workstation"], ensure_ascii=False)
     for segment in data["segments"]:
@@ -332,7 +376,7 @@ def export_dual_report(project, dual_solved, dual_ir=None, *, fmt="md") -> Expor
         text = _dual_csv(data)
     else:
         raise WeldError("ERR_EXPORT_OPTION", f"未知报表格式 {fmt}")
-    return ExportResult("dual_report_"+fmt, "双臂联合工艺报表", "dual_report."+fmt, text.encode("utf-8"),
+    return ExportResult("dual_report_"+fmt, "双臂联合工艺报表", _report_name(data, "dual_report", fmt), text.encode("utf-8"),
                         text, "utf-8", True, ir.warnings, dict(point_count=data["point_count"],
                         source_status=ir.source_status, unsafe=False, sync_count=data["sync_count"],
                         duration_s=ir.duration_s, speedup_ratio=ir.speedup_ratio))

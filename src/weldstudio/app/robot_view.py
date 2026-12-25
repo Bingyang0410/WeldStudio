@@ -7,7 +7,8 @@ import pyvista as pv
 from vtkmodules.vtkCommonMath import vtkMatrix4x4
 from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
 
-from weldstudio.collision.scene import arm_key, _fixture_mesh, _platform, _positioner_pose, carrier_motion
+from weldstudio.collision.scene import (arm_key, _fixture_mesh, _positioner_pose, carrier_motion,
+                                        positioner_meshes_for, has_tilt_link, tilt_pose)
 from weldstudio.collision.torch import envelopes
 from weldstudio.core.models import DUAL_PE_CODES, PE_COLLISION
 from weldstudio.trajectory.dual_plan import DualSolvedTrajectory
@@ -59,8 +60,9 @@ class RobotView:
             color = "#da8733" if p.carries_robot else "#275276"
             if self.dual and p.carries_robot == self.kins[1].model.id:
                 color = "#159b8a"
-            self.add("positioner:"+p.id, _platform(p.kind, p.carries_robot is not None),
-                     color, edges=bool(p.carries_robot))
+            for key, mesh in positioner_meshes_for(p).items():
+                self.add("positioner:"+key, mesh, color if key == p.id else "#448b99",
+                         edges=bool(p.carries_robot))
         self.tcp_labels = {uid: tool["label"] for uid, tool in self.tools.items()}
         primary = self.tools[self.kin.model.id]
         self.tcp_label, self.tcp_actors = primary["label"], primary["actors"]
@@ -245,6 +247,9 @@ class RobotView:
         platforms = {p.id: _positioner_pose(p, self.parents[p.parent], axes.get(p.id, self.axes_home[p.id]))
                      for p in self.project.positioners}
         deltas = {k: m @ np.linalg.inv(self.zero[k]) for k, m in platforms.items()}
+        for p in self.project.positioners:
+            if has_tilt_link(p):
+                platforms[p.id+":tilt"] = tilt_pose(platforms[p.id], axes.get(p.id, self.axes_home[p.id]))
         for carrier in self.carriers.values():
             if carrier:
                 v.move_carrier_guides(deltas[carrier.pos.id], carrier.pos.id)
@@ -295,9 +300,13 @@ class RobotView:
         self._last_tcp = self.tcps.get(self.kin.model.id)
         self.update_tcp_frame()
         for weld, actor in self.welds:
-            actor.user_matrix = deltas.get(self.mounts.get(weld.part_id), np.eye(4))
-            selected = weld.id == self.active_weld_id
-            actor.visibility = v.show_paths and (selected or not self.paths or not weld.enabled)
+            table = self.mounts.get(weld.part_id)
+            actor.user_matrix = deltas.get(table, np.eye(4))
+            if table:
+                coords = np.asarray([p.xyz for p in weld.points])
+                v.weld_pick_points[weld.id] = coords @ deltas[table][:3, :3].T + deltas[table][:3, 3]
+            selected = weld.id == self.active_weld_id and (weld.enabled or not self.project.active_setup_id)
+            actor.visibility = v.show_paths and (selected or not self.paths or not weld.enabled or bool(table))
             if self.dual_assignment:
                 color = GOLD if selected and weld.enabled else assignment_badge(self.dual_assignment, weld)[1]
                 opacity = 1. if weld.enabled else .78

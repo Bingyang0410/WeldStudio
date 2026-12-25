@@ -4,7 +4,7 @@ Matrices map child to parent with column vectors. T_world_user specifies the
 user frame in world coordinates. Exported TCP coordinates are T_user_tcp.
 W, P, R are extrinsic X, Y, Z rotations in degrees (Rz(R) Ry(P) Rx(W)).
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import atan2, degrees, hypot, isfinite
 from typing import Literal
 
@@ -15,6 +15,7 @@ from weldstudio.core.models import DUAL_PHASES, IDENTITY, PHASES, SYNC_WAIT_PHAS
 from weldstudio.core.schema import check_matrix
 from weldstudio.robot.kinematics import world_tcp
 from weldstudio.trajectory.program import pass_weld
+from weldstudio.welds.setups import require_setup_scope
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,7 @@ class TrajectoryIR:
     warnings: tuple[str, ...]
     external_units: dict[str, tuple[str, ...]]
     joint_units: tuple[str, ...]
+    setup_info: dict[str, str] = field(default_factory=dict, kw_only=True)
 
 
 def _matrix(value):
@@ -255,6 +257,9 @@ def _build_ir(project, solved, robot, *, program_name=None, uframe_num=1, utool_
                     for k, v in external_units.items())):
             _unsafe(f"外轴向量不完整 P[{i}]")
         axes = {k: tuple(map(float, f.positioner_joints[k])) for k in external_units}
+        for key, target in segment.positioner_targets.items():
+            if axes.get(key) != tuple(target):
+                _unsafe("变位机实测角度与焊接段目标不一致")
         world = _matrix(f.tcp_matrix)
         recorded = _matrix(sample.matrix)
         actual = world_tcp(solved.kin, q, solved.base_at(axes), tcp)
@@ -282,6 +287,18 @@ def _build_ir(project, solved, robot, *, program_name=None, uframe_num=1, utool_
                               motion, q, axes, xyz, wpr, tuple(map(tuple, local.tolist())),
                               segment.speed_mm_s, joint_speed_pct, process, event, f.status, f.t_s,
                               segment.pass_index))
-    return TrajectoryIR(program_name or project.name, program.id, robot.name, len(units), ref,
+    setup_info = {}
+    name = program_name or project.name
+    if project.active_setup_id:
+        try:
+            setup = require_setup_scope(project)
+        except WeldError as exc:
+            _unsafe(str(exc))
+        setup_info = dict(setup_id=setup.id, setup_name=setup.name, flip_note=setup.flip_note)
+        if not isinstance(name, str):
+            raise WeldError("ERR_EXPORT_OPTION", "名称必须为字符串")
+        if not name.casefold().endswith("_"+setup.id.casefold()):
+            name += "_"+setup.id
+    return TrajectoryIR(name, program.id, robot.name, len(units), ref,
                         tuple(points), tuple(summaries), solved.report.status, solved.report.code_counts,
-                        solved.duration_s, allow_unsafe, warnings, external_units, units)
+                        solved.duration_s, allow_unsafe, warnings, external_units, units, setup_info=setup_info)

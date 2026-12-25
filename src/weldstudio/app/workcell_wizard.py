@@ -91,6 +91,8 @@ def prepare_workcell(window, spec, cache=None):
         p.parts = deepcopy(window.project.parts)
         p.welds = deepcopy(window.project.welds)
         p.settings = deepcopy(window.project.settings)
+        p.setups = deepcopy(window.project.setups)
+        p.active_setup_id = window.project.active_setup_id
         geometry = {part.id: window.geometry[part.id] for part in p.parts}
     elif spec.part_mode == "file":
         if not spec.part_path:
@@ -113,7 +115,12 @@ def prepare_workcell(window, spec, cache=None):
     if torch_changed:
         p.cell.tcp_matrix = torch_mount(p.cell)
     if p.parts and spec.auto_center:
-        center_on_table(p, geometry)
+        move = center_on_table(p, geometry)
+        for setup in p.setups:
+            for pid in move.part_ids:
+                matrix = np.reshape(setup.part_matrices[pid], (4, 4)).copy()
+                matrix[:3, 3] += move.shift_mm
+                setup.part_matrices[pid] = tuple(matrix.ravel().tolist())
     options = dict(table_preset=spec.table_preset, custom_table_mm=spec.custom_table_mm,
                    add_risers=spec.add_risers, anchor=(0., 0., 0.))
     if spec.layout_mode in ("dual_floor_opposed", "dual_gantry_inverted"):

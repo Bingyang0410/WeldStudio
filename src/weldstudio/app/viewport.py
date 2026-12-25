@@ -544,7 +544,7 @@ class Viewport(QtInteractor):
         reports = reports or {}
         for w in project.welds:
             if self.show_paths:
-                self._path(w, reports.get(w.id), w is active)
+                self._path(w, reports.get(w.id), w is active and (w.enabled or not project.active_setup_id))
             if self.show_torch and w is active and w.enabled and not w.needs_recompute:
                 self._preview(project, w, reports.get(w.id), sample)
         if reset:

@@ -13,6 +13,7 @@ from weldstudio.trajectory.diagnostics import AutoHealResult, auto_heal_plan
 from weldstudio.trajectory.dual_plan import DualSolvedTrajectory, plan_dual_program
 from weldstudio.trajectory.optimize import optimize_torch_angles
 from weldstudio.trajectory.plan import plan_program
+from weldstudio.trajectory.positioner_opt import optimize_positioner, PositionerOptimizationResult
 
 
 @dataclass(frozen=True)
@@ -34,16 +35,23 @@ class DualScan:
     solved: DualSolvedTrajectory
 
 
+@dataclass(frozen=True)
+class PositionerScan:
+    source: tuple
+    result: PositionerOptimizationResult
+
+
 class ScanWorker(QObject):
     progress = Signal(int, int, int)
     heal_progress = Signal(int, str, int, int)
     finished = Signal(int, object)
 
     def __init__(self, version, project, program, axes, limits, correction=None, targets=None, optimize_id=None,
-                 heal=False, dual_strategy=None, resolve_conflicts=True):
+                 heal=False, dual_strategy=None, resolve_conflicts=True, boat=False):
         super().__init__()
         self.task_version = version
         self.heal = heal
+        self.boat = boat
         self.dual_strategy = dual_strategy
         self.resolve_conflicts = resolve_conflicts
         self.snapshot = deepcopy((project, program, axes, limits, correction, targets, optimize_id))
@@ -58,6 +66,14 @@ class ScanWorker(QObject):
         v = self.task_version
         try:
             project, program, axes, limits, correction, targets, optimize_id = self.snapshot
+            if self.boat:
+                model = project.robots[0]
+                kin = load_robot(model, project.assets)
+                result = optimize_positioner(
+                    project, model, kin, joint_limits=limits, cancel_check=self.stop.is_set,
+                    progress_cb=lambda n, total: self.progress.emit(v, n, total))
+                self.finished.emit(v, PositionerScan((project, axes, limits, correction, targets), result))
+                return
             if self.dual_strategy is not None:
                 chains = [load_robot(r, project.assets) for r in project.robots]
                 fixed = {p.id: axes[p.id] for p in project.positioners
@@ -145,7 +161,9 @@ class ScanJobs(QObject):
         thread = QThread(self)
         self.jobs[thread] = worker
         worker.moveToThread(thread)
-        thread.started.connect(worker.run)
+        # A cancelled search can finish immediately. Start inside the event
+        # loop so quit() cannot race its initialization.
+        thread.started.connect(worker.run, Qt.QueuedConnection)
         worker.progress.connect(self._progress, Qt.QueuedConnection)
         worker.heal_progress.connect(self._heal_progress, Qt.QueuedConnection)
         worker.finished.connect(self._finished, Qt.QueuedConnection)
@@ -173,6 +191,9 @@ class ScanJobs(QObject):
     @Slot()
     def _retire(self):
         thread = self.sender()
+        # QThread.finished precedes native thread-local cleanup. Keep both
+        # Python wrappers alive until Qt has completed deferred deletions.
+        thread.wait()
         self.jobs.pop(thread, None)
         thread.deleteLater()
 

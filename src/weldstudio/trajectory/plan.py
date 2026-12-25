@@ -14,6 +14,7 @@ from weldstudio.core.models import (
     PE_JOINT_LIMIT, PE_IK_NO_CONVERGE,
     PE_NOT_CHECKED, Program, WeldError,
 )
+from weldstudio.core.schema import validate_rotary_target
 from weldstudio.correction import apply_correction
 from weldstudio.correction.apply import correction_targets
 from weldstudio.welds.creator import transform_weld
@@ -44,7 +45,10 @@ def _weld_geometry(project, welds):
               w.work_angle_deg, w.travel_angle_deg, settings.get(w.settings["weld_process"]))
              for w in welds]
     # Also invalidate an enabled-only plan when an excluded seam is switched back on.
-    return poses, tuple((w.id, w.enabled) for w in project.welds)
+    state = poses, tuple((w.id, w.enabled) for w in project.welds)
+    if project.setups or project.active_setup_id:
+        return (*state, project.active_setup_id, project.setups)
+    return state
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,7 @@ class SolvedTrajectory:
     correction: CorrectionResult | None = None
     correction_weld_ids: tuple | None = None
     carrier: CarrierMotion | None = field(default=None, repr=False, compare=False)
+    checked_axes: tuple = field(default=(), repr=False, compare=False)
 
     def base_at(self, axes):
         return self.base if self.carrier is None else self.carrier.delta(axes) @ self.base
@@ -71,6 +76,12 @@ class SolvedTrajectory:
     def matches_source(self, project, robot):
         if not self.source_inputs:
             return False
+        if self.checked_axes:
+            if len(self.checked_axes) != len(self.frames) or any(
+                    dict(saved) != f.positioner_joints for saved, f in zip(self.checked_axes, self.frames)):
+                return False
+            if any(p.id == self.program.id and p != self.program for p in project.programs):
+                return False
         welds = {w.id: w for w in project.welds}
         ids = [s.weld_id for s in self.program.segments if s.phase == "weld"]
         if any(uid not in welds or not welds[uid].enabled for uid in ids):
@@ -296,10 +307,13 @@ class _Planner:
             status = CollisionReport("", [sample]).status
             frames.append(SolvedFrame(t, i, seg.phase, seg.weld_id, sample.joints, axes,
                                       np.reshape(sample.matrix, (4, 4)), sample.diagnostics, status))
+        checked_axes = ()
+        if any(s.positioner_targets for s in self.program.segments):
+            checked_axes = tuple(tuple((k, tuple(q)) for k, q in f.positioner_joints.items()) for f in frames)
         return SolvedTrajectory(self.program, tuple(frames), CollisionReport(self.program.id, self.samples),
                                 self.scene.kin, self.scene.base, self.scene.flange_tcp, self.cancelled,
                                 tuple(self.retried), tuple(self.lifted), source_inputs, tuple(self.rrt),
-                                carrier=self.scene.carrier_motion)
+                                carrier=self.scene.carrier_motion, checked_axes=checked_axes)
 
 
 def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_speed_mm_s=None,
@@ -316,6 +330,11 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
     millimetres at 500 mm/s, with independent 5 mm collision sampling.
     """
     welds = list(welds)
+    if project.active_setup_id:
+        from weldstudio.welds.setups import require_setup_scope
+        allowed = set(require_setup_scope(project).weld_ids)
+        if any(w.id not in allowed for w in welds):
+            raise WeldError("ERR_PROGRAM", "不能规划其他工步的焊缝")
     disabled = {w.id for w in project.welds if not w.enabled}
     if (any(not w.enabled or w.id in disabled for w in welds)
             or program and any(s.weld_id in disabled for s in program.segments)):
@@ -374,6 +393,25 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
             targets = [targets]*len(welds)
     if len(targets) != len(welds):
         raise WeldError("ERR_PROGRAM", "变位机目标数与焊缝数不一致")
+    # A stored rotary target overrides the panel's common angle for that weld
+    # only. Keep independent carrier stationing and all other external axes.
+    if any(s.positioner_targets for s in segments):
+        by_weld = {}
+        for segment in segments:
+            saved = segment.positioner_targets
+            if segment.phase == "weld":
+                if by_weld.setdefault(segment.weld_id, saved) != saved:
+                    raise WeldError("ERR_PROGRAM", "同缝多道角度不一致")
+            elif saved:
+                raise WeldError("ERR_PROGRAM", "分缝目标角只能写入焊接段")
+        targets = [dict(t) for t in targets]
+        for i, weld in enumerate(welds):
+            for key, q in by_weld.get(weld.id, {}).items():
+                pos = scene.options.get(key)
+                if not pos or scene.mounts.get(weld.part_id) != key:
+                    raise WeldError("ERR_REFERENCE", f"{weld.name} 未装夹在指定变位机上")
+                validate_rotary_target(pos.kind, pos.carries_robot, list(map(vars, pos.axes)), q)
+                targets[i][key] = tuple(q)
     planner.append(0, [_joint_station(scene, home, planner.axes)], [0.])
     for i, (source, weld, pass_index, spec) in enumerate(runs):
         axes = {**planner.axes, **{key: tuple(v) for key, v in targets[source].items()}}

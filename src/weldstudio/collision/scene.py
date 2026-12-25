@@ -61,6 +61,27 @@ def _platform(kind, carrier=False):
     return trimesh.creation.cylinder(radius=85, height=20, sections=32).apply_translation([0, 0, -10])
 
 
+def has_tilt_link(pos):
+    return (pos.kind == "positioner_2axis" and pos.carries_robot is None and len(pos.axes) == 2
+            and all(a.kind == "revolute" for a in pos.axes))
+
+
+def positioner_meshes_for(pos):
+    """Split the original 20 mm disc at the bearing. Only the face follows A2."""
+    if has_tilt_link(pos):
+        face = trimesh.creation.cylinder(radius=85, height=12, sections=32).apply_translation([0, 0, -6])
+        tilt = trimesh.creation.cylinder(radius=85, height=8, sections=32).apply_translation([0, 0, -16])
+        return {pos.id: face, pos.id+":tilt": tilt}
+    return {pos.id: _platform(pos.kind, pos.carries_robot is not None)}
+
+
+def tilt_pose(platform, values):
+    # Undo only the final local-Z spin, retaining the A2 bearing offset.
+    m = platform.copy()
+    m[:3, :3] = platform[:3, :3] @ Rotation.from_euler("z", -values[1], degrees=True).as_matrix()
+    return m
+
+
 def _positioner_pose(pos, parent, values):
     if len(values) != len(pos.axes) or not pos.axes or not np.isfinite(values).all():
         raise WeldError("ERR_JOINT_VECTOR", pos.id)
@@ -234,8 +255,12 @@ class StaticScene:
             if pos.parent not in self.parents:
                 raise WeldError("ERR_REFERENCE", pos.parent)
             platform = (positioner_meshes or {}).get(pos.id)
-            register("positioner:"+pos.id, pos.kind+"/"+pos.id,
-                     _platform(pos.kind, pos.carries_robot is not None) if platform is None else platform)
+            meshes = positioner_meshes_for(pos) if platform is None else {pos.id: platform}
+            for key, mesh in meshes.items():
+                register("positioner:"+key, pos.kind+"/"+key, mesh)
+            if len(meshes) == 2:
+                # The two parts touch only at their common bearing face.
+                self.allowed_pairs |= {_pair("positioner:"+pos.id, "positioner:"+pos.id+":tilt")}
             self.platform_home[pos.id] = _positioner_pose(
                 pos, self.parents[pos.parent], tuple(a.home for a in pos.axes))
             self._inverse_home[pos.id] = np.linalg.inv(self.platform_home[pos.id])
@@ -272,6 +297,9 @@ class StaticScene:
             else:
                 frame, deltas[uid] = home, np.eye(4)
             platforms[uid] = frame
+            if has_tilt_link(pos):
+                q = supplied[uid] if uid in supplied else tuple(a.home for a in pos.axes)
+                platforms[uid+":tilt"] = tilt_pose(frame, q)
         return platforms, deltas, diagnostics
 
 

@@ -5,7 +5,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from weldstudio.core.models import WeldError
-from .common import (check_options, draft_lines, dual_header, sync_at, external_values, identifier, number,
+from .common import (check_options, draft_lines, dual_header, setup_header, sync_at, external_values, controller_name, number,
                      pass_label, process_numbers, result, schedule_label, timestamp_utc)
 
 
@@ -104,10 +104,10 @@ class AbbRapid:
         ref = ir.frame_ref
         if not ref.utool_num or not ref.uframe_num:
             raise WeldError("ERR_EXPORT_OPTION", "tool0 和 wobj0 为系统保留数据，请选择 1–99")
-        name = identifier(ir.program_name, 32)
+        name = controller_name(ir, 32)
         tool, obj = f"tool{ref.utool_num}", f"wobj{ref.uframe_num}"
         schedules = process_numbers(ir)
-        lines = [f"MODULE {name}", *("    ! "+s for s in dual_header(ir)), "    ! WeldStudio sampled simulation",
+        lines = [f"MODULE {name}", *("    ! "+s for s in (*dual_header(ir), *setup_header(ir))), "    ! WeldStudio sampled simulation",
                  "    ! NOT VERIFIED ON CONTROLLER - DO NOT RUN ON REAL EQUIPMENT",
                  *("    ! "+s for s in draft_lines(ir)),
                  f"    ! {timestamp_utc(timestamp):%Y-%m-%d %H:%M:%S} UTC",

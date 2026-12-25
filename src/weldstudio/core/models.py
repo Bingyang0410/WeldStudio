@@ -215,6 +215,7 @@ class ProgramSegment:
     process: str | None = None
     id: str = field(default_factory=uid)
     pass_index: int | None = None  # zero-based within the bound process
+    positioner_targets: dict[str, tuple[float, ...]] = field(default_factory=dict)  # weld dwell, deg
 
 
 @dataclass
@@ -233,6 +234,35 @@ class CorrectionResult:
 
 
 @dataclass
+class WeldSetup:
+    """Absolute part poses and an ordered, exclusive set of welds for one clamping."""
+    id: str
+    name: str
+    part_matrices: dict[str, tuple[float, ...]]
+    weld_ids: list[str]
+    flip_note: str = ""
+    source: str = "auto"
+
+    def __post_init__(self):
+        from .schema import check_matrix
+        import re
+        def valid_key(value):
+            return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value)
+
+        if (not valid_key(self.id)
+                or not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 256
+                or self.source not in ("auto", "manual") or not isinstance(self.flip_note, str)
+                or len(self.flip_note) > 2048 or not isinstance(self.part_matrices, dict)
+                or not isinstance(self.weld_ids, (list, tuple))
+                or not all(map(valid_key, self.part_matrices)) or not all(map(valid_key, self.weld_ids))):
+            raise WeldError("ERR_SCHEMA", "工步编号、名称、来源或装夹信息无效")
+        for matrix in self.part_matrices.values():
+            check_matrix(matrix)
+        self.part_matrices = {k: tuple(v) for k, v in self.part_matrices.items()}
+        self.weld_ids = list(dict.fromkeys(self.weld_ids))
+
+
+@dataclass
 class Project:
     name: str = "未命名工程"
     parts: list[Workpiece] = field(default_factory=list)
@@ -244,6 +274,8 @@ class Project:
     fixtures: list[Fixture] = field(default_factory=list)
     programs: list[Program] = field(default_factory=list)
     assets: dict[str, bytes] = field(default_factory=dict)
+    setups: list[WeldSetup] = field(default_factory=list)
+    active_setup_id: str | None = None
 
     @property
     def asset_records(self) -> list[AssetRecord]:

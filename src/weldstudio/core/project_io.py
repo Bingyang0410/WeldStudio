@@ -2,6 +2,7 @@
 import json
 from dataclasses import asdict
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
@@ -10,7 +11,7 @@ from zlib import error as ZlibError
 from .assets import COMPONENT_FORMATS, MAX_COMPONENT_BYTES, validate_urdf
 from .models import (
     ANGLE_UNIT, LENGTH_UNIT, Fixture, PassSpec, Positioner, PositionerAxis, Program, ProgramSegment,
-    Project, RobotCell, RobotModel, WeldError, WeldPoint, WeldProcess, WeldSeam, Workpiece,
+    Project, RobotCell, RobotModel, WeldError, WeldPoint, WeldProcess, WeldSeam, WeldSetup, Workpiece,
 )
 from .schema import EXTENSIONS, PROGRAM_VERSION, ROBOT_VERSION, SCHEMAS, validate
 
@@ -58,6 +59,10 @@ def _documents(project):
                                  units=LENGTH_UNIT, angleUnits=ANGLE_UNIT),
             "welds.json": list(map(asdict, project.welds)),
             "settings.json": list(map(asdict, project.settings)), "cell.json": asdict(project.cell)}
+    if project.setups:
+        docs["project.json"]["setups"] = list(map(asdict, project.setups))
+    if project.active_setup_id is not None:
+        docs["project.json"]["active_setup_id"] = project.active_setup_id
     # Omit redundant defaults so old closed-schema readers accept single-pass projects.
     for weld in docs["welds.json"]:
         if weld["part_ids"] == () or (weld["part_id"] is not None and weld["part_ids"] == (weld["part_id"],)):
@@ -97,6 +102,8 @@ def _documents(project):
                                 "programs": list(map(asdict, project.programs))}
         for program in docs["program.json"]["programs"]:
             for segment in program["segments"]:
+                if not segment["positioner_targets"]:
+                    del segment["positioner_targets"]
                 if segment["pass_index"] is None:
                     del segment["pass_index"]
     return docs
@@ -140,12 +147,21 @@ def save_project(project, path):
     _check_sizes({name: len(raw) for name, raw in files.items()})
     _check_robots(project)
 
+    def write_archive(target):
+        with ZipFile(target, "w", ZIP_DEFLATED) as z:
+            for k, data in files.items():
+                z.writestr(k, data)
+
+    if isinstance(path, BytesIO):
+        path.seek(0)
+        path.truncate()
+        write_archive(path)
+        path.seek(0)
+        return
     with NamedTemporaryFile(dir=Path(path).parent, delete=False) as tmp:
         temp = Path(tmp.name)
     try:
-        with ZipFile(temp, "w", ZIP_DEFLATED) as z:
-            for k, data in files.items():
-                z.writestr(k, data)
+        write_archive(temp)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
@@ -211,6 +227,8 @@ def _restore(docs, parts, assets):
                       cell=RobotCell(**_tuples(docs["cell.json"], "tcp_matrix")),
                       settings=[WeldProcess(**{**s, "passes": tuple(PassSpec(**p) for p in s.get("passes", []))})
                                 for s in docs["settings.json"]])
+    project.setups = [WeldSetup(**s) for s in docs["project.json"].get("setups", [])]
+    project.active_setup_id = docs["project.json"].get("active_setup_id")
     for w in docs["welds.json"]:
         w["part_ids"] = tuple(w.get("part_ids", ()))
         for p in w["points"]:
@@ -232,6 +250,9 @@ def _restore(docs, parts, assets):
         project.fixtures = [Fixture(**_tuples(f, "holds", "placement")) for f in station["fixtures"]]
     if "program.json" in docs:
         for prog in docs["program.json"]["programs"]:
+            for s in prog["segments"]:
+                if "positioner_targets" in s:
+                    s["positioner_targets"] = {key: tuple(q) for key, q in s["positioner_targets"].items()}
             prog["segments"] = [ProgramSegment(**_tuples(s, "joints")) for s in prog["segments"]]
             project.programs.append(Program(**_tuples(prog, "home_joints")))
     return project

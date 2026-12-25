@@ -28,6 +28,7 @@ from weldstudio.robot.dual_arm import STRATEGY_NAMES, DualAssignmentResult
 from weldstudio.robot.platforms import build_stable_workcell, mount_platform_preset, visible_bounds
 from weldstudio.trajectory.diagnostics import add_risers
 from weldstudio.trajectory.program import process_for
+from weldstudio.welds import setups
 from weldstudio.welds.classify import classify_project_welds, classify_weld, find_similar_welds
 from weldstudio.welds.sequencing import apply_weld_order, order_welds
 from weldstudio.welds.creator import center_and_ground_parts, from_edge
@@ -72,7 +73,18 @@ class MainWindow(QMainWindow):
         self.tree.currentItemChanged.connect(self._current)
         self.tree.itemChanged.connect(self._checked)
         self.properties = Properties(self)
-        self.left = self._dock("工程与特征", self.tree, Qt.LeftDockWidgetArea)
+        navigation = QWidget()
+        column = QVBoxLayout(navigation)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        self.setup_combo = QComboBox()
+        self.setup_combo.setAccessibleName("装夹工步")
+        self.setup_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setup_combo.setStyleSheet("QComboBox { padding:8px; background:#e7f2ff; color:#145798; font-weight:600; }")
+        self.setup_combo.currentIndexChanged.connect(self._switch_setup)
+        column.addWidget(self.setup_combo)
+        column.addWidget(self.tree)
+        self.left = self._dock("工程与特征", navigation, Qt.LeftDockWidgetArea)
         self.right = self._dock("属性与工艺", self.properties, Qt.RightDockWidgetArea)
         self._diagnostics()
         self.station = Workstation(self)
@@ -153,6 +165,12 @@ class MainWindow(QMainWindow):
                self.sequence_welds, toolbar=False)
         action(work, "thermal_balanced", "焊缝顺序规划：热分散防变形", "path",
                partial(self.sequence_welds, "thermal_balanced"), toolbar=False)
+        action(work, "process_library", "船舶工艺库与自动匹配…", "settings",
+               self.open_process_library, toolbar=False)
+        action(work, "auto_split_setups", "自动拆分双面翻身工步", "flip",
+               self.auto_split_double_sided_setups, toolbar=False)
+        action(work, "new_setup", "新建自定义工步…", "new", self.create_custom_setup, toolbar=False)
+        action(work, "delete_setup", "删除当前工步…", "trash", self.delete_setup, toolbar=False)
         # Keep the submenu owned by the window across project and menu rebuilds.
         self.dual_menu = QMenu("双臂焊缝分配", self)
         work.addMenu(self.dual_menu)
@@ -198,6 +216,8 @@ class MainWindow(QMainWindow):
         bar.widgetForAction(scan).setObjectName("run")
         action(robot, "cancel_scan", "取消扫描", "stop", lambda: self.station.cancel())
         action(robot, "optimize", "姿态避碰寻优", "auto", self.optimize_selected_weld_angles, "F9", False)
+        action(robot, "optimize_positioner", "优化变位机船形焊姿态", "auto",
+               self.optimize_positioner, toolbar=False)
         action(robot, "correction", "传感纠偏 (手动 / 触测 / ICP)…", "settings", self.sensor_dialog, toolbar=False)
         action(robot, "clear_correction", "清除纠偏", "flip", self.clear_sensor_correction, toolbar=False)
         for key, title in [("iso", "适应窗口"), ("front", "正视"), ("top", "俯视"), ("end", "端视")]:
@@ -540,6 +560,8 @@ class MainWindow(QMainWindow):
         if not self.project.parts and self.project.name == "未命名工程":
             self.project.name = Path(path).stem
         self.project.parts.append(part)
+        for setup in self.project.setups:
+            setup.part_matrices[part.id] = part.matrix
         self.modified()
         self.invalidate()
         if self.station.kin:
@@ -582,6 +604,8 @@ class MainWindow(QMainWindow):
         if not self.project.parts and self.project.name == "未命名工程":
             self.project.name = tree.name
         self.project.parts.extend(parts)
+        for setup in self.project.setups:
+            setup.part_matrices.update({p.id: p.matrix for p in parts})
         self.geometry.update(geometry)
         self.modified()
         self.invalidate()
@@ -612,8 +636,22 @@ class MainWindow(QMainWindow):
                 self.log(f"{w.name}    {closed}交线    /    {len(w.points)} 点    /    长度 {w.length:.3f} mm")
         return new
 
+    def open_process_library(self):
+        from .process_library_dialog import ProcessLibraryDialog
+        if self.station.busy:
+            raise WeldError("ERR_PROGRAM", "请等待扫描完成再匹配工艺")
+        dialog = ProcessLibraryDialog(self)
+        try:
+            dialog.exec()
+            return dialog.applied
+        finally:
+            dialog.deleteLater()
+
     def start_auto_heal(self):
         return self.station.start_heal()
+
+    def optimize_positioner(self):
+        return self.station.start_positioner()
 
     def apply_diagnostic_action(self, action_id):
         station = self.station
@@ -720,6 +758,94 @@ class MainWindow(QMainWindow):
             write_csv(path, self.project.welds)
             self.log(f"已导出 {path}")
 
+    def _setup_changed(self, message):
+        self.correction = self.correction_weld_ids = None
+        self.station.last_optimization = None
+        self.clear_pick()
+        self.hecz_preview.select(None)
+        self.selected = ("welds_root", None)
+        self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+            if self.station.is_dual:
+                self.summary.setText(self.station.home_summary)
+        self.properties.show_object(self.selected)
+        self.modified()
+        self.draw(reset=True)
+        item = setups.active_setup(self.project)
+        if item:
+            message += f"    ·    {item.name}    ·    {len(item.weld_ids)} 条    ·    {item.flip_note}"
+        self.log(message)
+
+    def auto_split_double_sided_setups(self):
+        if not self.project.welds:
+            raise WeldError("ERR_PROGRAM", "请先识别或创建焊缝")
+        items = setups.auto_split_double_sided_setups(self.project, self.geometry)
+        self.project.setups = items
+        self.project.active_setup_id = None
+        setups.activate_setup(self.project, items[0].id)
+        summary = "    /    ".join(f"{s.id}  {len(s.weld_ids)} 条" for s in items)
+        self._setup_changed("已拆分装夹工步    "+summary)
+        if len(items) > 1:
+            self.log(items[1].name+"    "+items[1].flip_note)
+        return items
+
+    def activate_setup(self, setup_id):
+        item = setups.activate_setup(self.project, setup_id)
+        self._setup_changed("已切换装夹工步，原纠偏与求解已清除")
+        return item
+
+    def assign_welds_to_setup(self, welds, target_setup_id):
+        targets = self._selected_welds() if welds is None else welds
+        if isinstance(targets, str) or hasattr(targets, "id"):
+            targets = [targets]
+        ids = [self._project_weld(w).id for w in targets]
+        item = setups.assign_welds_to_setup(self.project, ids, target_setup_id)
+        self._setup_changed(f"已将 {len(set(ids))} 条焊缝移至 {item.name}")
+        return item
+
+    def create_custom_setup(self, name=None, *, setup_id=None, flip_note=""):
+        if name is None:
+            name, ok = QInputDialog.getText(self, "新建装夹工步", "工步名称")
+            if not ok:
+                return
+            flip_note, ok = QInputDialog.getText(self, "新建装夹工步", "装夹说明（可选）")
+            if not ok:
+                return
+        item = setups.create_custom_setup(self.project, name, setup_id=setup_id, flip_note=flip_note)
+        self._setup_changed(f"已记录 {item.name} 的工件位姿，可右键移入焊缝")
+        return item
+
+    def delete_setup(self, setup_id=None):
+        if setup_id is None:
+            item = setups.active_setup(self.project)
+            if not item:
+                return
+            if QMessageBox.question(self, "删除工步", f"删除 {item.name}？焊缝将保留并移至剩余工步。",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            setup_id = item.id
+        next_item = setups.delete_setup(self.project, setup_id)
+        self._setup_changed(f"已删除 {setup_id}" if next_item else "已清空工步，恢复普通焊接模式")
+        return next_item
+
+    def _switch_setup(self):
+        key = self.setup_combo.currentData()
+        if key and key != self.project.active_setup_id:
+            if self.guard(lambda: self.activate_setup(key)) is None:
+                self._refresh_setup_combo()
+
+    def _refresh_setup_combo(self):
+        with QSignalBlocker(self.setup_combo):
+            self.setup_combo.clear()
+            for s in self.project.setups:
+                self.setup_combo.addItem(f"{s.name}   ·   {len(s.weld_ids)} 条", s.id)
+            self.setup_combo.setCurrentIndex(self.setup_combo.findData(self.project.active_setup_id))
+            self.setup_combo.setVisible(bool(self.project.setups))
+        item = setups.active_setup(self.project)
+        self.setup_combo.setToolTip(item.flip_note if item else "")
+        self.actions_by_key["delete_setup"].setEnabled(item is not None)
+
     def append_welds(self, welds):
         if not welds:
             self.log("未发现可新增的角焊缝。请检查实体、显隐和贴合容差。")
@@ -732,6 +858,8 @@ class MainWindow(QMainWindow):
                 count += 1
             used.add(w.name)
             self.project.welds.append(w)
+            if self.project.setups:
+                (setups.active_setup(self.project) or self.project.setups[0]).weld_ids.append(w.id)
         self.clear_pick()
         self.modified()
         self.invalidate()
@@ -815,6 +943,14 @@ class MainWindow(QMainWindow):
             names.add(weld.name)
         index = next(i for i, w in enumerate(self.project.welds) if w.id in ids)
         others[index:index] = replacements
+        if self.project.setups:
+            owners = [s for s in self.project.setups if ids.intersection(s.weld_ids)]
+            if len(owners) != 1:
+                raise WeldError("ERR_WELD_EDIT", "请先将焊缝移至同一装夹工步再合并")
+            order = owners[0].weld_ids
+            first = next(i for i, key in enumerate(order) if key in ids)
+            order[:] = [key for key in order if key not in ids]
+            order[first:first] = [w.id for w in replacements]
         self.project.welds[:] = others
         self.project.programs[:] = [p for p in self.project.programs if not any(
             s.weld_id in ids for s in p.segments)]
@@ -894,6 +1030,8 @@ class MainWindow(QMainWindow):
             self.correction = self.correction_weld_ids = None
             self.operation_note.clear()
             self.log("目标焊缝已删除，已清除局部纠偏")
+        for setup in self.project.setups:
+            setup.weld_ids[:] = [key for key in setup.weld_ids if key not in ids]
         self.project.welds[:] = [w for w in self.project.welds if w.id not in ids]
         self.project.programs[:] = [p for p in self.project.programs
                                    if not any(s.weld_id in ids for s in p.segments)]
@@ -939,6 +1077,15 @@ class MainWindow(QMainWindow):
     def set_weld_enabled(self, weld, enabled):
         items = weld if isinstance(weld, (list, tuple)) else [weld]
         targets = [self._project_weld(w) for w in items]
+        setup = setups.active_setup(self.project)
+        if setup and enabled:
+            allowed = set(setup.weld_ids)
+            targets = [w for w in targets if w.id in allowed]
+            if not targets:
+                with QSignalBlocker(self.tree):
+                    self._update_weld_items()
+                self.log("其他工步焊缝不可直接启用，请先切换工步或右键移至当前工步")
+                return 0
         changed = {w.id for w in targets if w.enabled != bool(enabled)}
         if not changed:
             return 0
@@ -1087,6 +1234,15 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         targets = self._selected_welds()
         if targets:
+            if self.project.setups:
+                move = QMenu("移至工步", menu)
+                menu.addMenu(move)
+                for setup in self.project.setups:
+                    act = move.addAction(setup.name)
+                    act.setEnabled(any(w.id not in setup.weld_ids for w in targets))
+                    act.triggered.connect(lambda checked=False, key=setup.id: self.guard(
+                        lambda: self.assign_welds_to_setup(targets, key)))
+                menu.addSeparator()
             for state, title in ((True, "启用所选焊缝"), (False, "禁用所选焊缝")):
                 toggle = menu.addAction(title)
                 toggle.setEnabled(any(w.enabled != state for w in targets))
@@ -1417,6 +1573,7 @@ class MainWindow(QMainWindow):
 
     def _update_weld_items(self):
         numbered = len({w.group for w in self.project.welds}) > 1
+        owners = {wid: s.id for s in self.project.setups for wid in s.weld_ids}
         for index, w in enumerate(self.project.welds, 1):
             it = self.weld_items[w.id]
             r = self.reports.get(w.id)
@@ -1424,6 +1581,8 @@ class MainWindow(QMainWindow):
             info = self.classifications[w.id]
             position = info.position_name+(" · 端面包角" if info.end_wrap else "")
             title = (f"{index:02}  " if numbered else "")+f"{w.name} · {position} · {w.length:.1f} mm"
+            if w.id in owners:
+                title = f"[{owners[w.id]}]  {w.name} · {info.position_code} · {w.length:.1f} mm"
             if self.station.dual_assignment and w.enabled:
                 tag, color = assignment_badge(self.station.dual_assignment, w)
                 title = f"[{tag}]  {title}"
@@ -1439,6 +1598,7 @@ class MainWindow(QMainWindow):
             it.setForeground(0, QColor(color))
 
     def refresh_tree(self):
+        self._refresh_setup_combo()
         self.tree.blockSignals(True)
         self.tree.clear()
         selected_item = None

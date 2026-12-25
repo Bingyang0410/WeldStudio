@@ -147,7 +147,21 @@ def _save(window, path, extension, result):
     if not result.is_complete:
         window.log("骨架仅用于格式审查，严禁上机。")
     window.tabs.setCurrentIndex(0)
+    if window.project.active_setup_id:
+        result = replace(result, filename=path.name)
     return result
+
+
+def _setup_path(window, path):
+    path = Path(path)
+    key = window.project.active_setup_id
+    if not key:
+        return path
+    suffix = "_"+key
+    stem = path.stem
+    if not stem.casefold().endswith(suffix.casefold()):
+        stem += suffix
+    return path.with_name(stem+path.suffix)
 
 
 def _pair_paths(path, plugin_id):
@@ -222,7 +236,8 @@ def write_program(window, path, plugin_id, **options):
     solved = _ready(window)
     if options.get("allow_unsafe", False) is not False:
         raise WeldError("ERR_EXPORT_UNSAFE", "桌面端仅允许导出已通过扫描的正式结果")
-    options.setdefault("program_name", Path(path).stem)
+    path = _setup_path(window, path)
+    options.setdefault("program_name", path.stem)
     if window.station.is_dual:
         result = export_dual_program(plugin_id, window.display_project(), solved, **options)
         return _save_pair(window, path, result)
@@ -232,7 +247,8 @@ def write_program(window, path, plugin_id, **options):
 
 def write_report(window, path, fmt):
     solved = _ready(window)
-    fmt = fmt or Path(path).suffix or "md"
+    path = _setup_path(window, path)
+    fmt = fmt or path.suffix or "md"
     if window.station.is_dual:
         result = export_dual_report(window.display_project(), solved, fmt=fmt)
     else:
@@ -247,11 +263,19 @@ def program_dialog(window):
         return
     plugin = get_plugin(dialog.plugins.currentData())
     ext = plugin.file_extension
-    path = QFileDialog.getSaveFileName(window, "保存机器人程序", "WELD"+ext,
+    default = _setup_path(window, "WELD"+ext)
+    path = QFileDialog.getSaveFileName(window, "保存机器人程序", str(default),
                                        f"{plugin.display_name} (*{ext})")[0]
     if path:
+        actual = _setup_path(window, path)
+        if window.project.active_setup_id and not actual.suffix:
+            actual = actual.with_suffix(ext)
+        if not window.station.is_dual and actual != Path(path) and actual.exists():
+            if QMessageBox.question(window, "替换工步程序", f"覆盖 {actual}？",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         if window.station.is_dual:
-            pair = _pair_paths(path, plugin.plugin_id)
+            pair = _pair_paths(actual, plugin.plugin_id)
             if any(p.exists() for p in pair):
                 names = "\n".join(map(str, pair))
                 if QMessageBox.question(window, "替换成对程序", f"输出目标已存在，是否替换以下成对程序？\n{names}",
@@ -267,8 +291,16 @@ def program_dialog(window):
 
 def report_dialog(window):
     _ready(window, opening=True)
-    path, selected = QFileDialog.getSaveFileName(window, "导出工艺报表", "report",
+    default = _setup_path(window, "report")
+    path, selected = QFileDialog.getSaveFileName(window, "导出工艺报表", str(default),
                                                  "Markdown (*.md);;JSON (*.json);;CSV (*.csv)")
     if path:
         fmt = Path(path).suffix or next((x for x in ("md", "json", "csv") if "*."+x in selected), "md")
+        actual = _setup_path(window, path)
+        if not actual.suffix:
+            actual = actual.with_suffix("."+fmt)
+        if window.project.active_setup_id and actual != Path(path) and actual.exists():
+            if QMessageBox.question(window, "替换工步报表", f"覆盖 {actual}？",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         window.export_process_report(path, fmt)

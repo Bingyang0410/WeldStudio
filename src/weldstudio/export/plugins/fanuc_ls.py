@@ -2,7 +2,7 @@
 from math import floor
 
 from weldstudio.core.models import WeldError
-from .common import (draft_lines, dual_header, sync_at, external_values, identifier, number as _number,
+from .common import (controller_name, setup_header, draft_lines, dual_header, sync_at, external_values, identifier, number as _number,
                      process_numbers, result, timestamp_utc)
 
 
@@ -33,7 +33,7 @@ def _position(ir, point, mode):
 
 
 def _instructions(ir, schedules):
-    for note in dual_header(ir):
+    for note in (*dual_header(ir), *setup_header(ir)):
         yield "! "+note
     yield "! WeldStudio sampled simulation"
     yield "! NOT VERIFIED ON CONTROLLER"
@@ -92,7 +92,7 @@ class FanucLS:
             raise WeldError("ERR_EXPORT_OPTION", "pose_mode 必须为 cartesian 或 joint")
         if ir.dof != 6 or ir.joint_units != ("deg",)*6 or sum(map(len, ir.external_units.values())) > 9:
             raise WeldError("ERR_EXPORT_OPTION", "首发 LS 支持六旋转轴和最多九个 GP2 外轴")
-        name = identifier(ir.program_name, 8)
+        name = controller_name(ir, 8)
         date = timestamp_utc(timestamp).strftime("DATE %y-%m-%d  TIME %H:%M:%S")
         schedules = process_numbers(ir)
         instructions = list(_instructions(ir, schedules))

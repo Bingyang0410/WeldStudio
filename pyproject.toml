@@ -22,6 +22,9 @@ weldstudio = "weldstudio.__main__:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"weldstudio.welds" = ["data/*.json"]
+
 [tool.pytest.ini_options]
 qt_api = "pyside6"
 testpaths = ["tests"]

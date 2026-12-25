@@ -244,6 +244,10 @@ class TimelinePanel(QWidget):
         carrier = getattr(self.timeline.solved, "carrier", None)
         if carrier and carrier.pos.kind == "linear_track":
             state += f"    ·    龙门 {frame.positioner_joints[carrier.pos.id][0]:+.2f} mm"
+        if not self.preview:
+            for key in {key for seg in solved.program.segments for key in seg.positioner_targets}:
+                values = frame.positioner_joints[key]
+                state += "    ·    变位机 " + " / ".join(f"A{i} {q:+.2f}°" for i, q in enumerate(values, 1))
         self.clock.setText(f"  {frame.t_s:06.2f} / {duration:.2f} s     {PHASE[frame.phase]}   ·   {state}")
         joints = self.timeline.solved.kin.active
         self.joints.setText("    ".join(f"J{i} {v:+6.1f}{' mm' if joints[i-1].kind == 'prismatic' else '°'}"

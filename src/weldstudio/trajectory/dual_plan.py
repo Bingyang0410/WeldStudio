@@ -346,6 +346,11 @@ def plan_dual_program(project, kins, *, strategy="spatial_split", welds=None, ge
     if not isfinite(dt_s) or dt_s <= 0:
         raise WeldError("ERR_PROGRAM", "联合采样周期必须为正")
     selected = list(project.welds if welds is None else welds)
+    if project.active_setup_id:
+        from weldstudio.welds.setups import require_setup_scope
+        allowed = set(require_setup_scope(project).weld_ids)
+        if any(w.enabled and w.id not in allowed for w in selected):
+            raise WeldError("ERR_PROGRAM", "不能规划其他工步的焊缝")
     original = {w.id: w for w in project.welds}
     if any(w.id in original and original[w.id] != w for w in selected):
         raise WeldError("ERR_PROGRAM", "选定焊缝已发生变化，请使用工程中的当前焊缝")

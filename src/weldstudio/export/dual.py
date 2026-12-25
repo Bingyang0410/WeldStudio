@@ -12,7 +12,7 @@ from weldstudio.trajectory.dual_plan import DualSolvedTrajectory, SyncBarrier
 from weldstudio.trajectory.program import weld_runs
 from .base import ExportResult, _render, get_plugin
 from .ir import TrajectoryIR, _build_ir, _unsafe
-from .plugins.common import identifier
+from .plugins.common import identifier, setup_stem
 
 DUAL_WARNING = ("双机离线仿真审查专用，未经实体双机控制器验证，严禁直接上机。"
                 "请核验双机急停联锁、导轨硬限位、光幕、I/O 映射及送丝机和管线包干涉。")
@@ -198,12 +198,15 @@ def export_dual_program(plugin_id, project, dual_solved, **options) -> DualExpor
     keys = ("program_name", "uframe_num", "utool_num", "user_frame_matrix", "joint_speed_pct", "allow_unsafe")
     ir = build_dual_ir(project, dual_solved, plugin_id=plugin_id,
                        **{k: options.pop(k) for k in keys if k in options})
-    stem = identifier(ir.arm_irs[ir.robot_ids[0]].program_name, 27)
+    primary = ir.arm_irs[ir.robot_ids[0]]
+    stem = setup_stem(primary) if primary.setup_info else identifier(primary.program_name, 27)
     results = {}
     for slot, rid in enumerate(ir.robot_ids, 1):
         filename = f"{stem}{SUFFIXES[plugin_id]}{slot}{plugin.file_extension}"
         name = f"{stem}_ROB{slot}" if plugin_id == "abb_rapid" else f"{stem[:6]}_{slot}"
-        arm = replace(ir.arm_irs[rid], program_name=name)
+        arm = ir.arm_irs[rid]
+        if not arm.setup_info:
+            arm = replace(arm, program_name=name)
         events = ir.arm_sync_events[rid]
         paired = _PairedArmIR(**vars(arm), arm_slot=slot, sync_by_point={e.point_index: e for e in events})
         result = _render(plugin, paired, project, **options)
@@ -214,4 +217,5 @@ def export_dual_program(plugin_id, project, dual_solved, **options) -> DualExpor
     metadata = dict(point_count=sum(len(a.points) for a in ir.arm_irs.values()), source_status=ir.source_status,
                     sync_count=len(ir.sync_barriers), duration_s=ir.duration_s, unsafe=False,
                     arm_point_counts={rid: len(a.points) for rid, a in ir.arm_irs.items()})
+    metadata.update(primary.setup_info)
     return DualExportResult(plugin_id, plugin.display_name, files, results, ir.sync_barriers, warnings, metadata)

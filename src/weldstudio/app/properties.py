@@ -205,6 +205,35 @@ class Properties(QScrollArea):
         self.column.addWidget(status)
         self.column.addWidget(label("静态检查仅覆盖当前姿态。"))
 
+    def hide_positioner_summary(self):
+        for key, widget in list(self.fields.items()):
+            if key.startswith("boat_"):
+                widget.hide()
+                del self.fields[key]
+
+    def _positioner(self):
+        win = self.window
+        action = win.actions_by_key["optimize_positioner"]
+        run = button(action.text(), action.trigger, glyph="auto")
+        self.fields["optimize_positioner"] = run
+        self.column.addWidget(run)
+        result = win.station.positioner_result
+        if not result:
+            return
+        self.fields["boat_header"] = label("分缝变位角    /    整机复验", "label")
+        self.column.addWidget(self.fields["boat_header"])
+        for row in result.weld_results:
+            angles = "    /    ".join(f"A{i}  {v:+.2f}°" for i, v in enumerate(row.after_angles_deg, 1))
+            card = label(f"{row.weld_name}    ·    {row.before_position} → {row.after_position}\n"
+                         f"{angles}\n接近角  {row.before_approach_z_deg:.2f}° → "
+                         f"{row.after_approach_z_deg:.2f}°    ·    CLEAR")
+            card.setTextFormat(Qt.PlainText)
+            card.setWordWrap(True)
+            card.setStyleSheet("background:#e5f6f2;color:#086357;font-weight:600;padding:10px")
+            card.setToolTip("\n".join(row.rejected) or row.note)
+            self.fields["boat_"+row.weld_id] = card
+            self.column.addWidget(card)
+
     def _station(self):
         station = self.window.station
         form = self._form("工作站  /  调整后自动重算")
@@ -226,7 +255,8 @@ class Properties(QScrollArea):
                 box.valueChanged.connect(partial(station.limit_changed, joint))
                 self.fields["j2_lower"] = box
                 form.addRow("J2 软下限", box)
-        self.column.addWidget(label("外轴目标及软限位仅用于本次模拟。"))
+        self.column.addWidget(label("手动外轴值仅用于本次模拟，分缝目标随程序保存。"))
+        self._positioner()
         win = self.window
         if win.active():
             self.column.addWidget(button("姿态避碰寻优    F9", lambda: win.guard(win.optimize_selected_weld_angles),
@@ -375,6 +405,50 @@ class Properties(QScrollArea):
         self.fields["dual_reset"] = reset
         self.column.addWidget(reset)
 
+    def _setups(self):
+        win = self.window
+        items = win.project.setups
+        action = win.actions_by_key["auto_split_setups"]
+        self.fields["auto_split_setups"] = button(action.text(), action.trigger, glyph="flip")
+        if items:
+            self.column.addWidget(label("装夹工步    /    整站", "label"))
+            for s in items:
+                active = s.id == win.project.active_setup_id
+                current = button(f"{s.name}    ·    {len(s.weld_ids)} 条",
+                                 lambda key=s.id: win.guard(lambda: win.activate_setup(key)))
+                current.setToolTip(s.flip_note)
+                current.setEnabled(not active)
+                if active:
+                    current.setStyleSheet("background:#1262b5; color:white; font-weight:600; padding:8px")
+                self.column.addWidget(current)
+                self.fields["setup_"+s.id] = current
+            setup = next((s for s in items if s.id == win.project.active_setup_id), None)
+            if setup:
+                note = label(setup.flip_note)
+                note.setTextFormat(Qt.PlainText)
+                note.setWordWrap(True)
+                note.setStyleSheet("background:#edf5fc; color:#19456e; padding:9px")
+                self.column.addWidget(note)
+                ids = set(setup.weld_ids)
+                enabled = [w for w in win.project.welds if w.enabled and w.id in ids]
+                info = label(f"{setup.id}    ·    启用 {len(enabled)} / {len(ids)} 条    ·    "
+                             f"{sum(w.length for w in enabled):.2f} mm")
+                info.setWordWrap(True)
+                self.column.addWidget(info)
+                if enabled:
+                    names = label("参与规划    "+"、".join(
+                        f"{w.name}  {win.classifications[w.id].position_code}" for w in enabled[:3])
+                        +(" …" if len(enabled) > 3 else ""))
+                    names.setTextFormat(Qt.PlainText)
+                    names.setWordWrap(True)
+                    names.setStyleSheet("color:#087461; background:#e6f7f1; padding:7px; font-weight:600")
+                    self.column.addWidget(names)
+        self.column.addWidget(self.fields["auto_split_setups"])
+        self.fields["new_setup"] = button("新建工步", win.actions_by_key["new_setup"].trigger, glyph="new")
+        self.fields["delete_setup"] = button("删除当前工步", win.actions_by_key["delete_setup"].trigger)
+        self.fields["delete_setup"].setEnabled(bool(win.project.active_setup_id))
+        self._row(self.fields["new_setup"], self.fields["delete_setup"])
+
     def _welds_group(self, group=None):
         win = self.window
         welds = [w for w in win.project.welds if group is None or w.group == group]
@@ -382,6 +456,14 @@ class Properties(QScrollArea):
         self.column.addWidget(label(title, "title"))
         total_len = sum(w.length for w in welds)
         self.column.addWidget(label(f"共 {len(welds)} 条焊缝    ·    总长 {total_len:.2f} mm"))
+        if group is None:
+            action = win.actions_by_key["process_library"]
+            self.fields["process_library"] = button(action.text(), action.trigger, glyph="settings")
+            self.column.addWidget(self.fields["process_library"])
+        if win.station.kin and not win.station.is_dual and group is None:
+            self._positioner()
+        if win.project.setups or group is None:
+            self._setups()
         if win.station.dual_assignment:
             self._dual_stats()
         tip = label("提示：在左侧工程树支持 Ctrl / Shift 多选焊缝，按 Delete 键或右键可直接批量删除。")
@@ -430,6 +512,10 @@ class Properties(QScrollArea):
         self.column.addWidget(label(f"长度  {w.length:.2f} mm    ·    坡口角  {w.points[0].groove_angle_deg:.1f}°"))
         check = QCheckBox("参与规划与焊接（启用）")
         check.setChecked(w.enabled)
+        if win.project.setups:
+            owner = next(s for s in win.project.setups if w.id in s.weld_ids)
+            self.column.addWidget(label(f"{owner.id}    ·    {owner.name}", "label"))
+            check.setEnabled(owner.id == win.project.active_setup_id)
         check.toggled.connect(lambda enabled: win.set_weld_enabled(w, enabled))
         self.fields["enabled"] = check
         self.column.addWidget(check)

@@ -1,6 +1,7 @@
 """Closed JSON schemas plus rigid-body, identity and reference constraints."""
 from math import dist, hypot, isfinite
 from numbers import Real
+import re
 
 from jsonschema import Draft202012Validator
 
@@ -47,9 +48,14 @@ pass_spec = obj(name=text, optional=tuple(pass_fields), **pass_fields)
 process = obj(name=text, kind=dict(enum=list(KINDS)), voltage_v=num(0), current_a=num(0),
               speed_mm_s=num(.001), arc_start_s=num(0), arc_end_s=num(0), weave=boolean,
               passes=array(pass_spec), optional=("passes",))
+setup = obj(id=key, name=text, part_matrices=dict(type="object", propertyNames=key, additionalProperties=matrix),
+            weld_ids=dict(array(key), uniqueItems=True), flip_note=dict(type="string", maxLength=2048),
+            source=dict(enum=["auto", "manual"]))
 SCHEMAS = {
     "project.json": obj(schema=dict(const="weldstudio/1"), name=text, units=dict(const=LENGTH_UNIT),
-                        angleUnits=dict(const=ANGLE_UNIT), parts=array(part, limit=1000)),
+                        angleUnits=dict(const=ANGLE_UNIT), parts=array(part, limit=1000),
+                        setups=array(setup, limit=1000), active_setup_id=nullable_id,
+                        optional=("setups", "active_setup_id")),
     "welds.json": array(weld), "settings.json": array(process),
     "cell.json": obj(length_mm=num(40, 2000), nozzle_radius_mm=num(.1, 200),
                      body_radius_mm=num(.1, 300), stickout_clearance_mm=num(0, 300),
@@ -79,7 +85,10 @@ fixture = obj(id=key, name=text, holds=dict(array(key), uniqueItems=True),
 segment = obj(id=key, phase=dict(enum=list(PHASES)), weld_id=nullable_id,
               joint_mode=dict(enum=["ik", "explicit"]), joints=array(num()),
               approach_mm=num(0), speed_mm_s=positive, process={"anyOf": [text, dict(type="null")]},
-              pass_index=dict(type="integer", minimum=0), optional=("weld_id", "process", "pass_index"))
+              pass_index=dict(type="integer", minimum=0),
+              positioner_targets=dict(type="object", propertyNames=key, minProperties=1, maxProperties=1,
+                                      additionalProperties=array(num(), 1, 2)),
+              optional=("weld_id", "process", "pass_index", "positioner_targets"))
 program = obj(id=key, robot_id=key, home_joints=array(num()), segments=array(segment))
 
 ROBOT_SCHEMA = obj(**{"robot-schema": dict(const=ROBOT_VERSION)}, robots=array(robot),
@@ -109,7 +118,7 @@ def check_matrix(m):
 def _check_document(file, data, schema):
     error = next(Draft202012Validator(schema).iter_errors(data), None)
     if error:
-        matrices = {"matrix", "tcp_matrix", "base_matrix", "axis_matrix", "placement"}
+        matrices = {"matrix", "tcp_matrix", "base_matrix", "axis_matrix", "placement", "part_matrices"}
         code = "ERR_INVALID_MATRIX" if matrices.intersection(error.path) else "ERR_SCHEMA"
         raise WeldError(code, f"{file} {error.json_path} {error.message[:150]}")
 
@@ -186,7 +195,19 @@ def _validate_station(station, part_ids):
     return robots
 
 
-def _validate_programs(programs, robots, weld_ids, passes):
+def validate_rotary_target(kind, carrier, axes, values):
+    count = {"turntable": 1, "positioner_2axis": 2}.get(kind)
+    if carrier is not None or len(axes) != count or len(values) != count:
+        raise WeldError("ERR_PROGRAM", "分缝角度仅适用于匹配的工件旋转变位机")
+    for axis, value in zip(axes, values):
+        lo, hi = axis["limit"]
+        low, high = axis.get("soft_limit") or (lo, hi)
+        if (axis["kind"] != "revolute" or isinstance(value, bool) or not isinstance(value, Real)
+                or not isfinite(value) or not max(lo, low) <= value <= min(hi, high)):
+            raise WeldError("ERR_PROGRAM", "变位机角度无效或超出有效行程")
+
+
+def _validate_programs(programs, robots, weld_ids, passes, station):
     _unique_ids(programs, "programs")
     for prog in programs:
         _reference(prog["robot_id"], robots, "program.robot_id")
@@ -194,9 +215,22 @@ def _validate_programs(programs, robots, weld_ids, passes):
         if degrees and len(prog["home_joints"]) != degrees:
             raise WeldError("ERR_SCHEMA", "home_joints 与 joint_zeros 长度不符")
         _unique_ids(prog["segments"], "segments")
+        defined = {}
+        tables = {p["id"]: p for p in station.get("positioners", [])}
         for s in prog["segments"]:
             if s.get("weld_id") is not None:
                 _reference(s["weld_id"], weld_ids, "segment.weld_id")
+            if s["phase"] == "weld":
+                targets = s.get("positioner_targets", {})
+                if defined.setdefault(s.get("weld_id"), targets) != targets:
+                    raise WeldError("ERR_PROGRAM", "同一焊缝的道次变位角不一致")
+            if "positioner_targets" in s:
+                if s["phase"] != "weld" or not s.get("weld_id"):
+                    raise WeldError("ERR_PROGRAM", "分缝目标角必须绑定焊接段")
+                for key, q in s["positioner_targets"].items():
+                    _reference(key, tables, "segment.positioner_targets")
+                    table = tables[key]
+                    validate_rotary_target(table["kind"], table.get("carries_robot"), table["axes"], q)
             if "pass_index" in s:
                 index = s["pass_index"]
                 if (type(index) is not int or s["phase"] in ("home", "park")
@@ -216,6 +250,31 @@ def validate_pass(spec, work_angle, travel_angle):
             or not 0 <= work_angle + spec.get("work_angle_delta_deg", 0) <= 90
             or not -85 <= travel_angle + spec.get("travel_angle_delta_deg", 0) <= 85):
         raise WeldError("ERR_SCHEMA", "道次参数或枪姿超出范围")
+
+
+def validate_setups(records, active, parts, weld_ids):
+    # Windows filenames are case-insensitive. Two IDs must never share an export suffix.
+    seen, owners = set(), {}
+    for record in records:
+        key = record["id"]
+        if key.casefold() in seen or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key):
+            raise WeldError("ERR_SCHEMA", f"工步 ID 无效或重复 {key}")
+        seen.add(key.casefold())
+        matrices = record["part_matrices"]
+        if set(matrices) != parts:
+            raise WeldError("ERR_REFERENCE", f"{key} 工步快照与工程部件不一致")
+        for matrix in matrices.values():
+            check_matrix(matrix)
+        for wid in record["weld_ids"]:
+            _reference(wid, weld_ids, "setup.weld_ids")
+            if wid in owners:
+                raise WeldError("ERR_SCHEMA", f"重复工步归属 {wid}")
+            owners[wid] = key
+    if records and owners.keys() != weld_ids:
+        raise WeldError("ERR_REFERENCE", "工步分区缺少焊缝")
+    if active is not None:
+        _reference(active, {r["id"] for r in records}, "active_setup_id")
+    return owners
 
 
 def validate(docs):
@@ -269,5 +328,10 @@ def validate(docs):
             raise WeldError("ERR_DIRECTION", "曲线接近向不完整")
         if any(abs(hypot(*v)-1) > 1e-6 for v in [w["approach_dir"], *local, *(p["direction"] for p in pts)]):
             raise WeldError("ERR_DIRECTION", w["name"])
+    info = docs["project.json"]
+    active = info.get("active_setup_id")
+    owners = validate_setups(info.get("setups", []), active, parts, ids)
+    if active and any(w.get("enabled", True) and owners[w["id"]] != active for w in docs["welds.json"]):
+        raise WeldError("ERR_REFERENCE", "非当前工步的焊缝不能启用")
     if "program.json" in docs:
-        _validate_programs(docs["program.json"]["programs"], robots, ids, passes)
+        _validate_programs(docs["program.json"]["programs"], robots, ids, passes, docs.get("robot.json", {}))

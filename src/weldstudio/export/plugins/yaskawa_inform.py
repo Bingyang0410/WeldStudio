@@ -3,7 +3,7 @@ from math import isfinite
 from numbers import Real
 
 from weldstudio.core.models import WeldError
-from .common import (check_options, draft_lines, dual_header, sync_at, external_values, identifier, number,
+from .common import (check_options, draft_lines, dual_header, setup_header, sync_at, external_values, controller_name, number,
                      pass_label, process_numbers, result, schedule_label, timestamp_utc)
 
 
@@ -108,13 +108,13 @@ class YaskawaInform:
         check_options(ir, pose_mode, ("cartesian", "pulse"), extra)
         scales = _scales(pulses_per_deg)
         pulse = pose_mode == "pulse"
-        name = identifier(ir.program_name, 8)
+        name = controller_name(ir, 8)
         count = len(ir.points)
         if count > 100000:
             raise WeldError("ERR_EXPORT_OPTION", "INFORM 点位索引超过 5 位，请拆分程序")
         schedules = process_numbers(ir)
         group = "RB1,ST1" if ir.external_units else "RB1"
-        lines = ["/JOB", f"//NAME {name}", *("' "+s for s in dual_header(ir)), "//POS",
+        lines = ["/JOB", f"//NAME {name}", *("' "+s for s in (*dual_header(ir), *setup_header(ir))), "//POS",
                  f"///NPOS {count},0,{count if ir.external_units else 0},0,0,0",
                  f"///TOOL {ir.frame_ref.utool_num}", *_positions(ir, pulse, scales),
                  "//INST", f"///DATE {timestamp_utc(timestamp):%Y/%m/%d %H:%M}",

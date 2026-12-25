@@ -17,7 +17,8 @@ from weldstudio.trajectory.diagnostics import diagnose_plan, diagnose_station, f
 from weldstudio.trajectory.dual_plan import DualPlaybackFrame, DualSolvedTrajectory
 from weldstudio.trajectory.program import home_axes, make_program
 from .robot_view import RobotView
-from .scan_worker import AngleScan, DualScan, HealScan, ScanJobs
+from weldstudio.trajectory.positioner_opt import workpiece_positioner
+from .scan_worker import AngleScan, DualScan, HealScan, ScanJobs, PositionerScan
 from .timeline import PHASE
 
 
@@ -56,7 +57,8 @@ class Workstation(QObject):
         self.dual_assignment: DualAssignmentResult | None = None
         self.home_hits = ()
         self.busy = False
-        self.healing = False
+        self.healing = self.positioning = False
+        self.positioner_result = None
         self.diagnosis = self.last_heal = None
         self.rows = []
         self.last_optimization = None
@@ -96,6 +98,8 @@ class Workstation(QObject):
         self.axes, self.limits = home_axes(self.w.project), {}
         self.panel.setVisible(bool(kin))
         self.w.diagnostic_bar.setVisible(bool(kin))
+        self.w.diagnostic_bar.positioner_button.setVisible(
+            not self.is_dual and workpiece_positioner(self.w.project) is not None)
         for button in self.w.diagnostic_bar.buttons.values():
             button.setVisible(not self.is_dual)
         for step in self.w.steps:
@@ -161,7 +165,10 @@ class Workstation(QObject):
         self.timer.stop()
         self.jobs.invalidate()
         self.busy = False
-        self.healing = False
+        self.healing = self.positioning = False
+        if self.positioner_result:
+            self.w.properties.hide_positioner_summary()
+        self.positioner_result = None
         self.diagnosis = self.last_heal = None
         self.w.diagnostic_bar.reset()
         self.w.actions_by_key["cancel_scan"].setEnabled(False)
@@ -291,6 +298,11 @@ class Workstation(QObject):
         q = list(self.axes[uid])
         q[i] = value
         self.axes[uid] = tuple(q)
+        if self.program and any(uid in s.positioner_targets for s in self.program.segments):
+            for segment in self.program.segments:
+                segment.positioner_targets.pop(uid, None)
+            self.w.modified()
+            self.w.log("已切换为手动变位角，清除该轴的分缝目标，准备复验。")
         self.edited()
         if self.is_dual and self.w.selected[0] == "robot":
             self.w.properties.show_object(self.w.selected)
@@ -319,8 +331,72 @@ class Workstation(QObject):
     def _enabled_program(self):
         program = self.program
         disabled = {w.id for w in self.w.project.welds if not w.enabled}
+        # Setup invalidation can leave just a configured Home, even after
+        # the last setup has been deleted. It is never a runnable weld program.
+        if program and len(program.segments) == 1 and program.segments[0].phase == "home":
+            return None
+        if self.w.project.active_setup_id and program:
+            active = {w.id for w in self.w.project.welds if w.enabled}
+            if not active or {s.weld_id for s in program.segments if s.phase == "weld"} != active:
+                return None
         if program and not any(s.weld_id in disabled for s in program.segments):
             return program
+
+    def start_positioner(self):
+        w = self.w
+        if self.busy:
+            w.log("请等待当前扫描结束或先取消扫描。")
+            return
+        if not workpiece_positioner(w.project):
+            w.log("无可用工件变位机。请配置单轴转台或双轴变位机，并用夹具装夹工件。")
+            return
+        if not self.kin or self.is_dual:
+            w.log("船形焊寻优需要一台机器人和一台工件变位机。")
+            return
+        if w.correction is not None:
+            w.log("请先核对并清除当前传感纠偏，再优化装夹角度。")
+            return
+        if w.hecz_preview.part:
+            w.select("cell", None)
+        self.timer.stop()
+        self.timeline.pause()
+        self.busy = self.positioning = True
+        w.actions_by_key["cancel_scan"].setEnabled(True)
+        w.summary.setText("变位机寻优中…")
+        w.summary.setStyleSheet("")
+        w.diagnostic_bar.message("寻优中", "后台搜索分缝变位角", "按单缝和完整转场分别复验，可取消。")
+        w.log("开始变位机船形焊寻优    ·    单缝、转场及返回 Home 均需整机复验")
+        return self.jobs.start(w.project, None, self.axes, self.limits, boat=True)
+
+    def finish_positioner(self, scan):
+        w = self.w
+        if self.jobs.cancelling or scan.result.cancelled:
+            self._keep_original("已取消", "变位机寻优已取消，未应用候选。")
+            return
+        if scan.source != (w.project, self.axes, self.limits, w.correction, w.correction_weld_ids):
+            self.clear()
+            self._keep_original("未应用", "工程或限位已变化，请重新寻优。")
+            return
+        result = scan.result
+        for item in result.weld_results:
+            if item.rejected:
+                w.log(f"{item.weld_name}    ·    拒收 {len(item.rejected)} 次    ·    {item.rejected[0]}")
+            w.log(item.summary_zh)
+        if not result.verified_clear or not result.solved.matches_source(w.project, self.kin.model):
+            self._keep_original("未应用", result.message)
+            return
+        self.clear()
+        if self.program:
+            w.project.programs[w.project.programs.index(self.program)] = result.program
+        else:
+            w.project.programs.append(result.program)
+        self.axes = home_axes(w.project)
+        self.positioner_result = result
+        w.modified()
+        w.select("welds_root", None)
+        self.show_result(result.solved)
+        w.log(f"船形焊寻优完成    ·    {result.attempts} 次整机规划    ·    {result.message}")
+        w.tabs.setCurrentIndex(0)
 
     def start_heal(self):
         self._require_single()
@@ -408,6 +484,10 @@ class Workstation(QObject):
     @Slot(int, int, int)
     def progress(self, version, current, total):
         if version == self.jobs.current_version:
+            if self.positioning:
+                stage = "整套转场与回零复验" if current >= total-1 else f"焊缝 {current+1} / {total-1}"
+                self.w.summary.setText("变位机寻优    ·    "+stage)
+                return
             text = (f"双臂规划与复验    {current} / {total}" if self.is_dual
                     else f"整机扫描中    {current} / {total} 段")
             self.w.summary.setText(text)
@@ -418,6 +498,13 @@ class Workstation(QObject):
             return
         self.busy = False
         self.w.actions_by_key["cancel_scan"].setEnabled(False)
+        if self.positioning:
+            self.positioning = False
+            if isinstance(result, PositionerScan):
+                self.finish_positioner(result)
+            else:
+                self._keep_original("寻优失败", str(result))
+            return
         if self.healing:
             self.healing = False
             self.finish_heal(result)
