@@ -256,6 +256,78 @@ def _jumps(kin, previous, q, threshold):
     return tuple(check_jump(kin, previous, q, threshold))
 
 
+def _wrap_in_limits(value: float, lower: float, upper: float, *, prefer: float = 0.) -> float | None:
+    """Choose value + 360*k inside [lower, upper] with best stop margin (closest to prefer)."""
+    if not np.isfinite([value, prefer]).all() or not lower <= upper:
+        return None
+    # Test only extrema of the piecewise-linear score, even for multi-turn shafts.
+    choices = set()
+    for goal in (prefer, lower, upper, lower+60., upper-60., (lower+upper)/2.):
+        if np.isfinite(goal):
+            k = round((goal-value)/360.)
+            choices.update((k-1, k, k+1))
+    candidates = []
+    for k in sorted(choices):
+        v = value + 360. * k
+        if lower <= v <= upper:
+            margin = min(v - lower, upper - v)
+            candidates.append((margin, -abs(v - prefer), v))
+    if not candidates:
+        return None
+    # Prefer large margin when near stops, otherwise stay close to prefer.
+    return max(candidates, key=lambda item: (min(item[0], 60.), item[1]))[2]
+
+
+def wrist_flip_seed(kin: RobotKin, q_deg) -> tuple[float, ...] | None:
+    """Spherical-wrist branch-flip partner seed (J4±180, -J5, J6±180) inside joint limits."""
+    if kin.dof < 6 or any(j.kind == "prismatic" for j in kin.active[3:6]):
+        return None
+    q = joint_vector(kin, q_deg).copy()
+    j4, j5, j6 = kin.active[3], kin.active[4], kin.active[5]
+    mid4 = 0. if not np.isfinite(j4.lower) or not np.isfinite(j4.upper) else .5 * (j4.lower + j4.upper)
+    new4 = _wrap_in_limits(float(q[3]) + 180., j4.lower, j4.upper, prefer=mid4)
+    new5 = -float(q[4])
+    if new4 is None or not (j5.lower <= new5 <= j5.upper):
+        return None
+    new6 = _wrap_in_limits(float(q[5]) + 180., j6.lower, j6.upper, prefer=float(q[5]))
+    if new6 is None:
+        return None
+    q[3], q[4], q[5] = new4, new5, new6
+    return tuple(q.tolist())
+
+
+def wrist_branch_candidates(kin: RobotKin, target_flange_matrix, *, prev_q=None,
+                            optimizer_budget=DEFAULT_BUDGET) -> list[IKSolution]:
+    """Return up to two distinct wrist-branch IK solutions (primary + wrist-flipped partner)."""
+    primary = solve_ik(kin, target_flange_matrix, prev_q=prev_q,
+                       optimizer_budget=optimizer_budget).solution
+    if primary is None:
+        return []
+    out = [primary]
+    seed = wrist_flip_seed(kin, primary.q_deg)
+    if seed is None:
+        return out
+    target = _matrix(target_flange_matrix)
+    alt = _candidate(kin, target, seed, optimizer_budget)
+    if not alt.converged:
+        alt = _candidate(kin, target, seed, 2 * optimizer_budget)
+    if alt.converged:
+        # Unwrap J4/J6 away from stops when possible while keeping distinct wrist branch.
+        q_alt = list(alt.q_deg)
+        for idx in (3, 5):
+            j = kin.active[idx]
+            if j.kind != "prismatic" and np.isfinite(j.lower) and np.isfinite(j.upper):
+                mid = .5 * (j.lower + j.upper)
+                wrapped = _wrap_in_limits(q_alt[idx], j.lower, j.upper, prefer=mid)
+                if wrapped is not None:
+                    q_alt[idx] = wrapped
+        alt = replace(alt, q_deg=tuple(q_alt))
+        dq = np.abs(np.asarray(alt.q_deg) - np.asarray(primary.q_deg))
+        if len(dq) >= 6 and (dq[3] > 60. or dq[4] > 10. or dq[5] > 60.):
+            out.append(alt)
+    return out
+
+
 def ik_best(kin: RobotKin, target_flange_matrix, seeds_deg=None, *, prev_q=None,
             optimizer_budget=DEFAULT_BUDGET, jump_deg=30., penalty=.01, retry=True) -> IKSolution | None:
     return solve_ik(kin, target_flange_matrix, seeds_deg, prev_q=prev_q,

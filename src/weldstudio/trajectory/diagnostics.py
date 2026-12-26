@@ -6,8 +6,9 @@ from time import perf_counter
 import numpy as np
 
 from weldstudio.core.models import (
-    PE_ARM_INTERFERENCE, PE_SADDLE_GAP, PE_COLLISION, PE_IK_NO_CONVERGE, PE_IK_UNREACHABLE, PE_JOINT_FLIP, PE_JOINT_LIMIT,
-    PE_JOINT_WRAP, PE_NOT_CHECKED, PE_SINGULARITY, Project, WeldError,
+    PE_ARM_INTERFERENCE, PE_CHAIN_UNSUPPORTED, PE_SADDLE_GAP, PE_COLLISION, PE_IK_NO_CONVERGE,
+    PE_IK_UNREACHABLE, PE_JOINT_FLIP, PE_JOINT_LIMIT, PE_JOINT_WRAP, PE_NOT_CHECKED,
+    PE_SINGULARITY, PE_URDF_INVALID, Project, WeldError,
 )
 from weldstudio.correction import apply_correction
 from weldstudio.robot.layout import bearing_surface, recompute_recommended_station, place_gantry_inverted_workcell
@@ -20,6 +21,131 @@ from .program import home_axes, make_program
 CLEAR_TEXT = "整机规划全部站位安全通过（CLEAR），可导出机器人程序与工艺报表"
 _PHASES = {"home": "起始", "transition": "转场", "approach": "进枪", "weld": "焊接",
            "retract": "退枪", "park": "返回"}
+
+
+@dataclass(frozen=True)
+class ErrorCatalogEntry:
+    code: str
+    name_zh: str
+    severity_zh: str
+    cause_zh: str
+    fix_zh: str
+
+
+ERROR_CATALOG: tuple[ErrorCatalogEntry, ...] = (
+    ErrorCatalogEntry(
+        PE_COLLISION, "实体碰撞干涉", "严重（阻断导出）",
+        "焊枪、机器人连杆、滑鞍或夹具与工件/工作台/底座/自身发生几何干涉。",
+        "1) 双击报错行查看 3D 标红干涉部位；2) 焊枪撞工件优先按 F9 姿态寻优或调大工作角（如 45°→65°）/翻转焊缝；"
+        "3) 撞工作台请点「加装 60mm 垫块」或垫高工件；4) 连杆撞底座/工件请点「重算推荐站位」或绕 Z 旋 90°。"
+    ),
+    ErrorCatalogEntry(
+        PE_IK_UNREACHABLE, "目标不可达或搜索耗尽", "严重（阻断导出）",
+        "目标超出参考臂展或多初值搜索耗尽。搜索失败本身不能证明超出物理臂展。",
+        "1) 点「重算推荐站位」让基座靠近焊缝；2) 绕 Z 旋转工件 90° 将远端焊缝转近；"
+        "3) 超长件/宽件请在向导中切换为「悬臂龙门倒挂工作站」或换更大臂展机器人。"
+    ),
+    ErrorCatalogEntry(
+        PE_IK_NO_CONVERGE, "逆运动学未收敛", "严重（阻断导出）",
+        "目标虽在参考球臂展内，但当前焊枪姿态受关节限位/构型约束导致无精确逆解。",
+        "1) 调整该焊缝工作角/行走角（或按 F9 自动寻优）；2) 翻转焊缝行走方向；"
+        "3) 微调机器人基座距离/标高（重算推荐站位）或将立/仰焊通过翻身工步/变位机转为平角焊。"
+    ),
+    ErrorCatalogEntry(
+        PE_JOINT_LIMIT, "关节或外轴超限", "严重（阻断导出）",
+        "某一关节（J1–J6 或外轴）所需位置超出物理硬限位或右侧设置的软限位。",
+        "1) 核对右侧「工作站」面板中的 J2 软下限或外轴限位是否设得过紧；"
+        "2) 翻转焊缝或按 F9 换枪姿；3) 调整基座朝向与距离（重算推荐站位）。"
+    ),
+    ErrorCatalogEntry(
+        PE_JOINT_FLIP, "关节突变 / 腕部翻折", "警告（阻断正式导出）",
+        "相邻两站间某关节角发生大幅跳变（典型为腕部 J4/J6 180° 翻转），真机易甩枪。",
+        "1) 轻微调整行走角（如 ±5°~15°）或按 F9 避开腕部翻转区；"
+        "2) 翻转焊缝方向或将长焊缝拆分为两段（Split）重新进枪。"
+    ),
+    ErrorCatalogEntry(
+        PE_SINGULARITY, "接近运动学奇异点", "警告（阻断正式导出）",
+        "机械臂接近腕部奇异（J5≈0°）、肩部奇异或肘部拉直奇异，微移会导致关节高速剧转。",
+        "1) 调整工作角/行走角 5°~15°（避开 J5=0° 直线共轴）；"
+        "2) 稍微移近/移远机器人基座，避免手臂完全拉直或手腕位于 J1 正上方。"
+    ),
+    ErrorCatalogEntry(
+        PE_JOINT_WRAP, "关节多圈缠绕风险", "警告（阻断正式导出）",
+        "连续轨迹中手腕轴（常为 J4/J6）累计旋转超过安全圈数，易扯断焊枪电缆与送丝管。",
+        "1) 调整 Home 起始姿态或将焊缝分段；2) 优化焊缝顺序（缩短空程）或翻转部分焊缝方向使腕部回正。"
+    ),
+    ErrorCatalogEntry(
+        PE_NOT_CHECKED, "未完成校验 / 规划中断", "严重（阻断导出）",
+        "扫描被手动取消、缺少起点位姿或模型几何缺失，当前结果未完成安全复验。",
+        "补齐机器人/工件几何后重新按 F8 跑完整个扫描流程，未通过前请勿导出。"
+    ),
+    ErrorCatalogEntry(
+        PE_ARM_INTERFERENCE, "双臂时空互碰干涉", "严重（阻断导出）",
+        "双臂模式下，同一时刻 Arm-1 与 Arm-2 的连杆、焊枪或滑鞍占据重叠空间。",
+        "1) 使用「空间分区」策略或手动将中心跨界焊缝改派给同一臂；"
+        "2) 调整双臂焊缝次序，或让系统插入同步等待屏障（SyncWait）错峰进入共享区。"
+    ),
+    ErrorCatalogEntry(
+        PE_SADDLE_GAP, "双滑鞍安全间距不足", "严重（阻断导出）",
+        "单梁双滑鞍龙门模式下，左右滑鞍沿横梁的中心距小于最小物理防撞间距。",
+        "1) 将相邻焊缝分区隔开，避免两臂同时焊接中段邻近焊缝；"
+        "2) 调整焊缝顺序或增大龙门总行程后按 F8 重新联合调度。"
+    ),
+    ErrorCatalogEntry(
+        PE_CHAIN_UNSUPPORTED, "运动链结构不受支持", "严重（加载失败）",
+        "导入的机器人组件不包含可解算的串联主运动链或自由度为 0。",
+        "请更换带有效 6 轴串联链的 .hecz 机器人或标准 URDF 模型。"
+    ),
+    ErrorCatalogEntry(
+        PE_URDF_INVALID, "URDF 模型定义无效", "严重（加载失败）",
+        "URDF 文件缺失关节、网格文件损坏或包含非法路径/数值。",
+        "请检查机器人 URDF 与关联 STL 网格是否完整，或重新生成标准机器人资产。"
+    ),
+)
+ERROR_CATALOG_MAP: dict[str, ErrorCatalogEntry] = {e.code: e for e in ERROR_CATALOG}
+
+
+@dataclass(frozen=True)
+class GroupedErrorSummary:
+    code: str
+    name_zh: str
+    severity_zh: str
+    weld_id: str | None
+    weld_name: str
+    count: int
+    first_row: int
+    first_station: int | None
+    sample_detail_zh: str
+    fix_zh: str
+
+
+def summarize_plan_errors(project, solved, diagnosis=None) -> tuple[GroupedErrorSummary, ...]:
+    """Aggregate frame-level diagnostics by (code, weld) so users see actionable groups at a glance."""
+    if solved is None:
+        return ()
+    weld_names = {w.id: w.name for w in project.welds}
+    buckets = {}
+    order = []
+    row_idx = 0
+    for station_idx, frame in enumerate(solved.frames):
+        for event in frame.diagnostics:
+            code = event.code
+            wid = frame.weld_id
+            key = (code, wid)
+            if key not in buckets:
+                entry = ERROR_CATALOG_MAP.get(code)
+                name_zh = entry.name_zh if entry else code
+                sev_zh = entry.severity_zh if entry else "异常"
+                issue = diagnosis.issues[row_idx] if (diagnosis and row_idx < len(diagnosis.issues)) else None
+                sample = issue.headline_zh if issue else name_zh
+                fix = issue.advice_zh if issue else (entry.fix_zh if entry else "调整参数后按 F8 重新规划。")
+                wname = weld_names.get(wid, "非焊接段 / 转场") if wid else "起始 / 转场"
+                buckets[key] = [code, name_zh, sev_zh, wid, wname, 1, row_idx, station_idx, sample, fix]
+                order.append(key)
+            else:
+                buckets[key][5] += 1
+            row_idx += 1
+    return tuple(GroupedErrorSummary(*buckets[k]) for k in order)
 
 
 @dataclass(frozen=True)

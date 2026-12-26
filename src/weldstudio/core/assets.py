@@ -31,6 +31,7 @@ def validate_urdf(path, data, declared):
     """Stream XML events, rejecting declarations before any entity resolution."""
     parser = expat.ParserCreate(namespace_separator="}")
     root = None
+    references = set()
 
     def reject(*args):
         raise WeldError(PE_URDF_INVALID, f"{path} · 禁止 DTD、实体声明及外部引用")
@@ -53,6 +54,7 @@ def validate_urdf(path, data, declared):
         # Permit explicit ZIP-root asset names and standard URDF sibling references.
         resolved = filename if filename.startswith("assets/") else path.rpartition("/")[0]+"/"+filename
         require_asset(resolved, declared)
+        references.add(resolved)
 
     parser.StartDoctypeDeclHandler = reject
     parser.EntityDeclHandler = reject
@@ -65,3 +67,4 @@ def validate_urdf(path, data, declared):
         raise
     except (expat.ExpatError, LookupError, ValueError) as exc:
         raise WeldError(PE_URDF_INVALID, f"{path} · {exc}") from exc
+    return references

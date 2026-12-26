@@ -8,12 +8,16 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
 
 from weldstudio.collision.scene import build_dual_home_world, check_world
-from weldstudio.core.models import (DUAL_PE_CODES, PE_COLLISION, PE_JOINT_LIMIT, PE_NOT_CHECKED,
-                                    PE_SADDLE_GAP, WeldError, uid)
+from weldstudio.core.models import (
+    DUAL_PE_CODES, PE_COLLISION, PE_IK_NO_CONVERGE, PE_IK_UNREACHABLE, PE_JOINT_FLIP,
+    PE_JOINT_LIMIT, PE_JOINT_WRAP, PE_NOT_CHECKED, PE_SADDLE_GAP, PE_SINGULARITY, WeldError, uid,
+)
 from weldstudio.core.project_io import validate_project
 from weldstudio.robot import load_robot
 from weldstudio.robot.dual_arm import STRATEGY_SPATIAL, DualAssignmentResult, assign_dual_welds
-from weldstudio.trajectory.diagnostics import diagnose_plan, diagnose_station, fully_clear
+from weldstudio.trajectory.diagnostics import (
+    ERROR_CATALOG_MAP, diagnose_plan, diagnose_station, fully_clear, summarize_plan_errors,
+)
 from weldstudio.trajectory.dual_plan import DualPlaybackFrame, DualSolvedTrajectory
 from weldstudio.trajectory.program import home_axes, make_program
 from .robot_view import RobotView
@@ -23,16 +27,54 @@ from .timeline import PHASE
 
 
 def describe(event):
-    d = event.detail
-    if event.code == PE_SADDLE_GAP:
-        return f"滑鞍中心距 {d['gap_mm']:.2f} mm    /    最小要求 {d['min_gap_mm']:.2f} mm"
-    if event.code == PE_COLLISION or event.code in DUAL_PE_CODES:
-        point = d["point_mm"]
+    d = event.detail if isinstance(event.detail, dict) else {}
+    code = event.code
+    if code == PE_SADDLE_GAP:
+        return f"双滑鞍间距不足：实测 {d['gap_mm']:.2f} mm / 最小要求 {d['min_gap_mm']:.2f} mm"
+    if code == PE_COLLISION or code in DUAL_PE_CODES:
+        point = d.get("point_mm")
         where = "   @   "+", ".join(f"{x:.1f}" for x in point)+" mm" if point else ""
-        return "  /  ".join(d["names"])+where
-    if event.code == PE_JOINT_LIMIT:
-        return f'{d["joint"]} = {d["q"]:.1f}    允许范围 [{d["limit"][0]:g}, {d["limit"][1]:g}]'
-    return str(d)
+        return "  /  ".join(d.get("names", ()))+where
+    if code == PE_JOINT_LIMIT:
+        if not {"joint", "q", "limit"} <= d.keys():
+            return "关节或外轴超限，请检查软硬限位"
+        unit = d.get("unit", "" if "/" in d["joint"] else "°")
+        return (f"关节超限：{d['joint']} = {d['q']:.1f}{unit}    "
+                f"允许范围 [{d['limit'][0]:g}{unit}, {d['limit'][1]:g}{unit}]")
+    if code == PE_IK_UNREACHABLE:
+        if "distance_mm" in d and "reach_mm" in d:
+            over = max(0., float(d["distance_mm"]) - float(d["reach_mm"]))
+            return f"超出臂展：目标距肩 {d['distance_mm']:.1f} mm > 臂展 {d['reach_mm']:.1f} mm（超距 {over:.1f} mm）"
+        if d.get("reason") == "outside_envelope" and d.get("nearest_distance_mm") is not None:
+            return f"超出参考臂展至少 {d['nearest_distance_mm']:.2f} mm，请重算站位"
+        return "逆解搜索未找到可行位姿，请检查姿态、关节限位与站位"
+    if code == PE_IK_NO_CONVERGE:
+        parts = []
+        pos = d.get("residual_mm", d.get("pos_err_mm"))
+        angle = d.get("orientation_error_rad", d.get("rot_err_rad"))
+        if pos is not None:
+            parts.append(f"位置残差 {pos:.2f} mm")
+        if angle is not None:
+            parts.append(f"姿态残差 {angle*57.2958:.2f}°")
+        suffix = "（" + " / ".join(parts) + "）" if parts else ""
+        return f"逆解未收敛{suffix}，建议核对枪姿及关节限位"
+    if code == PE_JOINT_FLIP:
+        joint = d.get("joint", "关节")
+        delta = f" 突变 {d['delta_deg']:+.1f}°" if "delta_deg" in d else ""
+        return f"关节翻折：{joint}{delta}（建议微调行走角或拆分焊缝）"
+    if code == PE_JOINT_WRAP:
+        joint = d.get("joint", "手腕关节")
+        total = f" 累计 {d['wrap_total']:+.1f}°" if "wrap_total" in d else ""
+        return f"关节多圈缠绕：{joint}{total}（建议调整起始姿态或焊缝顺序）"
+    if code == PE_SINGULARITY:
+        region = {"wrist": "腕部", "shoulder": "肩部", "elbow": "肘部"}.get(d.get("type"), "机械臂")
+        return f"接近奇异点：{region}接近奇异位形（建议微调工作角/行走角 5°~15°）"
+    if code == PE_NOT_CHECKED:
+        reason = {"cancelled": "扫描已取消", "unknown_start_pose": "起点位姿未知",
+                  "missing_link_geometry": "连杆几何缺失"}.get(d.get("reason"), d.get("reason", "未完成校验"))
+        return f"未完成检查：{reason}（请重新按 F8 跑完校验）"
+    entry = ERROR_CATALOG_MAP.get(code)
+    return f"{entry.name_zh} · {entry.cause_zh}" if entry else str(code)
 
 
 class Workstation(QObject):
@@ -464,7 +506,8 @@ class Workstation(QObject):
                 value = self.axes[pos.id]
                 mode = ("按焊缝自动分区" if value == tuple(a.home for a in pos.axes)
                         else f"固定站位 {value[0]:.1f} mm")
-                self.w.log("倒挂龙门 · "+mode)
+                layout = "行走地轨" if pos.id in ("zhongke_floor_rail", "boom_rail_track") else "倒挂龙门"
+                self.w.log(layout+" · "+mode)
         version = self.jobs.start(self.w.project, self.program, self.axes, self.limits,
                                   correction=self.w.correction, targets=self.w.correction_weld_ids,
                                   optimize_id=optimize_id)
@@ -739,6 +782,12 @@ class Workstation(QObject):
         self.w.tabs.setCurrentIndex(1)
         self.w.summary.setStyleSheet("color:#087453;font-weight:600" if state == "CLEAR" else "")
         self.w.log(msg)
+        if state != "CLEAR":
+            grouped = summarize_plan_errors(self.w.project, result, self.diagnosis)
+            if grouped:
+                summary_parts = [f"{g.name_zh}({g.code})·{g.weld_name} {g.count}条" for g in grouped[:6]]
+                more = f" 等共 {len(grouped)} 组" if len(grouped) > 6 else ""
+                self.w.log("异常归类：" + "  ｜  ".join(summary_parts) + more + "（点下方「报错汇总与修正指南」逐项定位）")
         if result.transitions_rrt:
             self.w.log("RRT-Connect 已绕障并复验    段序 "+", ".join(str(i+1) for i in result.transitions_rrt))
         elif result.transitions_retried:

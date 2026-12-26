@@ -10,15 +10,17 @@ from weldstudio.collision.scene import (
     CarrierMotion, Station, StaticScene, scan_stations, _add_wraps, _configuration, _scene,
 )
 from weldstudio.core.models import (
-    CollisionReport, CollisionSample, CorrectionResult, Diagnostic, IDENTITY, PE_JOINT_WRAP,
-    PE_JOINT_LIMIT, PE_IK_NO_CONVERGE,
+    CollisionReport, CollisionSample, CorrectionResult, Diagnostic, IDENTITY, PE_JOINT_FLIP,
+    PE_JOINT_WRAP, PE_JOINT_LIMIT, PE_IK_NO_CONVERGE, PE_SINGULARITY,
     PE_NOT_CHECKED, Program, WeldError,
 )
 from weldstudio.core.schema import validate_rotary_target
 from weldstudio.correction import apply_correction
 from weldstudio.correction.apply import correction_targets
 from weldstudio.welds.creator import transform_weld
-from weldstudio.robot.kinematics import joint_vector, solve_ik, world_tcp
+from weldstudio.robot.kinematics import (
+    joint_vector, solve_ik, world_tcp, wrist_branch_candidates,
+)
 from weldstudio.robot.urdf_loader import RobotKin
 from weldstudio.robot.layout import compute_gantry_stationing
 from .program import cell_mounts, expand_legacy_program, home_axes, make_program, pass_weld, weld_runs
@@ -140,6 +142,7 @@ class _Planner:
         self.use_rrt, self.rrt_seed, self.rrt_max_iters = use_rrt, rrt_seed, rrt_max_iters
         self.step_mm = min(10., step_mm)
         self.cancelled = False
+        self.reported = 0
         self.time = 0.
         self.previous = None
         self.axes = home_axes(scene.project)
@@ -154,7 +157,7 @@ class _Planner:
                              initial_q=self.previous, joint_limits=self.limits,
                              cancel_check=self.cancelled_now).samples
 
-    def append(self, index, requests, durations, samples=None):
+    def append(self, index, requests, durations, samples=None, *, notify=True):
         if samples is None:
             samples = self.check(requests)
         for request, dt, sample in zip(requests, durations, samples, strict=True):
@@ -164,13 +167,109 @@ class _Planner:
             self.previous = sample.joints
             self.axes = request.positioner_joints
             self.metadata.append((self.time, index, self.axes))
-        if self.progress and not self.cancelled:
-            self.progress(index+1, len(self.program.segments))
+        if notify:
+            self.report_progress(index)
+
+    def report_progress(self, index):
+        # A speculative retry revisits earlier segments. Publish each completion once.
+        if self.progress and not self.cancelled and index+1 > self.reported:
+            self.reported = index+1
+            self.progress(self.reported, len(self.program.segments))
 
     def solve(self, tcp, axes):
         s = self.scene
         goal = np.linalg.inv(s.base_at(axes)) @ tcp @ np.linalg.inv(s.flange_tcp)
         return solve_ik(s.kin, goal, prev_q=self.previous)
+
+    def _wrist_candidates(self, approach_tcp, poses, axes):
+        """Rank wrist-branch IK starts for a seam so J4/J6 do not hit ±180° stops mid-weld."""
+        s = self.scene
+        if s.kin.dof < 6 or self.previous is None or len(poses) < 2:
+            return []
+        inv_base = np.linalg.inv(s.base_at(axes))
+        inv_tcp = np.linalg.inv(s.flange_tcp)
+        goal0 = inv_base @ approach_tcp @ inv_tcp
+        cands = wrist_branch_candidates(s.kin, goal0, prev_q=self.previous)
+        if len(cands) < 2:
+            return cands
+        # Sample up to 5 evenly spaced stations along the seam to detect mid-weld branch cuts.
+        n = len(poses)
+        idxs = sorted({0, n // 4, n // 2, (3 * n) // 4, n - 1})
+        flanges = [inv_base @ poses[i][1] @ inv_tcp for i in idxs]
+        active = s.kin.active
+        scored = []
+        for rank_idx, cand in enumerate(cands):
+            q = cand.q_deg
+            hard_err = 0
+            flips = 0
+            min_wrist_margin = 180.
+            for j_idx in (3, 4, 5):
+                j = active[j_idx]
+                if j.kind != "prismatic" and isfinite(j.lower) and isfinite(j.upper):
+                    min_wrist_margin = min(min_wrist_margin, q[j_idx] - j.lower, j.upper - q[j_idx])
+            prev = q
+            for fl in flanges:
+                if self.cancelled_now():
+                    return []
+                res = solve_ik(s.kin, fl, prev_q=prev, retry=False)
+                if res.solution is None:
+                    hard_err += 1
+                    continue
+                prev = res.solution.q_deg
+                if any(d.code == PE_JOINT_FLIP for d in res.diagnostics):
+                    flips += 1
+                for j_idx in (3, 4, 5):
+                    j = active[j_idx]
+                    if j.kind != "prismatic" and isfinite(j.lower) and isfinite(j.upper):
+                        min_wrist_margin = min(min_wrist_margin, prev[j_idx] - j.lower, j.upper - prev[j_idx])
+            # Only switch away from primary branch when it has flips, hard errors, or <20° stop margin.
+            near_stop = 0 if min_wrist_margin >= 20. else 1
+            unsafe_margin = 0. if min_wrist_margin >= 20. else (20. - min_wrist_margin)
+            key = (hard_err, flips, near_stop, unsafe_margin, rank_idx)
+            scored.append((key, cand))
+            if rank_idx == 0 and not (hard_err or flips or near_stop):
+                # The primary already has the best possible score, including the tie-break.
+                return cands
+        scored.sort(key=lambda item: item[0])
+        return [cand for _, cand in scored]
+
+    def _snapshot_state(self):
+        return (
+            len(self.samples),
+            len(self.metadata),
+            self.previous,
+            dict(self.axes),
+            self.time,
+            len(self.retried),
+            len(self.lifted),
+            len(self.rrt),
+        )
+
+    def _restore_state(self, snap):
+        ns, nm, prev, axes, t, nr, nl, nrrt = snap
+        del self.samples[ns:]
+        del self.metadata[nm:]
+        self.previous = prev
+        self.axes = axes
+        self.time = t
+        del self.retried[nr:]
+        del self.lifted[nl:]
+        del self.rrt[nrrt:]
+
+    @staticmethod
+    def _seam_score(samples):
+        warn_codes = (PE_JOINT_FLIP, PE_JOINT_WRAP, PE_SINGULARITY)
+        hard = 0
+        hits = 0
+        warns = 0
+        for s in samples:
+            hits += len(s.hits)
+            for d in s.diagnostics:
+                if d.code in warn_codes:
+                    warns += 1
+                else:
+                    hard += 1
+        return (hard, hits, warns)
 
     def route(self, waypoints, *, step=None):
         step = self.max_step if step is None else step
@@ -286,18 +385,72 @@ class _Planner:
         if weld.part_id in self.scene.mounts:
             poses = [(d, transform @ pose) for d, pose in poses]
         start, end = poses[0][1], poses[-1][1]
-        self.transition(index, _offset(start, approach.approach_mm), axes)
-        for j, segment in enumerate((approach, welding, retract), 1):
-            if segment.phase == "weld":
-                points = poses
-            else:
-                distance = segment.approach_mm
-                count = max(1, ceil(distance/self.step_mm))
-                steps = [i*distance/count for i in range(1, count+1)]
-                points = [(d, _offset(start, distance-d) if j == 1 else _offset(end, d)) for d in steps]
-            requests = [Station(p, d, positioner_joints=axes) for d, p in points]
-            durations = np.diff([0., *(d for d, _ in points)])/segment.speed_mm_s
-            self.append(index+j, requests, durations)
+        approach_start = _offset(start, approach.approach_mm)
+        cands = self._wrist_candidates(approach_start, poses, axes) if not self.cancelled_now() else []
+
+        def run_seam(end_q):
+            self.transition(index, approach_start, axes, end_q=end_q)
+            for j, segment in enumerate((approach, welding, retract), 1):
+                if segment.phase == "weld":
+                    points = poses
+                else:
+                    distance = segment.approach_mm
+                    count = max(1, ceil(distance/self.step_mm))
+                    steps = [i*distance/count for i in range(1, count+1)]
+                    points = [(d, _offset(start, distance-d) if j == 1 else _offset(end, d)) for d in steps]
+                requests = [Station(p, d, positioner_joints=axes) for d, p in points]
+                durations = np.diff([0., *(d for d, _ in points)])/segment.speed_mm_s
+                self.append(index+j, requests, durations, notify=j != 3 or len(cands) < 2)
+
+        if len(cands) < 2:
+            run_seam(cands[0].q_deg if cands else None)
+            return
+
+        snap = self._snapshot_state()
+        run_seam(cands[0].q_deg)
+        seam_samples = [
+            sample for (_, seg_i, _), sample in zip(self.metadata[snap[1]:], self.samples[snap[0]:])
+            if seg_i != index
+        ]
+        wrist = {joint.name for joint in self.scene.kin.active[3:6]}
+        has_wrist_issue = any(
+            (d.code in (PE_JOINT_FLIP, PE_JOINT_WRAP, PE_JOINT_LIMIT) and d.detail.get("joint") in wrist)
+            or (d.code == PE_SINGULARITY and d.detail.get("type") == "wrist")
+            or d.code == PE_IK_NO_CONVERGE
+            for s in seam_samples for d in s.diagnostics
+        )
+        # Retry with the alternate wrist branch only when approach/weld/retract hit a wrist issue.
+        if has_wrist_issue and not self.cancelled_now():
+            first_score = self._seam_score(self.samples[snap[0]:])
+            first_end = (
+                list(self.samples[snap[0]:]),
+                list(self.metadata[snap[1]:]),
+                self.previous,
+                dict(self.axes),
+                self.time,
+                list(self.retried[snap[5]:]),
+                list(self.lifted[snap[6]:]),
+                list(self.rrt[snap[7]:]),
+            )
+            self._restore_state(snap)
+            run_seam(cands[1].q_deg)
+            alt_score = self._seam_score(self.samples[snap[0]:])
+            if self.cancelled_now():
+                # Neither speculative suffix is a completed check. Keep the earlier
+                # accepted prefix and materialize cancelled stations for this run.
+                self._restore_state(snap)
+                run_seam(None)
+            elif alt_score >= first_score:
+                self._restore_state(snap)
+                self.samples.extend(first_end[0])
+                self.metadata.extend(first_end[1])
+                self.previous = first_end[2]
+                self.axes = first_end[3]
+                self.time = first_end[4]
+                self.retried.extend(first_end[5])
+                self.lifted.extend(first_end[6])
+                self.rrt.extend(first_end[7])
+        self.report_progress(index+3)
 
     def finish(self, source_inputs):
         _global_samples(self.samples, self.scene.kin)

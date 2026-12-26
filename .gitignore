@@ -14,3 +14,6 @@ outputs/
 
 # Local IAII-CAS research assets. Keep third_party/.gitattributes in source control.
 /assets/third_party/iaii_cas/
+
+# Large local standard validation scene CAD files and pre-meshed STL caches.
+/assets/standard_scenes/

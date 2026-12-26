@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from weldstudio import resource_root
 from weldstudio.core.models import RobotModel
 from .urdf_loader import load_urdf
 
-DEMO_DIR = Path(__file__).resolve().parents[3]/"assets"/"robots"/"weld6_demo"
+DEMO_DIR = resource_root()/"assets"/"robots"/"weld6_demo"
 
 
 def demo_assets(folder=DEMO_DIR):

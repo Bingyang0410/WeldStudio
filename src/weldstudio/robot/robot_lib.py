@@ -4,6 +4,7 @@ from io import BytesIO
 import os
 from pathlib import Path, PureWindowsPath
 import stat
+import sys
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
@@ -43,6 +44,12 @@ def discover_robot_templates(root=None, *, include_components=False) -> list[Pat
 
 
 def iaii_cas_root() -> Path:
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        external = exe_dir/"assets"/"third_party"/"iaii_cas"
+        if external.is_dir():
+            return external
+        return Path(getattr(sys, "_MEIPASS", exe_dir))/"assets"/"third_party"/"iaii_cas"
     return Path(__file__).resolve().parents[3]/"assets"/"third_party"/"iaii_cas"
 
 

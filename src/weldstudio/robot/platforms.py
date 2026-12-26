@@ -12,6 +12,7 @@ ENV_RISERS = "env_riser_blocks"
 ENV_PEDESTAL = "env_robot_pedestal"
 ENV_GANTRY = "env_gantry_frame"
 GANTRY_TRACK = "gantry_track"
+BOOM_RAIL_ID = "boom_rail_track"
 ENV_PEDESTAL_1 = "env_robot_pedestal_1"
 ENV_PEDESTAL_2 = "env_robot_pedestal_2"
 GANTRY_TRACK_1 = "gantry_track_1"
@@ -129,11 +130,13 @@ def gantry_frame(half_span, height, stroke, *, dual=False):
     return _compound(parts)
 
 
-def gantry_saddle():
+def gantry_saddle(*, heavy=False):
     # Local +Z is the rail direction, local -X is world up.
+    # The KR120 bolt circle needs a wider load-spreading plate, not a taller slide.
+    cap = (30, 1040, 1040) if heavy else (30, 460, 560)
     return _compound([_box((40, 610, 650), (-20, 0, 0)),
                       _box((70, 390, 490), (-75, 0, 0)),
-                      _box((30, 460, 560), (15-SADDLE_HEIGHT, 0, 0))])
+                      _box(cap, (15-SADDLE_HEIGHT, 0, 0))])
 
 
 def visible_bounds(parts, geometries):
@@ -245,6 +248,24 @@ def _fixture(key, preset, mesh, xyz, holds=()):
     fixture = Fixture(_PRESETS[preset].name, holds, {"kind": "mesh", "path": path},
                       tuple(placement.ravel().tolist()), key)
     return fixture, mesh.export(file_type="stl")
+
+
+STD_BEARING_FIXTURES = (
+    "std_scene_zhongke_table",
+    "std_scene_boom_fixture_left",
+    "std_scene_boom_fixture_right",
+)
+
+
+def is_standard_support(fixture):
+    return (fixture.id in STD_BEARING_FIXTURES and fixture.envelope.get("kind") == "mesh"
+            and fixture.envelope.get("path") == f"assets/fixtures/{fixture.id}.stl")
+
+
+def rests_on_surface(bounds, support):
+    lo, hi = bounds
+    flo, fhi = support
+    return (abs(lo[2]-fhi[2]) <= 1e-5 and np.all(hi[:2] >= flo[:2]) and np.all(lo[:2] <= fhi[:2]))
 
 
 def is_platform(fixture):

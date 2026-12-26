@@ -13,10 +13,12 @@ from weldstudio.core.models import Positioner, PositionerAxis, WeldError
 from weldstudio.core.schema import check_matrix
 from weldstudio.welds.creator import target_bounds, transform_parts, translate_to_surface
 from .platforms import (ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, _base_datum, build_stable_workcell,
-                        is_platform, table_dimensions, visible_bounds)
+                        is_platform, is_standard_support, rests_on_surface, table_dimensions, visible_bounds)
+from . import platforms
 from .platforms import (DEFAULT_MIN_SADDLE_GAP_MM, DUAL_PEDESTALS, DUAL_TRACKS, ENV_GANTRY,
                         GANTRY_TRACK, SADDLE_HEIGHT, _fixture, _pedestal, gantry_frame)
 
+STD_BEARING_FIXTURES = platforms.STD_BEARING_FIXTURES
 SIDES = {"front": (0., -1.), "back": (0., 1.), "left": (-1., 0.), "right": (1., 0.)}
 DISCLAIMER = "几何参考环，最终可达与碰撞以 F8 整机规划为准。"
 
@@ -43,21 +45,27 @@ def bearing_surface(project, geometries=None):
     fixtures = _supports(project)
     holder = fixtures.get(ENV_RISERS) or fixtures.get(ENV_TABLE)
     if holder is None:
+        holder = next((f for f in project.fixtures if is_standard_support(f)), None)
+    if holder is None:
         return BearingSurface((0., 0.), 0., None, None)
     lo, hi = _bounds(project, holder)
     return BearingSurface(tuple(((lo+hi)[:2]/2).tolist()), float(hi[2]),
                           (tuple(lo[:2].tolist()), tuple(hi[:2].tolist())), holder)
 
 
-def _contacts(project, surface, result):
+def _contacts(project, surface, result, geometries):
     live = {p.id for p in project.parts}
     moved = set(result.part_ids)
     lo, hi = np.asarray(result.after_bounds)
     for f in project.fixtures:
         held = [uid for uid in f.holds if uid in live]
-        if is_platform(f) and f.id != ENV_PEDESTAL:
+        if (is_platform(f) and f.id != ENV_PEDESTAL) or is_standard_support(f):
             held = [uid for uid in held if uid not in moved]
-            if f is surface.holder_fixture and abs(lo[2]-surface.top_z) <= 1e-6:
+            if is_standard_support(f):
+                support = _bounds(project, f)
+                held.extend(p.id for p in project.parts if p.id in moved
+                            and rests_on_surface(geometries[p.id].world_mesh(p).bounds, support))
+            elif f is surface.holder_fixture and abs(lo[2]-surface.top_z) <= 1e-6:
                 a, b = surface.bounds_xy
                 if np.all(hi[:2] >= a) and np.all(lo[:2] <= b):
                     held.extend(result.part_ids)
@@ -68,13 +76,13 @@ def _contacts(project, surface, result):
 def center_on_table(project, geometries, parts=None):
     support = bearing_surface(project)
     result = translate_to_surface(project, geometries, parts, support.center_xy, support.top_z)
-    return _contacts(project, support, result)
+    return _contacts(project, support, result, geometries)
 
 
 def snap_to_table(project, geometries, parts=None):
     support = bearing_surface(project)
     result = translate_to_surface(project, geometries, parts, None, support.top_z)
-    return _contacts(project, support, result)
+    return _contacts(project, support, result, geometries)
 
 
 def rotate_part_90(project, geometries, part, axis, *, angle_deg=90., snap=True):
@@ -97,7 +105,7 @@ def rotate_part_90(project, geometries, part, axis, *, angle_deg=90., snap=True)
     delta[:3, :3] = rotation
     delta[:3, 3] = center-rotation@center+shift
     result = transform_parts(project, targets, delta, (lo, hi), (a+shift, b+shift))
-    return _contacts(project, support, result)
+    return _contacts(project, support, result, geometries)
 
 
 @dataclass(frozen=True)
@@ -304,7 +312,7 @@ def _apply_plane_alignment(project, geometries, targets, normal, *, support, cen
     delta[:3, :3] = rotation
     delta[:3, 3] = pivot-rotation@pivot+shift
     grounding = transform_parts(project, targets, delta, (lo, hi), (a+shift, b+shift))
-    _contacts(project, support, grounding)
+    _contacts(project, support, grounding, geometries)
     if face_ref_point is not None:
         p_after = rotation @ (np.asarray(face_ref_point, float)-pivot) + pivot + shift
         bottom_gap = float(max(0., p_after[2]-support.top_z))

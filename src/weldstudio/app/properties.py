@@ -82,7 +82,9 @@ class Properties(QScrollArea):
             self._setting(target if kind == "setting" else None, target if kind == "library" else target.kind)
         else:
             self._cell()
-        if self.window.station.kin and not self.window.station.is_dual and kind in ("weld", "cell"):
+        if self.window.station.kin and not self.window.station.is_dual and kind in (
+            "weld", "cell", "station_root", "station_robot", "positioner", "fixture", "fixtures_root",
+        ):
             self._station()
         self.column.addStretch()
         previous = self.takeWidget()
@@ -274,6 +276,13 @@ class Properties(QScrollArea):
         self.status = None
         self.column.addWidget(button("工作站搭建与配置…", self.window.actions_by_key["cell_builder"].trigger,
                                      "primary", "settings"))
+        if self.window.project.robots or self.window.project.fixtures or self.window.project.positioners:
+            self.fields["clear_workstation"] = button(
+                "清空工作站（移除机器人与平台）",
+                lambda: self.window.guard(lambda: self.window.clear_workstation(keep_parts=True)),
+                "danger", "trash",
+            )
+            self.column.addWidget(self.fields["clear_workstation"])
         cell = self.window.project.cell
         kin = self.window.station.kin
         if kin and not self.window.station.is_dual and kin.model.urdf_file.lower().endswith(COMPONENT_FORMATS):
@@ -704,6 +713,12 @@ class Properties(QScrollArea):
         self.fields["ground_part"] = button("一键居中落台 (归零原点)",
                                             partial(win.guard, partial(win.center_and_ground_parts, [p])))
         self.column.addWidget(self.fields["ground_part"])
+        self.fields["delete_part"] = button(
+            "删除此 CAD 部件",
+            lambda: win.guard(lambda: win.remove_part([p])),
+            "danger", "trash",
+        )
+        self.column.addWidget(self.fields["delete_part"])
         self.column.addWidget(label("关联焊缝同步移动，CSV 焊缝保持世界坐标。"))
 
     def _setting(self, s, kind):

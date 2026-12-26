@@ -16,6 +16,7 @@ from weldstudio.core.model_library import (
     resolve_model_lib_dir,
 )
 from weldstudio.core.models import WeldError
+from weldstudio.core.standard_scenes import list_standard_scene_files, list_standard_scenes
 from weldstudio.robot.robot_lib import (
     default_layout_assets, discover_robot_templates, inspect_component_archive,
     list_brand_scripts, list_cad_samples, list_machine_components,
@@ -226,6 +227,23 @@ class LibraryDialog(QDialog):
             item.setData(0, Qt.UserRole, ("platform", preset.id))
         platform_root.setExpanded(True)
 
+        std_scenes = list_standard_scenes()
+        std_files = list_standard_scene_files()
+        if std_scenes or std_files:
+            std_root = group(
+                self.asset_tree,
+                "标准验证场景（中科 1.0 / 动臂斗杆 · 秒级建站）",
+                f"{len(std_scenes)} 场景 / {len(std_files)} 模型",
+                "robot",
+            )
+            for spec in std_scenes:
+                item = QTreeWidgetItem(std_root, [f"一键搭建 · {spec.name}", spec.summary])
+                item.setIcon(0, icon("robot"))
+                item.setData(0, Qt.UserRole, ("std_scene", spec.id))
+            for scene_label, title, p in std_files:
+                leaf(std_root, title, f"{scene_label} · {p.suffix.upper().lstrip('.')}", "cad", p, "cube")
+            std_root.setExpanded(True)
+
         # 1. CAD samples (built-in examples + robot_lib CAD samples)
         example_cads = sorted(
             (p for p in EXAMPLES.iterdir() if p.is_file() and p.suffix.lower() in {".step", ".stp", ".igs", ".iges", ".stl"}),
@@ -369,7 +387,7 @@ class LibraryDialog(QDialog):
         self.btn_asset_import.setEnabled(False)
         self.btn_asset_xcaf.setEnabled(False)
         self.btn_asset_save_user.setEnabled(False)
-        platform = bool(payload and payload[0] == "platform")
+        platform = bool(payload and payload[0] in {"platform", "std_scene"})
         for widget in (self.btn_asset_import, self.btn_asset_xcaf, self.btn_asset_save_user, self.btn_asset_robot):
             widget.setVisible(not platform)
         self.btn_platform_mount.setVisible(platform)
@@ -382,7 +400,24 @@ class LibraryDialog(QDialog):
             return
 
         kind, path = payload
+        if kind == "std_scene":
+            spec = next((s for s in list_standard_scenes() if s.id == path), None)
+            if spec is None:
+                self.asset_info.setPlainText("标准场景缓存已变化，请重新打开模型库。")
+                self.btn_platform_mount.setEnabled(False)
+                return
+            self.asset_title.setText(spec.name)
+            self._set_badge("标准验证工作站 · 一键秒级搭建", "#087755", "#e2f7f0")
+            _set_preview(self.asset_preview, None, f"{spec.name}\n\n{spec.summary}\n点击下方按钮一键装配")
+            self.asset_info.setPlainText(
+                f"场景标识：{spec.id}\n配置摘要：{spec.summary}\n\n{spec.description}\n\n"
+                "装配后全部夹具与导轨即刻参与 F7/F8 物理碰撞校验，并随 .weldproj 工程无损保存。"
+            )
+            self.btn_platform_mount.setText("一键装配标准场景")
+            self.btn_platform_mount.setEnabled(True)
+            return
         if kind == "platform":
+            self.btn_platform_mount.setText("装配到当前工作站")
             preset = next(p for p in PLATFORM_PRESETS if p.id == path)
             self.asset_title.setText(preset.name)
             self._set_badge("内置参数化平台 · 可一键装配", "#087755", "#e2f7f0")
@@ -451,7 +486,7 @@ class LibraryDialog(QDialog):
 
     def _on_asset_double_clicked(self, item, _column):
         payload = item.data(0, Qt.UserRole) if item else None
-        if payload and payload[0] == "platform":
+        if payload and payload[0] in {"platform", "std_scene"}:
             self._mount_platform()
             return
         if payload and payload[0] in {"cad", "component"} and self.btn_asset_import.isEnabled():
@@ -461,6 +496,9 @@ class LibraryDialog(QDialog):
         payload = self._selected_asset()
         if payload and payload[0] == "platform":
             if self.main_window.guard(lambda: self.main_window.mount_platform_preset(payload[1])):
+                self.accept()
+        elif payload and payload[0] == "std_scene":
+            if self.main_window.guard(lambda: self.main_window.load_standard_scene(payload[1])):
                 self.accept()
 
     def _import_selected_asset(self, *, xcaf: bool):

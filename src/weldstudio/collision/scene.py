@@ -18,8 +18,8 @@ from weldstudio.core.schema import check_matrix
 from weldstudio.robot.kinematics import (
     ORIENTATION_RAD, POSITION_MM, link_transforms, residuals, solve_ik,
 )
-from weldstudio.robot.platforms import (DUAL_PEDESTALS, DUAL_TRACKS, ENV_GANTRY, ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, GANTRY_TRACK,
-                                        gantry_saddle, is_platform)
+from weldstudio.robot.platforms import (BOOM_RAIL_ID, DUAL_PEDESTALS, DUAL_TRACKS, ENV_GANTRY, ENV_PEDESTAL, ENV_RISERS, ENV_TABLE, GANTRY_TRACK,
+                                        gantry_saddle, is_platform, is_standard_support, rests_on_surface)
 from weldstudio.robot.limits import check_jump, check_limits, check_singularity, check_wrap
 from . import torch
 from .checker import Obstacle, _REFERENCE
@@ -33,6 +33,11 @@ def _matrix(value):
 
 def _pair(left, right):
     return tuple(sorted((left, right)))
+
+
+def _world_bounds(mesh, placement):
+    points = trimesh.transform_points(mesh.vertices, _matrix(placement))
+    return points.min(axis=0), points.max(axis=0)
 
 
 def _fixture_mesh(fixture, assets):
@@ -72,6 +77,8 @@ def positioner_meshes_for(pos):
         face = trimesh.creation.cylinder(radius=85, height=12, sections=32).apply_translation([0, 0, -6])
         tilt = trimesh.creation.cylinder(radius=85, height=8, sections=32).apply_translation([0, 0, -16])
         return {pos.id: face, pos.id+":tilt": tilt}
+    if pos.id == BOOM_RAIL_ID and pos.kind == "linear_track" and pos.carries_robot:
+        return {pos.id: gantry_saddle(heavy=True)}
     return {pos.id: _platform(pos.kind, pos.carries_robot is not None)}
 
 
@@ -235,6 +242,11 @@ class StaticScene:
             register("link:"+link, link, mesh)
         for name, mesh in torch.envelopes(project.cell).items():
             register("torch:"+name, name, mesh)
+        # The large Zhongke cell uses a generated ENV_TABLE instead of a cached STL.
+        support_fixtures = {f.id for f in project.fixtures if f.holds and (
+            is_standard_support(f) or (f.id in (ENV_TABLE, ENV_RISERS) and is_platform(f)))}
+        support_ids = {pid for f in project.fixtures if f.id in support_fixtures for pid in f.holds}
+        part_bounds = {}
         for part in project.parts:  # hidden parts are still physical obstacles
             if geometry is None:
                 from weldstudio.cad.importer import read_geometry
@@ -242,8 +254,14 @@ class StaticScene:
             else:
                 geo = geometry[part.id]
             register("part:"+part.id, part.name, geo.mesh, part.matrix)
+            if part.id in support_ids:
+                part_bounds[part.id] = _world_bounds(geo.mesh, part.matrix)
+        supports = []
         for f in project.fixtures:
-            register("fixture:"+f.id, f.name, _fixture_mesh(f, project.assets), f.placement)
+            mesh = _fixture_mesh(f, project.assets)
+            register("fixture:"+f.id, f.name, mesh, f.placement)
+            if f.id in support_fixtures:
+                supports.append((f, _world_bounds(mesh, f.placement)))
             for pid in f.holds:
                 if "part:"+pid not in self.indices:
                     raise WeldError("ERR_REFERENCE", pid)
@@ -251,6 +269,13 @@ class StaticScene:
                     raise WeldError("ERR_REFERENCE", f"工件挂载冲突 {pid}")
             if f.id in self.mounts:
                 self.allowed_pairs |= {_pair("fixture:"+f.id, "positioner:"+self.mounts[f.id])}
+        # Old files may still declare contact after a part moved off or into a support.
+        # A rotary workpiece cannot keep a fixed support exemption during motion.
+        for f, bounds in supports:
+            for pid in f.holds:
+                if (self.mounts.get(pid) != self.mounts.get(f.id)
+                        or not rests_on_surface(part_bounds[pid], bounds)):
+                    self.allowed_pairs -= {_pair("fixture:"+f.id, "part:"+pid)}
         for pos in project.positioners:
             if pos.parent not in self.parents:
                 raise WeldError("ERR_REFERENCE", pos.parent)
@@ -292,7 +317,8 @@ class StaticScene:
                 for index, (value, axis) in enumerate(zip(values, pos.axes)):
                     if not axis.operating_limit[0] <= value <= axis.operating_limit[1]:
                         diagnostics.append(Diagnostic(PE_JOINT_LIMIT, dict(
-                            joint=f"{uid}/{index}", q=float(value), limit=list(axis.operating_limit))))
+                            joint=f"{uid}/{index}", q=float(value), limit=list(axis.operating_limit),
+                            unit=" mm" if axis.kind == "prismatic" else "°")))
                 deltas[uid] = frame @ (np.linalg.inv(home) if _REFERENCE.get() else self._inverse_home[uid])
             else:
                 frame, deltas[uid] = home, np.eye(4)

@@ -1,6 +1,7 @@
 """New cell assembly. The preview and the installed project use the same draft."""
 from copy import deepcopy
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,7 @@ from weldstudio.collision.scene import build_dual_home_world, build_world, check
 from weldstudio.core.assets import MAX_COMPONENT_BYTES
 from weldstudio.core.models import Project, WeldError, uid
 from weldstudio.core.project_io import load_project, validate_project
+from weldstudio.core.standard_scenes import has_zhongke_urdf, load_zhongke_urdf_assets
 from weldstudio.robot import load_robot
 from weldstudio.robot.kinematics import link_transforms
 from weldstudio.robot.layout import DISCLAIMER, center_on_table, place_robot_relative_to_table
@@ -64,6 +66,17 @@ def _robot_source(robot):
         p.cell.tcp_matrix = torch_mount(p.cell)
         kin = load_robot(p.robots[0], p.assets)
         p.cell.work_angle_deg, p.cell.travel_angle_deg = 78., 5.
+    elif robot == "zhongke_kr70_r2100":
+        loaded = load_zhongke_urdf_assets()
+        if loaded is None:
+            raise WeldError("ERR_MISSING_ASSET", "未找到中科 1.0 (KUKA KR 70 R2100-2) 运动学模型")
+        model, assets = loaded
+        p.robots, p.assets = [model], assets
+        p.cell.length_mm, p.cell.nozzle_radius_mm = 260., 9.
+        p.cell.body_radius_mm, p.cell.stickout_clearance_mm = 20., 18.
+        p.cell.tcp_matrix = torch_mount(p.cell)
+        kin = load_robot(p.robots[0], p.assets)
+        p.cell.work_angle_deg = 70.
     else:
         path = Path(robot)
         with path.open("rb") as stream:
@@ -508,6 +521,8 @@ class WorkcellWizardDialog(QDialog):
         self.robot_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.robot_combo.setMinimumContentsLength(21)
         self.robots = [("weld6_demo  ·  内置六轴", "weld6_demo")]
+        if not os.environ.get("WELDSTUDIO_COMPONENT_DIR") and component_root is None and has_zhongke_urdf():
+            self.robots.append(("中科 1.0 (KUKA KR 70 R2100-2 · 真实 URDF 2101mm)", "zhongke_kr70_r2100"))
         for brand, files in list_robot_components(component_root).items():
             self.robots.extend((f"{brand}  /  {f.stem}", str(f)) for f in files)
         self._filter()

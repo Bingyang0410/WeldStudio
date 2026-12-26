@@ -18,10 +18,11 @@ from weldstudio.cad.importer import import_assembly, import_part, read_geometry
 from weldstudio.correction import apply_correction
 from weldstudio.correction.common import parameters
 from weldstudio.collision.checker import check_project
-from weldstudio.core.assets import MAX_COMPONENT_BYTES
+from weldstudio.core.assets import MAX_COMPONENT_BYTES, validate_urdf
 from weldstudio.core.models import DEFAULT, PassSpec, Project, WeldError
 from weldstudio.core.schema import validate_pass
 from weldstudio.core.project_io import save_project, load_project
+from weldstudio.core.standard_scenes import build_standard_scene
 from weldstudio.robot.mount import component_station, replace_arm, torch_mount
 from weldstudio.robot import layout as cell_layout
 from weldstudio.robot.dual_arm import STRATEGY_NAMES, DualAssignmentResult
@@ -72,6 +73,7 @@ class MainWindow(QMainWindow):
         self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.tree.currentItemChanged.connect(self._current)
         self.tree.itemChanged.connect(self._checked)
+        self.tree.itemSelectionChanged.connect(self._update_delete_actions)
         self.properties = Properties(self)
         navigation = QWidget()
         column = QVBoxLayout(navigation)
@@ -139,6 +141,8 @@ class MainWindow(QMainWindow):
         action(file, "saveas", "另存为", "save", lambda: self.save(True), "Ctrl+Shift+S", False)
         bar.addSeparator()
         action(file, "import", "导入 CAD", "cube", self.cad_dialog, "Ctrl+I")
+        action(file, "delete_part", "删除选中 CAD 部件", "trash", self.remove_part, None, False)
+        action(file, "clear_parts", "清空全部 CAD 部件", "trash", self.clear_parts, None, False)
         self.stitch_gap_mm = .01
         action(file, "stitch_gap", "CAD 导入缝合间隙 (mm)…", "cube", self.configure_stitch_gap, toolbar=False)
         action(file, "xcaf", "导入 XCAF 装配体 (STEP)…", "cube", self.xcaf_dialog, toolbar=False)
@@ -159,7 +163,7 @@ class MainWindow(QMainWindow):
         from .weld_dialog import edit_weld
         for key, title in (("split", "拆分 (Split)"), ("trim", "端剪 (Trim)"), ("join", "合并 (Join)")):
             action(work, key, title+"…", "seam", partial(edit_weld, self, key), toolbar=False)
-        action(work, "delete", "删除焊缝", "trash", self.remove_weld, "Delete", True)
+        action(work, "delete", "删除选中项", "trash", self.delete_selected, "Delete", True)
         action(work, "clear_welds", "清空全部焊缝", "trash", self.clear_welds, None, False)
         action(work, "shortest_travel", "焊缝顺序规划：最短空程", "path",
                self.sequence_welds, toolbar=False)
@@ -187,6 +191,14 @@ class MainWindow(QMainWindow):
         self._menus_owned = (file, work, view, robot)
         self._menu_actions = tuple(self.menuBar().actions())
         robot.addAction(wizard)
+        self.std_scene_menu = QMenu("标准验证场景", self)
+        robot.addMenu(self.std_scene_menu)
+        action(self.std_scene_menu, "std_scene_zhongke", "中科 1.0 标准焊接工作站（真实工作台+底座+机器人）", "robot",
+               lambda: self.load_standard_scene("zhongke_v1"), toolbar=False)
+        action(self.std_scene_menu, "std_scene_zhongke_large", "中科 1.0 大型地轨焊接工作站（KR 70 R2100-2 + X轴地轨 + 自适应大平台）", "robot",
+               lambda: self.load_standard_scene("zhongke_v1_large"), toolbar=False)
+        action(self.std_scene_menu, "std_scene_boom_stick", "动臂斗杆多导轨焊接工作站（5大子装+导轨机器人）", "robot",
+               lambda: self.load_standard_scene("boom_stick_cell"), toolbar=False)
         robot.addAction(lay_flat)
         action(robot, "recommend_station", "按工件与焊缝重算推荐站位", "fit",
                self.recompute_recommended_station, toolbar=False)
@@ -195,6 +207,10 @@ class MainWindow(QMainWindow):
         robot.addAction(lib_action)
         robot.addAction(ground)
         action(robot, "cell_builder", "工作站搭建与配置…", "settings", self.cell_builder_dialog, toolbar=False)
+        action(robot, "clear_workstation", "清空工作站（移除机器人与平台，保留工件）", "trash",
+               lambda: self.clear_workstation(keep_parts=True), toolbar=False)
+        action(robot, "clear_workspace", "清空全部工作区（清空工作站与全部工件）", "trash",
+               lambda: self.clear_workstation(keep_parts=False), toolbar=False)
         robot.addSeparator()
         for key, title, fn in (
             ("export_robot", "导出机器人程序 (.ls / .mod / .jbi)…", export_dialog.program_dialog),
@@ -383,16 +399,9 @@ class MainWindow(QMainWindow):
         self.station.clear()
         self.correction = self.correction_weld_ids = None
         self.operation_note.clear()
-        self.advanced_button.setVisible(not kin)
         self.project, self.path, self.geometry = project, path, geometry
         self.station.install(kin)
-        self.cad_legend.setText('<font color="#1763b8">● Arm-1</font>　<font color="#0b8272">● Arm-2</font>'
-                                '　<font color="#d6760c">● 不可达</font>　<font color="#788490">● 禁用</font>'
-                                if self.station.is_dual else self.single_legend)
-        self.reach_legend.setText('<font color="#27639e">━</font> Arm-1　<font color="#00867e">━</font> Arm-2'
-                                  '　<font color="#b87630">━</font> 内死区' if self.station.is_dual
-                                  else self.single_reach_legend)
-        self.reach_legend.setToolTip("几何估算，仅检查静态姿态" if self.station.is_dual else cell_layout.DISCLAIMER)
+        self._station_labels()
         self.modified(False)
         self.clear_pick()
         self.invalidate()
@@ -402,6 +411,16 @@ class MainWindow(QMainWindow):
             self.log(self.station.home_summary)
         else:
             self.select("weld", project.welds[0], reset=True) if project.welds else self.select("cell", None, reset=True)
+
+    def _station_labels(self):
+        self.advanced_button.setVisible(not self.station.kin)
+        self.cad_legend.setText('<font color="#1763b8">● Arm-1</font>　<font color="#0b8272">● Arm-2</font>'
+                                '　<font color="#d6760c">● 不可达</font>　<font color="#788490">● 禁用</font>'
+                                if self.station.is_dual else self.single_legend)
+        self.reach_legend.setText('<font color="#27639e">━</font> Arm-1　<font color="#00867e">━</font> Arm-2'
+                                  '　<font color="#b87630">━</font> 内死区' if self.station.is_dual
+                                  else self.single_reach_legend)
+        self.reach_legend.setToolTip("几何估算，仅检查静态姿态" if self.station.is_dual else cell_layout.DISCLAIMER)
 
     def new(self):
         if self.confirm():
@@ -1016,7 +1035,7 @@ class MainWindow(QMainWindow):
             elif kind == "welds_root":
                 for w in self.project.welds:
                     push(w)
-        if not picked and self.active():
+        if not picked and not self.tree.selectedItems() and self.active():
             push(self.active())
         return picked
 
@@ -1048,6 +1067,268 @@ class MainWindow(QMainWindow):
             self.log("当前工程没有可清空的焊缝")
             return 0
         return self.remove_weld(list(self.project.welds))
+
+    def _selected_by_kind(self, kind, root_kind=None, all_items=()):
+        picked = []
+        seen = set()
+
+        def push(obj):
+            oid = getattr(obj, "id", id(obj))
+            if oid not in seen:
+                seen.add(oid)
+                picked.append(obj)
+
+        for item in self.tree.selectedItems():
+            ref = getattr(item, "model_ref", None)
+            if not ref:
+                continue
+            if ref[0] == kind and ref[1] is not None:
+                push(ref[1])
+            elif root_kind and ref[0] == root_kind:
+                for obj in all_items:
+                    push(obj)
+        if not picked and not self.tree.selectedItems() and self.selected[0] == kind and self.selected[1] is not None:
+            push(self.selected[1])
+        return picked
+
+    def _selected_parts(self):
+        return self._selected_by_kind("part", "parts_root", self.project.parts)
+
+    def _selected_fixtures(self):
+        return self._selected_by_kind("fixture", "fixtures_root", self.project.fixtures)
+
+    def _selected_positioners(self):
+        return self._selected_by_kind("positioner")
+
+    def _selected_robots(self):
+        picked = self._selected_by_kind("robot")
+        for r in self._selected_by_kind("station_robot"):
+            if all(x.id != r.id for x in picked):
+                picked.append(r)
+        return picked
+
+    def _cleanup_unused_assets(self):
+        # A URDF may reference shared meshes and textures outside its own directory.
+        used = {f.envelope["path"] for f in self.project.fixtures if "path" in f.envelope}
+        for robot in self.project.robots:
+            path = robot.urdf_file
+            used.add(path)
+            if path.lower().endswith(".urdf"):
+                used.update(validate_urdf(path, self.project.assets[path], self.project.assets))
+        for key in self.project.assets.keys() - used:
+            del self.project.assets[key]
+
+    def remove_part(self, parts=None):
+        targets = list(parts) if parts is not None else self._selected_parts()
+        if not targets:
+            self.log("请先在左侧工程树选中要删除的 CAD 部件")
+            return 0
+        part_ids = {p.id for p in targets}
+        if self.hecz_preview.part and self.hecz_preview.part.id in part_ids:
+            self.hecz_preview.select(None)
+        removed_weld_ids = {
+            w.id for w in self.project.welds
+            if w.part_id in part_ids or part_ids.intersection(w.part_ids)
+        }
+        if removed_weld_ids:
+            self.project.welds[:] = [w for w in self.project.welds if w.id not in removed_weld_ids]
+            for setup in self.project.setups:
+                setup.weld_ids[:] = [wid for wid in setup.weld_ids if wid not in removed_weld_ids]
+            self.project.programs[:] = [
+                p for p in self.project.programs
+                if not any(s.weld_id in removed_weld_ids for s in p.segments)
+            ]
+        for setup in self.project.setups:
+            for pid in part_ids:
+                setup.part_matrices.pop(pid, None)
+        for fixture in self.project.fixtures:
+            if fixture.holds:
+                fixture.holds = tuple(pid for pid in fixture.holds if pid not in part_ids)
+        self.project.parts[:] = [p for p in self.project.parts if p.id not in part_ids]
+        for pid in part_ids:
+            self.geometry.pop(pid, None)
+        if not self.project.parts:
+            self.project.setups.clear()
+            self.project.active_setup_id = None
+        self.station.last_optimization = None
+        if self.correction is not None:
+            self.correction = self.correction_weld_ids = None
+            self.operation_note.clear()
+        if ((self.selected[0] == "part" and self.selected[1].id in part_ids) or
+                (self.selected[0] == "weld" and self.selected[1].id in removed_weld_ids)):
+            self.selected = ("part", self.project.parts[0]) if self.project.parts else ("cell", None)
+        self.clear_pick()
+        self.modified()
+        self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+        self.properties.show_object(self.selected)
+        self.draw(reset=True)
+        self.log(f"已删除 {len(part_ids)} 个 CAD 部件"
+                 f"（同步清理 {len(removed_weld_ids)} 条关联焊缝，剩余 {len(self.project.parts)} 个部件）")
+        return len(part_ids)
+
+    def clear_parts(self):
+        if not self.project.parts:
+            self.log("当前工程没有可清空的 CAD 部件")
+            return 0
+        return self.remove_part(list(self.project.parts))
+
+    def remove_fixture(self, fixtures=None):
+        targets = list(fixtures) if fixtures is not None else self._selected_fixtures()
+        if not targets:
+            self.log("请先在左侧工程树选中要删除的平台或夹具")
+            return 0
+        fids = {f.id for f in targets}
+        self.project.fixtures[:] = [f for f in self.project.fixtures if f.id not in fids]
+        # A saved rotary target is invalid if the workholding fixture was removed.
+        from weldstudio.trajectory.program import cell_mounts
+        mounts = cell_mounts(self.project)
+        parts = {w.id: w.part_id for w in self.project.welds}
+        self.project.programs[:] = [
+            p for p in self.project.programs
+            if all(mounts.get(parts.get(s.weld_id)) == axis
+                   for s in p.segments for axis in s.positioner_targets)
+        ]
+        self.station.last_optimization = None
+        self._cleanup_unused_assets()
+        if self.selected[0] == "fixture" and self.selected[1].id in fids:
+            self.selected = ("cell", None)
+        self.clear_pick()
+        self.modified()
+        self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+        self.properties.show_object(self.selected)
+        self.draw(reset=True)
+        self.log(f"已删除 {len(fids)} 个平台/夹具（剩余 {len(self.project.fixtures)} 个）")
+        return len(fids)
+
+    def clear_fixtures(self):
+        if not self.project.fixtures:
+            self.log("当前工程没有可清空的平台或夹具")
+            return 0
+        return self.remove_fixture(list(self.project.fixtures))
+
+    def remove_positioner(self, positioners=None):
+        targets = list(positioners) if positioners is not None else self._selected_positioners()
+        if not targets:
+            self.log("请先在左侧工程树选中要删除的变位机或导轨")
+            return 0
+        pids = {p.id for p in targets}
+        # Stop playback while the old carrier/actor maps still describe the project.
+        self.station.clear()
+        self.station.view = None
+        self.station.last_optimization = None
+        self.project.positioners[:] = [p for p in self.project.positioners if p.id not in pids]
+        self.project.programs.clear()
+        for pid in pids:
+            self.station.axes.pop(pid, None)
+        if self.selected[0] == "positioner" and self.selected[1].id in pids:
+            self.selected = ("cell", None)
+        self.clear_pick()
+        self.modified()
+        self.invalidate()
+        if self.station.kin:
+            self.station.rebuild()
+        self.properties.show_object(self.selected)
+        self.draw(reset=True)
+        from weldstudio.trajectory.positioner_opt import workpiece_positioner
+        self.diagnostic_bar.positioner_button.setVisible(
+            bool(self.station.kin) and not self.station.is_dual and workpiece_positioner(self.project) is not None)
+        self.log(f"已删除 {len(pids)} 个变位机/导轨（剩余 {len(self.project.positioners)} 个）")
+        return len(pids)
+
+    def remove_robot(self, robots=None):
+        targets = list(robots) if robots is not None else self._selected_robots()
+        if not targets:
+            if robots is None and len(self.project.robots) == 1:
+                targets = list(self.project.robots)
+            else:
+                self.log("请先在左侧工程树选中要删除的机器人")
+                return 0
+        rids = {r.id for r in targets}
+        self.project.robots[:] = [r for r in self.project.robots if r.id not in rids]
+        removed_axes = {p.id for p in self.project.positioners if p.carries_robot in rids or p.parent in rids}
+        self.project.positioners[:] = [p for p in self.project.positioners if p.id not in removed_axes]
+        self.project.programs[:] = [
+            p for p in self.project.programs if p.robot_id not in rids
+            and not any(removed_axes.intersection(s.positioner_targets) for s in p.segments)
+        ]
+        for w in self.project.welds:
+            if w.robot_id in rids:
+                w.robot_id = None
+        self._cleanup_unused_assets()
+        self.correction = self.correction_weld_ids = None
+        self.operation_note.clear()
+        self.clear_pick()
+        if self.project.robots:
+            remaining = load_arms(self.project)
+            self.station.install(remaining)
+        else:
+            self.station.install(None)
+        self._station_labels()
+        self.selected = ("cell", None)
+        self.modified()
+        self.invalidate()
+        self.properties.show_object(self.selected)
+        self.draw(reset=True)
+        self.log(f"已移除 {len(rids)} 台机器人（当前剩余 {len(self.project.robots)} 台）")
+        return len(rids)
+
+    def clear_workstation(self, *, keep_parts=True):
+        had_station = bool(self.project.robots or self.project.fixtures or self.project.positioners)
+        had_parts = bool(self.project.parts or self.project.welds)
+        if not had_station and (keep_parts or not had_parts):
+            self.log("当前工作站已为空")
+            return False
+        self.hecz_preview.select(None)
+        self.project.robots.clear()
+        self.project.positioners.clear()
+        self.project.fixtures.clear()
+        self.project.programs.clear()
+        self.project.assets.clear()
+        for w in self.project.welds:
+            w.robot_id = None
+        if not keep_parts:
+            self.project.parts.clear()
+            self.geometry.clear()
+            self.project.welds.clear()
+            self.project.setups.clear()
+            self.project.active_setup_id = None
+        self.correction = self.correction_weld_ids = None
+        self.operation_note.clear()
+        self.clear_pick()
+        self.station.install(None)
+        self._station_labels()
+        self.selected = ("part", self.project.parts[0]) if (keep_parts and self.project.parts) else ("cell", None)
+        self.modified()
+        self.invalidate()
+        self.properties.show_object(self.selected)
+        self.draw(reset=True)
+        self.log("已清空工作站（已移除机器人、平台与夹具，保留现有 CAD 工件与焊缝）"
+                 if keep_parts else "已彻底清空工作区（已移除全部工作站对象、CAD 部件与焊缝）")
+        return True
+
+    def delete_selected(self):
+        if not self.tree.selectedItems():
+            self.log("请先在左侧工程树选中要删除的对象")
+            return 0
+        if self._selected_welds():
+            return self.remove_weld()
+        if self._selected_parts():
+            return self.remove_part()
+        if self._selected_fixtures():
+            return self.remove_fixture()
+        if self._selected_positioners():
+            return self.remove_positioner()
+        if self._selected_robots():
+            return self.remove_robot()
+        if self.selected[0] == "station_root" and any(
+                it.model_ref == self.selected for it in self.tree.selectedItems()):
+            return self.clear_workstation(keep_parts=True)
+        self.log("请先在左侧工程树选中要删除的焊缝、CAD 部件或工作站对象")
+        return 0
 
     def _project_weld(self, weld=None):
         target = weld if weld is not None else self.active()
@@ -1227,10 +1508,70 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         ref = getattr(item, "model_ref", None)
-        if not ref or ref[0] not in ("weld", "weld_group", "welds_root"):
+        if not ref:
             return
         if not item.isSelected():
             self.tree.setCurrentItem(item)
+        kind = ref[0]
+        if kind in ("part", "parts_root"):
+            menu = QMenu(self)
+            parts = self._selected_parts()
+            if parts:
+                if len(parts) == 1:
+                    p = parts[0]
+                    act_vis = menu.addAction("隐藏部件" if p.visible else "显示部件")
+                    act_vis.triggered.connect(lambda: self.guard(lambda: self.visible(p, not p.visible)))
+                    act_flat = menu.addAction("一键自动放平贴台（消除倾角）")
+                    act_flat.triggered.connect(lambda: self.guard(lambda: self.auto_lay_flat([p])))
+                    act_center = menu.addAction("一键居中落台")
+                    act_center.triggered.connect(lambda: self.guard(lambda: self.center_on_table([p])))
+                    menu.addSeparator()
+                lbl = f"删除所选 CAD 部件（{len(parts)} 个）" if len(parts) > 1 else f"删除 CAD 部件 {parts[0].name}"
+                act_del = menu.addAction(icon("trash", "#bc2439"), lbl)
+                act_del.triggered.connect(lambda: self.guard(lambda: self.remove_part(parts)))
+            if self.project.parts:
+                menu.addSeparator()
+                act_clear = menu.addAction(icon("trash", "#bc2439"), f"清空全部 CAD 部件（{len(self.project.parts)} 个）")
+                act_clear.triggered.connect(lambda: self.guard(self.clear_parts))
+            if not menu.isEmpty():
+                menu.exec(self.tree.viewport().mapToGlobal(pos))
+            return
+        if kind in ("station_root", "robot", "station_robot", "positioner", "fixture", "fixtures_root"):
+            menu = QMenu(self)
+            if kind in ("fixture", "fixtures_root"):
+                fixtures = self._selected_fixtures()
+                if fixtures:
+                    lbl = (f"删除所选平台/夹具（{len(fixtures)} 个）" if len(fixtures) > 1
+                           else f"删除平台/夹具 {fixtures[0].name}")
+                    act = menu.addAction(icon("trash", "#bc2439"), lbl)
+                    act.triggered.connect(lambda: self.guard(lambda: self.remove_fixture(fixtures)))
+            elif kind == "positioner":
+                positioners = self._selected_positioners()
+                if positioners:
+                    lbl = f"删除变位机/导轨 {positioners[0].name or positioners[0].id}"
+                    act = menu.addAction(icon("trash", "#bc2439"), lbl)
+                    act.triggered.connect(lambda: self.guard(lambda: self.remove_positioner(positioners)))
+            elif kind in ("robot", "station_robot"):
+                robots = self._selected_robots()
+                if robots:
+                    lbl = f"移除机器人 {robots[0].name}"
+                    act = menu.addAction(icon("trash", "#bc2439"), lbl)
+                    act.triggered.connect(lambda: self.guard(lambda: self.remove_robot(robots)))
+            if self.project.fixtures:
+                menu.addSeparator()
+                act_cf = menu.addAction(icon("trash", "#bc2439"), f"清空全部平台与夹具（{len(self.project.fixtures)} 个）")
+                act_cf.triggered.connect(lambda: self.guard(self.clear_fixtures))
+            if self.project.robots or self.project.fixtures or self.project.positioners:
+                menu.addSeparator()
+                act_cw = menu.addAction(icon("trash", "#bc2439"), "清空工作站（移除机器人与平台，保留工件）")
+                act_cw.triggered.connect(lambda: self.guard(lambda: self.clear_workstation(keep_parts=True)))
+                act_all = menu.addAction(icon("trash", "#bc2439"), "清空全部工作区（工作站 + 全部工件）")
+                act_all.triggered.connect(lambda: self.guard(lambda: self.clear_workstation(keep_parts=False)))
+            if not menu.isEmpty():
+                menu.exec(self.tree.viewport().mapToGlobal(pos))
+            return
+        if kind not in ("weld", "weld_group", "welds_root"):
+            return
         menu = QMenu(self)
         targets = self._selected_welds()
         if targets:
@@ -1376,11 +1717,25 @@ class MainWindow(QMainWindow):
         timeline.seek(t_s)
         return timeline.frame
 
+    def _update_delete_actions(self):
+        selected = self.tree.selectedItems()
+        parts = bool(selected and self._selected_parts())
+        can_delete = bool(selected and (
+            parts or self._selected_welds() or self._selected_fixtures() or self._selected_positioners()
+            or self._selected_robots() or any(it.model_ref == ("station_root", None) for it in selected)
+        ))
+        self.actions_by_key["delete"].setEnabled(can_delete)
+        self.actions_by_key["delete_part"].setEnabled(parts)
+
     def draw(self, reset=False):
         preview = self.hecz_preview if self.hecz_preview.part else None
         for key in ("split", "trim", "join"):
             self.actions_by_key[key].setEnabled(bool(self.active()) and (key != "join" or len(self.project.welds) > 1))
-        self.actions_by_key["delete"].setEnabled(bool(self._selected_welds()))
+        self._update_delete_actions()
+        self.actions_by_key["clear_parts"].setEnabled(bool(self.project.parts))
+        self.actions_by_key["clear_workstation"].setEnabled(
+            bool(self.project.robots or self.project.fixtures or self.project.positioners)
+        )
         self.actions_by_key["clear_welds"].setEnabled(bool(self.project.welds))
         self.actions_by_key["promote_arm"].setEnabled(bool(preview) and not self.station.is_dual)
         self.actions_by_key["switch_demo"].setEnabled(bool(self.station.kin) and not self.station.is_dual)
@@ -1502,6 +1857,19 @@ class MainWindow(QMainWindow):
         result = mount_platform_preset(self.project, self.geometry, preset_id, kin=self.station.kin)
         return self._show_workcell(result)
 
+    def load_standard_scene(self, scene_id, *, robot_source=None):
+        result = build_standard_scene(scene_id, self.project, self.geometry, robot_source=robot_source)
+        self.correction = self.correction_weld_ids = None
+        self.clear_pick()
+        self.set_project(result["project"], self.path, prepared_kin=result["kin"])
+        self.modified()
+        self.viewport.orient()
+        self.log(
+            f"已载入标准验证场景 · {result['scene_name']} · 机器人 {result['robot_name']} · "
+            f"地面 Z={result['floor_z']:.1f} mm（可直接导入工件执行 F6 识缝与 F8 整机规划）"
+        )
+        return result
+
     def _show_workcell(self, result):
         if result.get("gantry"):
             track = result["track"]
@@ -1620,7 +1988,7 @@ class MainWindow(QMainWindow):
 
         cell = node(self.tree, "工作单元", "cube")
         node(cell, "焊枪与 TCP", "torch", ("cell", None))
-        parts = node(self.tree, f"CAD 部件   ·   {len(self.project.parts)}", "open")
+        parts = node(self.tree, f"CAD 部件   ·   {len(self.project.parts)}", "open", ("parts_root", None))
         for p in self.project.parts:
             it = node(parts, p.name, "cube", ("part", p))
             it.setCheckState(0, CHECKED if p.visible else UNCHECKED)
@@ -1633,22 +2001,27 @@ class MainWindow(QMainWindow):
                 groups[w.group] = node(root, w.group, "open", ("weld_group", w.group))
             self.weld_items[w.id] = node(groups[w.group], "", "seam", ("weld", w))
         self._update_weld_items()
+        if self.project.positioners and not self.station.kin:
+            axes = node(self.tree, "变位机与导轨", "settings")
+            for pos in self.project.positioners:
+                node(axes, f"{pos.id}   ·   {pos.name or pos.kind}", "flip", ("positioner", pos))
         if self.project.fixtures and not self.station.kin:
-            fixtures = node(self.tree, f"工作环境与夹具   ·   {len(self.project.fixtures)}", "settings")
+            fixtures = node(self.tree, f"工作环境与夹具   ·   {len(self.project.fixtures)}", "settings",
+                            ("fixtures_root", None))
             for fixture in self.project.fixtures:
-                node(fixtures, fixture.name, "cube", ("cell", None))
+                node(fixtures, fixture.name, "cube", ("fixture", fixture))
         if self.station.kin:
-            station = node(self.tree, "机器人工作站", "robot")
+            station = node(self.tree, "机器人工作站", "robot", ("station_root", None))
             if self.station.is_dual:
                 for i, robot in enumerate(self.project.robots, 1):
                     node(station, f"Arm-{i}  ·  {robot.name}", "robot", ("robot", robot),
                          "#137485" if i == 2 else "#2c608c")
             else:
-                node(station, self.station.kin.model.name, "robot", ("cell", None))
+                node(station, self.station.kin.model.name, "robot", ("station_robot", self.project.robots[0]))
             for pos in self.project.positioners:
-                node(station, f"{pos.id}   ·   {pos.name or pos.kind}", "flip", ("cell", None))
+                node(station, f"{pos.id}   ·   {pos.name or pos.kind}", "flip", ("positioner", pos))
             for fixture in self.project.fixtures:
-                node(station, fixture.name, "cube", ("cell", None))
+                node(station, fixture.name, "cube", ("fixture", fixture))
             program = self.station.program
             segments = program.segments if program else []
             root = node(self.tree, f"轨迹程序   ·   {len(segments)}", "path")

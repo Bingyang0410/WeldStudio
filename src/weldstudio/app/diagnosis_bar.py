@@ -59,8 +59,15 @@ class DiagnosisBar(QFrame):
         self.positioner_button.setToolTip("优化变位机船形焊姿态，并复验单缝和整套转场")
         self.positioner_button.hide()
         row.addWidget(self.positioner_button)
+        self.guide_button = button("报错汇总与修正指南", self.open_error_guide)
+        self.guide_button.setToolTip("按类型与焊缝汇总本次所有报错，并查阅全部 12 类错误码的含义与针对性修正步骤")
+        row.addWidget(self.guide_button)
         column.addLayout(row)
         self.reset()
+
+    def open_error_guide(self):
+        from .error_guide_dialog import ErrorGuideDialog
+        ErrorGuideDialog(self.w, self).exec()
 
     def reset(self):
         self.message("待检查", "执行 F8 整机规划，查看各站的中文诊断。", "仅自动应用通过全轨迹复验的方案。")
