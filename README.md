@@ -1,4 +1,6 @@
-# WeldStudio · MVP-3 六轴焊接离线工作站
+# WeldStudio · 六轴与双臂机器人焊接离线编程工作站
+
+> **最新完整操作与功能验证手册（含三大标准场景、KUKA KRL、7 轴同步、12 节点内嵌智能体工作台与 Strata Qwen AI 助手）**：请直接查阅 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
 Windows 桌面焊接离线编程原型。可导入 STEP 装配、IGES（`.igs` / `.iges`）或 STL，创建和编辑焊缝，管理四类命名设置，检查简化焊枪与工件的干涉，并将原始 CAD 与设置一起保存为 `.weldproj`。核心代码、参数化示例和图标均为独立实现。功能规格参考 [归档文档](docs/research/01-verbotics-weld-functional-analysis.md)。
 

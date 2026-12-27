@@ -9,8 +9,8 @@ from weldstudio.trajectory.dual_plan import DualSolvedTrajectory, evaluate_dual_
 from weldstudio.trajectory.playback import evaluate_timeline
 from .properties import button, label
 
-PHASE = {"sync_wait": "SyncWait", "home": "Home", "transition": "Transition", "approach": "Approach",
-         "weld": "Weld", "retract": "Retract", "park": "Park"}
+PHASE = {"sync_wait": "同步等待", "home": "原点", "transition": "空移", "approach": "趋近",
+         "weld": "焊接", "retract": "退枪", "park": "归位"}
 COLORS = {"sync_wait": "#ffc36a", "home": "#52657e", "transition": "#7652bc", "approach": "#1275ac",
           "weld": "#00816c", "retract": "#bb600e", "park": "#52657e"}
 
@@ -147,8 +147,9 @@ class PhaseStrip(QWidget):
             active = frame is not None and frame.segment_index == i
             painter.fillRect(x, 0, width, 24, QColor(COLORS[seg.phase]).lighter(105 if active else 100))
             painter.setPen(Qt.white)
-            if width > 78:
-                painter.drawText(x, 0, width, 22, Qt.AlignCenter, f"{i+1:02}   {PHASE[seg.phase]}")
+            text = f"{i+1:02}   {PHASE[seg.phase]}"
+            if width > painter.fontMetrics().horizontalAdvance(text)+8:
+                painter.drawText(x, 0, width, 22, Qt.AlignCenter, text)
             if active:
                 painter.fillRect(x, 21, width, 3, QColor("#ffcc5e"))
         painter.end()
@@ -197,12 +198,23 @@ class TimelinePanel(QWidget):
             row.addWidget(widget)
         row.addStretch()
         row.addWidget(self.joints)
+        self.controls = row
         layout.addLayout(row)
         layout.addWidget(self.strip)
         layout.addWidget(self.slider)
         t.posed.connect(self.update_frame)
         t.playing.connect(lambda playing: self.play.setText("播放中" if playing else "播放"))
         self.load(None, None)
+
+    def set_compact(self, compact):
+        # Keep the same controller, phase strip and clock, including current playback time.
+        for i, widget in enumerate((self.clock, self.joints)):
+            if compact:
+                self.layout().insertWidget(i+1, widget)
+            else:
+                self.controls.insertWidget(5 if not i else self.controls.count(), widget)
+            widget.setWordWrap(compact)
+            widget.show()
 
     def load(self, program, solved, *, preview=False):
         self.preview = preview

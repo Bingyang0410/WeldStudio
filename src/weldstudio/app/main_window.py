@@ -37,6 +37,8 @@ from weldstudio.welds.csv_io import read_csv, write_csv
 from weldstudio.welds.detector import detect_assembly_seams, detect_fillets
 from weldstudio.welds.editor import split_weld, trim_weld, join_welds
 from . import export_dialog
+from .agent_workspace import AgentWorkspace
+from .agent_copilot import AssistantStatusBar, CopilotPanel
 from .diagnosis_bar import DiagnosisBar
 from .style import assignment_badge, icon, STYLE
 from .viewport import Viewport
@@ -50,7 +52,7 @@ UNCHECKED = Qt.CheckState.Unchecked
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, llm_config_path=None):
         super().__init__()
         self.setStyleSheet(STYLE)
         self.setWindowIcon(icon("brand"))
@@ -89,11 +91,14 @@ class MainWindow(QMainWindow):
         self.left = self._dock("工程与特征", navigation, Qt.LeftDockWidgetArea)
         self.right = self._dock("属性与工艺", self.properties, Qt.RightDockWidgetArea)
         self._diagnostics()
+        self.agent_workspace = AgentWorkspace(self, self.scene)
+        self.setCentralWidget(self.agent_workspace)
         self.station = Workstation(self)
         self.hecz_preview = HeczPreview(self)
         self.resizeDocks([self.left, self.right], [258, 310], Qt.Horizontal)
         self.resizeDocks([self.bottom], [212], Qt.Vertical)
-        self.statusBar().addPermanentWidget(label("WeldStudio   /   MVP-3      mm   ·   deg     "))
+        self.setStatusBar(AssistantStatusBar(self))
+        self.copilot = CopilotPanel(self, llm_config_path)
         self.set_project(self.project)
         self.log("工作台已就绪。可点击「新建工作站向导」或导入 CAD 开始工作。")
 
@@ -107,7 +112,7 @@ class MainWindow(QMainWindow):
         return dock
 
     def _menus(self):
-        bar = QToolBar("工作台")
+        self.engineering_tools = bar = QToolBar("工作台")
         bar.setStyleSheet("QToolBar QToolButton { padding:7px 4px; }")
         bar.setMovable(False)
         bar.setIconSize(QSize(20, 20))
@@ -277,7 +282,9 @@ class MainWindow(QMainWindow):
         self.align_face_button.setToolTip("在「拾取面」模式下单击任意平面，一键将该面严丝合缝贴合载物台")
         self.align_face_button.setEnabled(False)
         head.addWidget(self.align_face_button)
-        layout.addLayout(head)
+        self.scene_head = QWidget()
+        self.scene_head.setLayout(head)
+        layout.addWidget(self.scene_head)
         self.viewport = Viewport(scene)
         layout.addWidget(self.viewport, 1)
         self.view_mode.activated.connect(lambda i: self.viewport.orient(["iso", "top", "front", "end"][i]))
@@ -302,9 +309,16 @@ class MainWindow(QMainWindow):
         self.reach_legend.setToolTip(cell_layout.DISCLAIMER)
         legend.addWidget(self.reach_legend)
         legend.addStretch()
-        legend.addWidget(label("左键旋转   ·   中键平移   ·   滚轮缩放"))
+        self.mouse_hint = label("左键旋转   ·   中键平移   ·   滚轮缩放")
+        legend.addWidget(self.mouse_hint)
         layout.addLayout(legend)
-        self.setCentralWidget(scene)
+        self.scene = scene
+
+    def set_agent_mode(self, enabled=True):
+        previous_size = self.size()
+        self.agent_workspace.set_active(enabled)
+        if self.copilot.entry.isChecked():
+            self.copilot.set_open(True, previous_size=previous_size)
 
     def _diagnostics(self):
         container = QWidget()
@@ -382,6 +396,8 @@ class MainWindow(QMainWindow):
 
     def modified(self, dirty=True):
         self.dirty = dirty
+        if dirty:
+            self.agent_workspace.project_changed()
         self.setWindowTitle(f"{'* ' if dirty else ''}{self.project.name}   —   WeldStudio")
 
     def confirm(self):
@@ -404,6 +420,7 @@ class MainWindow(QMainWindow):
         self.project, self.path, self.geometry = project, path, geometry
         self.station.install(kin)
         self._station_labels()
+        self.agent_workspace.project_changed()
         self.modified(False)
         self.clear_pick()
         self.invalidate()
@@ -2056,7 +2073,7 @@ class MainWindow(QMainWindow):
                             if seg.phase == "sync_wait":
                                 wait = next(b for b in dual.sync_barriers if b.waiting_robot_id == robot.id
                                             and b.wait_end_s == t)
-                                label += f"  同步等待 {t-wait.wait_start_s:.2f} s"
+                                label = f"{PHASE[seg.phase]} {t-wait.wait_start_s:.2f} s"
                                 t = (wait.wait_start_s+t)/2
                             node(group, f"{i+1:02}   {label}   {names.get(seg.weld_id, '')}",
                                  "play", ("dual_segment", t))
@@ -2150,6 +2167,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.confirm():
+            self.copilot.shutdown()
+            self.agent_workspace.shutdown()
             self.station.close()
             self.viewport.close()
             event.accept()
