@@ -21,13 +21,15 @@ def setup_stem(ir):
     return identifier(ir.program_name[:-len(key)-1], 27)+"_"+key
 
 
-def controller_name(ir, length):
+def controller_name(ir, length, *, suffix=None):
     if not ir.setup_info:
-        return identifier(ir.program_name, length)
+        suffix = suffix or ""
+        return identifier(ir.program_name, length-len(suffix))+suffix
     from hashlib import sha256
-    suffix = f"_{ir.arm_slot}" if hasattr(ir, "arm_slot") else ""
-    if length == 32 and suffix:
-        suffix = f"_ROB{ir.arm_slot}"
+    if suffix is None:
+        suffix = f"_{ir.arm_slot}" if hasattr(ir, "arm_slot") else ""
+        if length == 32 and suffix:
+            suffix = f"_ROB{ir.arm_slot}"
     size = length-len(suffix)
     key = ir.setup_info["setup_id"]
     code = identifier(key, 64)

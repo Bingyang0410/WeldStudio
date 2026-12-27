@@ -1,6 +1,6 @@
 """Rigid, absolute clamping poses in world mm. CAD readers are loaded only on demand."""
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import cos, degrees, isfinite, sin
 
 import numpy as np
@@ -84,6 +84,120 @@ def auto_split_double_sided_setups(project, geometries=None, *, bearing_top_z=No
     return [first, WeldSetup("SETUP2", "Setup-2（翻身 180° 装夹）", flipped, back, note)]
 
 
+@dataclass(frozen=True)
+class YawCoverage:
+    setups: list[WeldSetup]
+    uncovered: dict[str, str]
+    seating_errors_mm: tuple[float, float]
+    overhead_ids: tuple[str, ...]
+
+    @property
+    def summary(self):
+        a, b = (len(s.weld_ids) for s in self.setups[:2])
+        total = a+b+len(self.uncovered)
+        return (f"水平调头    S1 {a} 条 / S2 新增 {b} 条    ·    几何覆盖 {a}/{total} ({a/total:.1%})"
+                f" → {a+b}/{total} ({(a+b)/total:.1%})    ·    未覆盖 {len(self.uncovered)} 条"
+                f"    ·    包络内仰焊 {len(self.overhead_ids)} 条仍须复核，实际可焊性以 F8 为准")
+
+
+def _yaw_contact(project, geometries, surface, poses):
+    from weldstudio.robot.platforms import rests_on_surface
+    holder = surface.holder_fixture
+    a, b = surface.bounds_xy
+    support = (np.array([*a, surface.top_z]), np.array([*b, surface.top_z]))
+    minimum = float("inf")
+    seated = set()
+    for part in project.parts:
+        if geometries is None:
+            from weldstudio.cad.importer import read_geometry
+            geo = read_geometry(part)
+        else:
+            geo = geometries.get(part.id)
+        if geo is None:
+            raise WeldError("ERR_REFERENCE", f"{part.name} 缺少工件网格")
+        bounds = geo.world_mesh(replace(part, matrix=poses[part.id])).bounds
+        if not np.isfinite(bounds).all() or bounds[0, 2] <= surface.top_z-1e-5:
+            raise WeldError("ERR_GEOMETRY", f"{part.name} 与承载台穿透或几何无效")
+        minimum = min(minimum, bounds[0, 2])
+        if rests_on_surface(bounds, support):
+            seated.add(part.id)
+    error = float(abs(minimum-surface.top_z))
+    if error >= 1e-5 or not seated or seated != set(holder.holds):
+        raise WeldError("ERR_GEOMETRY", "工件未贴台或 holds 接触与承载面不一致，请先重新贴台")
+    return error
+
+
+def auto_split_yaw180_setups(project, geometries=None, kin=None, *, details=False):
+    """Partition entire welds by the shoulder envelope, never infer IK/collision clearance.
+
+    The closed project schema requires a unique owner for every weld. A non-planning
+    review group keeps uncovered seams explicit and out of both enabled weld sets.
+    """
+    from weldstudio.robot.layout import bearing_surface, rail_geometry
+    if len(project.robots) != 1 or not project.parts or not project.welds:
+        raise WeldError("ERR_PROGRAM", "水平调头需要单机器人、已贴台工件及焊缝")
+    robot, = project.robots
+    if kin is None:
+        from weldstudio.robot import load_robot
+        kin = load_robot(robot, project.assets)
+    if kin.model != robot or any(p.carries_robot != robot.id for p in project.positioners):
+        raise WeldError("ERR_PROGRAM", "水平调头仅支持单侧固定站或承载机器人的直线导轨")
+    if project.positioners:
+        direction, shoulder, limits = rail_geometry(project, kin)
+        if len(project.positioners) != 1 or not limits[0] <= 0 <= limits[1]:
+            raise WeldError("ERR_PROGRAM", "请核对唯一承载轴及有效行程")
+    else:
+        base = np.reshape(robot.base_matrix, (4, 4))
+        shoulder = base[:3, 3]+base[:3, :3] @ kin.reach_center_mm
+        direction, limits = np.zeros(3), (0., 0.)
+    surface = bearing_surface(project)
+    if surface.holder_fixture is None:
+        raise WeldError("ERR_GEOMETRY", "水平调头需要已安装的承载工作台")
+    turn = np.diag([-1., -1., 1., 1.])
+    turn[:2, 3] = 2*np.array(surface.center_xy)
+    before = _poses(project)
+    after = {k: tuple((turn @ np.reshape(m, (4, 4))).ravel().tolist()) for k, m in before.items()}
+    errors = tuple(_yaw_contact(project, geometries, surface, poses) for poses in (before, after))
+    front, back, missing, overhead = [], [], {}, []
+    labels = classify_project_welds(project, geometries)
+    for weld in project.welds:
+        xyz = np.array([pt.xyz for pt in weld.points])
+        if weld.needs_recompute or len(xyz) < 2 or not np.isfinite(xyz).all():
+            raise WeldError("ERR_STALE_WELD", f"{weld.name} 需重新识缝")
+        reasons = []
+        overhead_weld = labels[weld.id].position_code == "PD/4F"
+        for group, points in ((front, xyz), (back, xyz @ turn[:3, :3]+turn[:3, 3])):
+            delta = points-shoulder
+            along = delta @ direction
+            gap = np.linalg.norm(delta-np.clip(along, *limits)[:, None]*direction, axis=1).max()-kin.reach_mm
+            if gap <= 0:
+                group.append(weld.id)
+                if overhead_weld:
+                    overhead.append(weld.id)
+                break
+            transverse = np.linalg.norm(delta-along[:, None]*direction, axis=1)
+            cause = ("超出固定臂包络" if not project.positioners else
+                     "横向或高度超包络" if transverse.max() > kin.reach_mm else "纵向超行程")
+            reasons.append(f"S{len(reasons)+1} {cause} {gap:.1f} mm")
+        else:
+            missing[weld.id] = "，".join(reasons)+("，PD/4F 调头不改变仰焊" if overhead_weld else "")
+    total = len(project.welds)
+    summary = (f"S1 {len(front)} 条 + S2 {len(back)} 条，未覆盖 {len(missing)} 条。"
+               f"几何覆盖 {len(front)/total:.1%} → {(len(front)+len(back))/total:.1%}。")
+    items = [WeldSetup("YAW1", "S1 原位装夹", before, front, summary+"保留原位，按 F8 复核。"),
+             WeldSetup("YAW2", "S2 水平 180° 调头装夹", after, back,
+                       summary+"水平绕承载台中心 Z 轴 180° 调头（非正反翻身），须人工/行车重装夹并复核定位基准。")]
+    if missing:
+        items.append(WeldSetup("YAW_PENDING", "未覆盖 · 待复核", before, list(missing),
+                               "两侧均超几何包络，禁止规划。请调整站位或另行分段后重新评估。"))
+    analysis = YawCoverage(items, missing, errors, tuple(overhead))
+    return analysis if details else items
+
+
+def _pending(item):
+    return item is not None and item.source == "auto" and item.id == "YAW_PENDING"
+
+
 def _find(project, key):
     item = next((s for s in project.setups if s.id == key), None)
     if item is None:
@@ -105,6 +219,8 @@ def active_setup(project):
 def require_setup_scope(project):
     """Fail closed if a caller enabled a weld belonging to another clamping."""
     setup = active_setup(project)
+    if _pending(setup):
+        raise WeldError("ERR_PROGRAM", "未覆盖焊缝仅供复核，请调整站位后重新分配")
     if setup:
         owners = _validate(project)
         if any(w.enabled and owners[w.id] != setup.id for w in project.welds):
@@ -153,7 +269,7 @@ def activate_setup(project, setup_id):
     for w, moved in updates:
         w.points, w.approach_dir = moved.points, moved.approach_dir
     for w in project.welds:
-        w.enabled = owners[w.id] == item.id
+        w.enabled = not _pending(item) and owners[w.id] == item.id
     project.active_setup_id = item.id
     _invalidate(project)
     return item
@@ -172,7 +288,7 @@ def assign_welds_to_setup(project, weld_ids, target_setup_id):
     if project.active_setup_id:
         for w in project.welds:
             if w.id in keys:
-                w.enabled = target.id == project.active_setup_id
+                w.enabled = not _pending(target) and target.id == project.active_setup_id
     _invalidate(project)
     return target
 

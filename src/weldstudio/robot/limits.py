@@ -47,23 +47,25 @@ def check_wrap(kin, trajectory, *, wrapped=False):
 
 def _jacobian(kin, q):
     axes, centers = [], []
+    frame = None
     for j, origin, frame in _walk(kin, q):
         if j.kind != "fixed":
             axes.append(origin[:3, :3] @ j.axis)
             centers.append(origin[:3, 3])
     J = np.zeros((6, kin.dof))
-    for i, (j, axis, center) in enumerate(zip(kin.active, axes, centers)):
-        if j.kind == "prismatic":
-            J[:3, i] = axis
-        else:
-            J[:3, i] = np.cross(axis, frame[:3, 3]-center)
-            J[3:, i] = axis
-    return J, axes, centers
+    if axes:
+        J[:3] = np.cross(axes, frame[:3, 3]-centers).T
+        J[3:] = np.asarray(axes).T
+        for i, j in enumerate(kin.active):
+            if j.kind == "prismatic":
+                J[:3, i], J[3:, i] = axes[i], 0.
+    return J, axes, centers, frame
 
 
-def geometric_jacobian(kin, q_deg):
+def geometric_jacobian(kin, q_deg, *, with_pose=False):
     """6×n flange twist Jacobian. Top rows mm/rad, bottom rad/rad (linear axes per mm)."""
-    return _jacobian(kin, q_deg)[0]
+    jac, _, _, flange = _jacobian(kin, q_deg)
+    return (jac, flange) if with_pose else jac
 
 
 def _classify(axes, centers, null, tolerance):
@@ -84,7 +86,7 @@ def _classify(axes, centers, null, tolerance):
 
 
 def _normalized_jacobian(kin, q_deg, length_mm):
-    J, axes, centers = _jacobian(kin, q_deg)
+    J, axes, centers, _ = _jacobian(kin, q_deg)
     length = max(kin.reach_mm, 1.) if length_mm is None else length_mm
     if not np.isfinite(length) or length <= 0:
         raise ValueError("特征长度无效")

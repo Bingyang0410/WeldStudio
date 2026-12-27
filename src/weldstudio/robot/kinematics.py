@@ -1,6 +1,8 @@
 """Base-frame kinematics. Public vectors contain movable joints only (deg/mm)."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from math import inf, radians
+from math import atan2, inf, radians
 import warnings
 
 import numpy as np
@@ -16,6 +18,17 @@ from .urdf_loader import RobotKin
 POSITION_MM = .1
 ORIENTATION_RAD = .001
 DEFAULT_BUDGET = 80
+_DLS = ContextVar("weldstudio_ik_dls", default=True)
+
+
+@contextmanager
+def dls_mode(enabled):
+    """Thread/task-local solver selection, including nested planning and wrist probes."""
+    token = _DLS.set(enabled)
+    try:
+        yield
+    finally:
+        _DLS.reset(token)
 
 
 def _matrix(values):
@@ -35,15 +48,19 @@ def joint_vector(kin, values):
 
 def _walk(kin, values):
     """Independent FK, yielding the joint frame before motion and child after motion."""
-    q = iter(joint_vector(kin, values))
+    values = joint_vector(kin, values)
+    # One SciPy conversion per chain, with the same radians and axis order.
+    rotations = [j.axis*radians(v) for j, v in zip(kin.active, values) if j.kind != "prismatic"]
+    matrices = iter(Rotation.from_rotvec(rotations).as_matrix()) if rotations else iter(())
+    linear = iter(v for j, v in zip(kin.active, values) if j.kind == "prismatic")
     frame = np.eye(4)
     for joint in kin.joints:
         origin = frame @ joint.origin
         frame = origin.copy()
         if joint.kind == "prismatic":
-            frame[:3, 3] += origin[:3, :3] @ joint.axis * next(q)
+            frame[:3, 3] += origin[:3, :3] @ joint.axis * next(linear)
         elif joint.kind != "fixed":
-            rot = Rotation.from_rotvec(joint.axis*radians(next(q))).as_matrix()
+            rot = next(matrices)
             frame[:3, :3] = origin[:3, :3] @ rot
         yield joint, origin, frame
 
@@ -136,6 +153,17 @@ def _sphere_gap(kin, target):
     return float(np.linalg.norm(target[:3, 3]-kin.reach_center_mm))-kin.reach_mm
 
 
+def _wrist_gap(kin, target):
+    envelope = kin.wrist_envelope
+    if envelope is None:
+        return -inf
+    center, radius, offset = envelope
+    # An orientation error theta can move the inferred wrist by at most
+    # 2*sin(theta/2)*|offset| <= theta*|offset|. Also allow translation tolerance.
+    wrist = target[:3, 3] + target[:3, :3] @ offset
+    return float(np.linalg.norm(wrist-center)-radius-ORIENTATION_RAD*np.linalg.norm(offset)-1e-6)
+
+
 def _outside(kin, target, reference, gap):
     # No optimization on a geometric rejection. Do not claim a true nearest pose.
     pos, ang = residuals(fk(kin, reference), target)
@@ -202,9 +230,75 @@ def _rank(kin, candidate, previous, penalty):
     return error + penalty*motion + .1/(1.+margin)
 
 
+def _warm_dls(kin, target, previous, budget, jump_deg):
+    """Local 6R continuation only. All failures leave the original seed untouched."""
+    from .limits import check_limits, check_singularity, geometric_jacobian
+    if (kin.dof != 6 or any(j.kind == "prismatic" for j in kin.active)
+            or budget < 3 or check_limits(kin, previous)):
+        return None
+    q = previous
+    j, actual = geometric_jacobian(kin, q, with_pose=True)
+    scale = max(kin.reach_mm*.35, 1.)
+
+    def error(m):
+        e = np.empty(6)
+        e[:3] = (target[:3, 3]-m[:3, 3])/scale
+        r = target[:3, :3] @ m[:3, :3].T
+        # Local SO(3) logarithm. Outside the local chart defer to multistart IK.
+        cosine = .5*(np.trace(r)-1.)
+        if cosine < .8:
+            e[3:] = inf
+        else:
+            v = np.array((r[2, 1]-r[1, 2], r[0, 2]-r[2, 0], r[1, 0]-r[0, 1]))*.5
+            sine = float(v @ v)**.5
+            e[3:] = v if sine < 1e-8 else v*(atan2(sine, cosine)/sine)
+        return e
+
+    delta = error(actual)
+    # Do not change global branch search or exact revalidation of a supplied pose.
+    if delta @ delta > .25 or np.array_equal(actual, target):
+        return None
+    damping = 1e-4
+    j[:3] /= scale
+    for iteration in range(min(10, budget)+1):
+        if delta @ delta < 1e-17:
+            pos, ang = residuals(fk(kin, q), target)
+            if (pos >= POSITION_MM or ang >= ORIENTATION_RAD or check_limits(kin, q)
+                    or _jumps(kin, previous, q, jump_deg) or check_singularity(kin, q, threshold=.003)):
+                return None
+            detail = dict(solver="dls", iterations=iteration, residual_mm=pos, orientation_error_rad=ang,
+                          optimizer_budget=budget, seed_count=1, nearest_distance_mm=pos,
+                          target_mm=target[:3, 3].tolist())
+            return IKSolution(tuple(q.tolist()), pos, ang, True, bool(q[4] < 0), None, detail)
+        if iteration >= min(10, budget):
+            break
+        h = j.T @ j
+        h.flat[::7] += damping*damping
+        try:
+            step = np.rad2deg(np.linalg.solve(h, j.T @ delta))
+        except np.linalg.LinAlgError:
+            return None
+        if not np.isfinite(step).all():
+            return None
+        for fraction in (1., .5, .25, .125):
+            trial = q + fraction*step
+            if any(x <= a.lower+1e-7 or x >= a.upper-1e-7 for a, x in zip(kin.active, trial)):
+                return None
+            next_j, trial_pose = geometric_jacobian(kin, trial, with_pose=True)
+            next_error = error(trial_pose)
+            if next_error @ next_error < delta @ delta:
+                next_j[:3] /= scale
+                j, q, delta = next_j, trial, next_error
+                damping = max(1e-6, damping*.5) if fraction == 1. else damping*2
+                break
+        else:
+            damping *= 10.
+    return None
+
+
 def solve_ik(kin: RobotKin, target_flange_matrix, seeds_deg=None, *, prev_q=None,
              optimizer_budget=DEFAULT_BUDGET, jump_deg=30., penalty=.01,
-             retry=True) -> IKResult:
+             retry=True, use_dls=None) -> IKResult:
     """Diagnostic variant of ik_best. A budget-exhausted search is not a geometric proof."""
     target = _matrix(target_flange_matrix)
     previous = None if prev_q is None else joint_vector(kin, prev_q)
@@ -214,8 +308,21 @@ def solve_ik(kin: RobotKin, target_flange_matrix, seeds_deg=None, *, prev_q=None
         rejected = _outside(kin, target, reference, excess)
         return IKResult(None, (Diagnostic(PE_IK_UNREACHABLE, rejected.detail),), 0)
 
+    wrist_gap = _wrist_gap(kin, target)
+    if wrist_gap > POSITION_MM:
+        reference = previous if previous is not None else (kin.model.joint_zeros or (0.,)*kin.dof)
+        detail = _outside(kin, target, reference, wrist_gap).detail
+        detail.update(reason="outside_wrist_envelope", distance_kind="wrist_lower_bound")
+        return IKResult(None, (Diagnostic(PE_IK_UNREACHABLE, detail),), 0)
+
     attempts = []
     if previous is not None:
+        if (_DLS.get() if use_dls is None else use_dls):
+            if not isinstance(optimizer_budget, int) or optimizer_budget < 1:
+                raise ValueError("optimizer_budget 应为正整数")
+            fast = _warm_dls(kin, target, previous, optimizer_budget, jump_deg)
+            if fast is not None:
+                return IKResult(fast, (), 1)
         warm = ik_all(kin, target, [previous], optimizer_budget=optimizer_budget)[0]
         if warm.converged and not _jumps(kin, previous, warm.q_deg, jump_deg):
             return IKResult(warm, (), 1)

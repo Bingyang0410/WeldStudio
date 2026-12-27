@@ -453,6 +453,9 @@ class Properties(QScrollArea):
                     names.setStyleSheet("color:#087461; background:#e6f7f1; padding:7px; font-weight:600")
                     self.column.addWidget(names)
         self.column.addWidget(self.fields["auto_split_setups"])
+        yaw = win.actions_by_key["auto_split_yaw180"]
+        self.fields["auto_split_yaw180"] = button(yaw.text(), yaw.trigger, glyph="flip")
+        self.column.addWidget(self.fields["auto_split_yaw180"])
         self.fields["new_setup"] = button("新建工步", win.actions_by_key["new_setup"].trigger, glyph="new")
         self.fields["delete_setup"] = button("删除当前工步", win.actions_by_key["delete_setup"].trigger)
         self.fields["delete_setup"].setEnabled(bool(win.project.active_setup_id))

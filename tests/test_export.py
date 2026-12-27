@@ -104,6 +104,10 @@ def test_unsafe_gate_and_explicit_draft(blocked):
     for plugin in list_plugins():
         with pytest.raises(WeldError, match="ERR_EXPORT_UNSAFE"):
             export_program(plugin.plugin_id, *blocked)
+        if plugin.plugin_id == "kuka_krl":
+            with pytest.raises(WeldError, match="ERR_EXPORT_UNSAFE"):
+                export_program(plugin.plugin_id, *blocked, allow_unsafe=True)
+            continue
         draft = export_program(plugin.plugin_id, *blocked, allow_unsafe=True)
         assert "!!! UNSAFE DRAFT !!!" in draft.text and "PE_JOINT_LIMIT=51" in draft.text
         assert draft.metadata["unsafe"] and "PE_COLLISION=45" in draft.warnings[0]
@@ -238,7 +242,8 @@ def test_registry_and_broken_entry_points(clear, monkeypatch):
 
     entries = [SimpleNamespace(name="bad", load=fail), SimpleNamespace(name="valid", load=lambda: Custom)]
     monkeypatch.setattr(base.metadata, "entry_points", lambda group: entries)
-    assert len(discover_plugins(trusted={"bad"})) == 1 and len(list_plugins()) == 3
+    assert len(discover_plugins(trusted={"bad"})) == 1
+    assert {p.plugin_id for p in list_plugins()} == {"fanuc_ls", "abb_rapid", "yaskawa_inform", "kuka_krl"}
     assert not discover_plugins(trusted={"valid"})
     assert get_plugin("mock").display_name == "Mock"
     assert export_program("mock", *clear).text == "demo 42"

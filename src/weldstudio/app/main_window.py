@@ -173,6 +173,8 @@ class MainWindow(QMainWindow):
                self.open_process_library, toolbar=False)
         action(work, "auto_split_setups", "自动拆分双面翻身工步", "flip",
                self.auto_split_double_sided_setups, toolbar=False)
+        action(work, "auto_split_yaw180", "自动拆分双侧 180° 水平调头工步", "flip",
+               self.auto_split_yaw180_setups, toolbar=False)
         action(work, "new_setup", "新建自定义工步…", "new", self.create_custom_setup, toolbar=False)
         action(work, "delete_setup", "删除当前工步…", "trash", self.delete_setup, toolbar=False)
         # Keep the submenu owned by the window across project and menu rebuilds.
@@ -213,7 +215,7 @@ class MainWindow(QMainWindow):
                lambda: self.clear_workstation(keep_parts=False), toolbar=False)
         robot.addSeparator()
         for key, title, fn in (
-            ("export_robot", "导出机器人程序 (.ls / .mod / .jbi)…", export_dialog.program_dialog),
+            ("export_robot", "导出机器人程序 (.ls / .mod / .jbi / KRL .src + .dat)…", export_dialog.program_dialog),
             ("export_report", "导出工艺报表 (.md / .json / .csv)…", export_dialog.report_dialog),
         ):
             a = action(file, key, title, "csv", partial(fn, self), toolbar=False)
@@ -808,6 +810,18 @@ class MainWindow(QMainWindow):
         if len(items) > 1:
             self.log(items[1].name+"    "+items[1].flip_note)
         return items
+
+    def auto_split_yaw180_setups(self):
+        analysis = setups.auto_split_yaw180_setups(self.project, self.geometry, self.station.kin, details=True)
+        self.project.setups = analysis.setups
+        self.project.active_setup_id = None
+        setups.activate_setup(self.project, "YAW1")
+        self._setup_changed(analysis.summary)
+        self.log(analysis.setups[1].flip_note)
+        if analysis.uncovered:
+            self.log("两侧未覆盖    /    "+"\n".join(
+                f"{w.name}    {analysis.uncovered[w.id]}" for w in self.project.welds if w.id in analysis.uncovered))
+        return analysis.setups
 
     def activate_setup(self, setup_id):
         item = setups.activate_setup(self.project, setup_id)

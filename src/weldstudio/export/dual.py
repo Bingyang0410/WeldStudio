@@ -18,7 +18,7 @@ DUAL_WARNING = ("双机离线仿真审查专用，未经实体双机控制器验
                 "请核验双机急停联锁、导轨硬限位、光幕、I/O 映射及送丝机和管线包干涉。")
 TIMING_WARNING = ("净距为采样时刻包围盒分离下界，未验证连续扫掠。节拍含规划等待，"
                   "未计实体加减速、起收弧和信号延迟，须复核控制器时序与信号复位。")
-SUFFIXES = {"fanuc_ls": "_ARM", "abb_rapid": "_ROB", "yaskawa_inform": "_R"}
+SUFFIXES = {"fanuc_ls": "_ARM", "abb_rapid": "_ROB", "yaskawa_inform": "_R", "kuka_krl": "_R"}
 
 
 @dataclass(frozen=True)
@@ -55,7 +55,7 @@ class DualTrajectoryIR:
 class DualExportResult:
     plugin_id: str
     display_name: str
-    files: tuple[ExportResult, ExportResult]
+    files: tuple[ExportResult, ...]
     arm_results: dict[str, ExportResult]
     sync_barriers: tuple[SyncBarrier, ...]
     warnings: tuple[str, ...]
@@ -194,7 +194,7 @@ def require_dual_exportable(project, dual_solved, *, allow_unsafe=False):
 def export_dual_program(plugin_id, project, dual_solved, **options) -> DualExportResult:
     plugin = get_plugin(plugin_id)
     if plugin_id not in SUFFIXES or not plugin.is_complete:
-        raise WeldError("ERR_EXPORT_PLUGIN", "仅支持已实现成对握手的三品牌插件")
+        raise WeldError("ERR_EXPORT_PLUGIN", "仅支持已实现成对握手的后处理器")
     keys = ("program_name", "uframe_num", "utool_num", "user_frame_matrix", "joint_speed_pct", "allow_unsafe")
     ir = build_dual_ir(project, dual_solved, plugin_id=plugin_id,
                        **{k: options.pop(k) for k in keys if k in options})
@@ -205,14 +205,17 @@ def export_dual_program(plugin_id, project, dual_solved, **options) -> DualExpor
         filename = f"{stem}{SUFFIXES[plugin_id]}{slot}{plugin.file_extension}"
         name = f"{stem}_ROB{slot}" if plugin_id == "abb_rapid" else f"{stem[:6]}_{slot}"
         arm = ir.arm_irs[rid]
-        if not arm.setup_info:
+        if not arm.setup_info and plugin_id != "kuka_krl":
             arm = replace(arm, program_name=name)
         events = ir.arm_sync_events[rid]
         paired = _PairedArmIR(**vars(arm), arm_slot=slot, sync_by_point={e.point_index: e for e in events})
         result = _render(plugin, paired, project, **options)
-        results[rid] = replace(result, filename=filename,
-                               metadata=dict(result.metadata, arm_slot=slot, robot_id=rid, sync_events=events))
-    files = tuple(results.values())
+        # Multi-file processors bind the module name to both physical filenames.
+        tags = dict(arm_slot=slot, robot_id=rid, sync_events=events)
+        companions = tuple(replace(c, metadata=dict(c.metadata, **tags)) for c in result.companions)
+        results[rid] = replace(result, filename=result.filename if companions else filename,
+                               companions=companions, metadata=dict(result.metadata, **tags))
+    files = tuple(f for arm in results.values() for f in arm.files)
     warnings = tuple(dict.fromkeys(w for f in files for w in f.warnings))
     metadata = dict(point_count=sum(len(a.points) for a in ir.arm_irs.values()), source_status=ir.source_status,
                     sync_count=len(ir.sync_barriers), duration_s=ir.duration_s, unsafe=False,

@@ -243,7 +243,8 @@ class TimelinePanel(QWidget):
         state = "演示 · 未做碰撞检测" if self.preview else frame.status
         carrier = getattr(self.timeline.solved, "carrier", None)
         if carrier and carrier.pos.kind == "linear_track":
-            state += f"    ·    龙门 {frame.positioner_joints[carrier.pos.id][0]:+.2f} mm"
+            label = "地轨" if carrier.pos.id in ("zhongke_floor_rail", "boom_rail_track") else "龙门"
+            state += f"    ·    E1 {label} {frame.positioner_joints[carrier.pos.id][0]:+.2f} mm"
         if not self.preview:
             for key in {key for seg in solved.program.segments for key in seg.positioner_targets}:
                 values = frame.positioner_joints[key]

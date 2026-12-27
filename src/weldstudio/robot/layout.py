@@ -567,6 +567,44 @@ def compute_gantry_stationing(project, welds, kin, *, offset_mm=0.):
     return targets
 
 
+TRACKING_STEP_MM = 5.
+TRACKING_SPEED_MM_S = 500.
+
+
+def carrier_tracking(project, kin, poses):
+    """Return the absolute slide samples or None for a comfortable fixed station.
+
+    Keep at most 5% of the longitudinal motion on the arm to avoid repeatedly
+    solving an identical local pose. For very long seams bound the residual
+    excursion to 5% of reach. Clipping is non-expansive, including at corners.
+    """
+    track = _track(project, kin)
+    if track is None:
+        return None
+    direction, shoulder, _ = rail_geometry(project, kin)
+    axis = track.axes[0]
+    lo, hi = axis.operating_limit
+    if not lo <= axis.home <= hi:
+        raise WeldError("ERR_PROGRAM", "地轨 Home 不在有效行程内")
+    delta = np.array([m[:3, 3] for _, m in poses])-shoulder
+    x = delta @ direction
+    span = float(np.ptp(x))
+    center = .5*(x.max()+x.min())
+    fixed = np.clip(axis.home+center, lo, hi)-axis.home
+    # The reach sphere ends at the flange. A long torch can place the TCP
+    # outside that sphere even with comfortable joint margins.
+    offset = np.linalg.inv(np.reshape(project.cell.tcp_matrix, (4, 4)))[:3, 3]
+    flange = delta + np.array([m[:3, :3] @ offset for _, m in poses])
+    far = np.linalg.norm(flange-fixed*direction, axis=1).max()
+    if span <= min(800., .65*kin.reach_mm) and (span < 1e-6 or far <= .9*kin.reach_mm):
+        return None
+    gain = 1.-min(.05, .1*kin.reach_mm/span)
+    values = np.clip(axis.home+center+gain*(x-center), lo, hi)
+    if np.ptp(values) <= 1e-8:
+        return None
+    return values.tolist()
+
+
 def assess_gantry_reach(project, geometries, kin):
     direction, shoulder, limits = rail_geometry(project, kin)
     surface = bearing_surface(project)

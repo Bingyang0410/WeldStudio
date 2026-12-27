@@ -17,6 +17,7 @@ from weldstudio.export.report import export_report
 
 class ProgramOptions(QDialog):
     MODES = {
+        "kuka_krl": (("PTP 关节 / LIN 笛卡尔 XYZABC", "mixed"),),
         "fanuc_ls": (("笛卡尔 XYZWPR", "cartesian"), ("关节 JOINT", "joint")),
         "abb_rapid": (("笛卡尔 ROBTARGET", "cartesian"), ("关节 JOINTTARGET", "joint")),
         "yaskawa_inform": (("笛卡尔 RECTAN", "cartesian"), ("脉冲 PULSE", "pulse")),
@@ -80,13 +81,17 @@ class ProgramOptions(QDialog):
         self.mode.setEnabled(bool(modes))
         self.uframe.setEnabled(key != "yaskawa_inform")
         for widget in (self.uframe, self.utool):
+            self.layout().setRowVisible(widget, key != "kuka_krl")
             widget.setMinimum(1 if key == "abb_rapid" else 0)
         self.update_note()
 
     def update_note(self):
         key, mode = self.plugins.currentData(), self.mode.currentData()
         self.layout().setRowVisible(self.ratio, mode == "pulse")
-        if mode == "pulse":
+        if key == "kuka_krl":
+            note = ("每臂同时保存同名 .src 主程序与 .dat 数据文件。程序名会规范化为英文标识符。"
+                    "请核对 $BASE、$TOOL 及外轴单位，焊接注释仅供离线仿真。")
+        elif mode == "pulse":
             note = "六轴共用脉冲比。请按实机核对减速比、零点与 ST1。逐轴标定请使用离线 API。"
         elif key == "yaskawa_inform":
             note = "请核对 BASE 与世界系、RCONF 构型、ST1 外轴和 ASF / AEF / WEV 工艺文件。"
@@ -96,7 +101,8 @@ class ProgramOptions(QDialog):
         else:
             note = "默认用户系与世界系重合。请核对工装、坐标、构型和焊接计划表。"
         if self.dual:
-            protocol = {"fanuc_ls": "DO 脉冲与 WAIT DI，须核对脉宽与接收时序。",
+            protocol = {"kuka_krl": "PULSE 与 WAIT FOR，须复核脉宽、时序与 I/O 映射。",
+                        "fanuc_ls": "DO 脉冲与 WAIT DI，须核对脉宽与接收时序。",
                         "abb_rapid": "T_ROB1 和 T_ROB2 在 WaitSyncTask 屏障会合。",
                         "yaskawa_inform": "DOUT 与 WAIT IN，须配置复位或脉冲。"}[key]
             suffix = SUFFIXES[key]
@@ -184,33 +190,69 @@ def _stage(path, content):
 
 
 def _commit_pair(paths, files):
-    """Stage both before publishing either. QSaveFile is atomic per file only."""
+    """Stage the whole set, then publish atomically per file with compensating rollback."""
+    if len(set(paths)) != len(paths) or len(paths) != len(files):
+        raise WeldError("ERR_EXPORT_OPTION", "成套文件数量或路径不一致")
+    originals, staged, committed = {}, [], []
     for path in paths:
         if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise OSError(f"双臂目标不是普通文件，未写入 {path}")
-    first = paths[0]
-    original = first.read_bytes() if first.exists() else None
-    staged = []
+            raise OSError(f"导出目标不是普通文件，未写入 {path}")
+        originals[path] = path.read_bytes() if path.exists() else None
     try:
         for path, result in zip(paths, files, strict=True):
             staged.append(_stage(path, result.content))
-        if not staged[0].commit():
-            raise OSError(staged[0].errorString())
-        if not staged[1].commit():
-            # A failed second rename must not leave an apparently valid mixed pair.
-            if first.read_bytes() != files[0].content:
-                raise OSError(f"成对提交失败，目标已被其他进程修改，请隔离检查 {first}")
-            if original is None:
-                first.unlink()  # only this invocation's newly created file
-            else:
-                backup = _stage(first, original)
-                if not backup.commit():
-                    raise OSError(f"恢复第一份程序失败，请隔离检查 {first}")
-            raise OSError("第二份程序提交失败，已回滚第一份。"+staged[1].errorString())
+        for path, result, dest in zip(paths, files, staged, strict=True):
+            if path.is_symlink() or (path.read_bytes() if path.exists() else None) != originals[path]:
+                raise OSError(f"导出目标已被其他进程修改 {path}")
+            if not dest.commit():
+                raise OSError(f"{path} 提交失败 {dest.errorString()}")
+            committed.append((path, result.content))
+    except Exception as exc:
+        failed = []
+        for path, content in reversed(committed):
+            try:
+                if path.is_symlink() or path.read_bytes() != content:
+                    raise OSError("文件已被其他进程修改")
+                if originals[path] is None:
+                    path.unlink()
+                else:
+                    backup = _stage(path, originals[path])
+                    if not backup.commit():
+                        raise OSError(backup.errorString())
+            except Exception as restore_error:
+                failed.append(f"{path} ({restore_error})")
+        if failed:
+            raise OSError("回滚不完整，请隔离检查 " + "、".join(failed)) from exc
+        raise OSError(f"成套导出失败，已回滚。{exc}") from exc
     finally:
         for dest in staged:
             if dest.isOpen():
                 dest.cancelWriting()
+
+
+def _save_krl(window, path, result, confirm, render):
+    if path.suffix and path.suffix.lower() != ".src":
+        raise WeldError("ERR_EXPORT_OPTION", "KRL 主程序必须使用 .src 扩展名")
+    paths = tuple(path.with_name(f.filename) for f in result.files)
+    if confirm and any(p.exists() for p in paths):
+        names = "\n".join(map(str, paths))
+        if QMessageBox.question(window, "替换 KRL 文件", f"是否替换以下整套程序？\n{names}",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        # Modal dialogs process events. Reject a changed scan before publication.
+        if render() != result:
+            raise WeldError("ERR_EXPORT_UNSAFE", "确认覆盖期间工程或轨迹已变化，请重新导出")
+    _commit_pair(paths, result.files)
+    result = replace(result, metadata=dict(result.metadata, paths=tuple(map(str, paths))))
+    summary = f"已导出 {result.display_name}    ·    {result.metadata['point_count']} 点    ·    {len(paths)} 份文件"
+    if window.station.is_dual:
+        summary += f"    ·    同步屏障 {len(result.sync_barriers)} 个    ·    PULSE / WAIT FOR"
+    window.log(summary+"\n"+"\n".join(f"          {p}" for p in paths))
+    for warning in result.warnings:
+        window.log(warning)
+    window.tabs.setCurrentIndex(0)
+    window.statusBar().showMessage(summary)
+    return result
 
 
 def _save_pair(window, path, result):
@@ -232,12 +274,18 @@ def _save_pair(window, path, result):
     return result
 
 
-def write_program(window, path, plugin_id, **options):
+def write_program(window, path, plugin_id, *, confirm_krl=False, **options):
     solved = _ready(window)
     if options.get("allow_unsafe", False) is not False:
         raise WeldError("ERR_EXPORT_UNSAFE", "桌面端仅允许导出已通过扫描的正式结果")
     path = _setup_path(window, path)
     options.setdefault("program_name", path.stem)
+    if plugin_id == "kuka_krl":
+        def render():
+            if window.station.is_dual:
+                return export_dual_program(plugin_id, window.display_project(), _ready(window), **options)
+            return export_program(plugin_id, window.project, _ready(window), **options)
+        return _save_krl(window, path, render(), confirm_krl, render)
     if window.station.is_dual:
         result = export_dual_program(plugin_id, window.display_project(), solved, **options)
         return _save_pair(window, path, result)
@@ -268,6 +316,9 @@ def program_dialog(window):
                                        f"{plugin.display_name} (*{ext})")[0]
     if path:
         actual = _setup_path(window, path)
+        if plugin.plugin_id == "kuka_krl":
+            return window.export_robot_program(path, plugin.plugin_id, confirm_krl=True,
+                                               pose_mode=dialog.mode.currentData())
         if window.project.active_setup_id and not actual.suffix:
             actual = actual.with_suffix(ext)
         if not window.station.is_dual and actual != Path(path) and actual.exists():

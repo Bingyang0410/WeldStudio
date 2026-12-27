@@ -226,8 +226,13 @@ class Obstacle:
         if isinstance(tool, Obstacle) and 256 < len(faces) <= 1024:
             neighborhood = surface.neighborhood(vertices, faces, self._nearby, tool)
         best = ranks = None
-        for start in range(0, len(faces), 1024):
-            tri = vertices[faces[start:start+1024]]
+        # A wide plate face can span an entire dense robot link. Subdivide
+        # overloaded batches in the original face order, without dropping
+        # candidates or changing witness priority across R-tree blocks.
+        pending = [(i, min(i+1024, len(faces))) for i in reversed(range(0, len(faces), 1024))]
+        while pending:
+            start, stop = pending.pop()
+            tri = vertices[faces[start:stop]]
             lower, upper = _bounds(tri)
             if neighborhood is not None:
                 i, j = neighborhood
@@ -241,7 +246,14 @@ class Obstacle:
                     tri, lower, upper = tri[mask], lower[mask], upper[mask]
                 pairs = surface.pairs(lower, upper)
                 if pairs is None or len(pairs[0]) > 65536:
-                    return NotImplemented
+                    if stop-start > 1:
+                        mid = (start+stop)//2
+                        pending.extend(((mid, stop), (start, mid)))
+                        continue
+                    # Allow one wide triangle through the existing plane tests.
+                    # Keep the original allocation bound on full 17-axis SAT.
+                    if pairs is None or len(pairs[0]) > 131072:
+                        return NotImplemented
                 i, j = pairs
             if not len(i):
                 continue
@@ -255,6 +267,8 @@ class Obstacle:
                 i, j = i[keep], j[keep]
                 if not len(i):
                     continue
+            if len(i) > 65536:
+                return NotImplemented
             hits = np.flatnonzero(triangle_hits(tri[i], surface.tri[j]))
             if not len(hits):
                 continue

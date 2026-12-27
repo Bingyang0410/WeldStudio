@@ -1,5 +1,5 @@
 """Postprocessor registry. Discovery is explicit because entry points execute Python."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import metadata
 import re
 from typing import Protocol
@@ -19,6 +19,12 @@ class ExportResult:
     is_complete: bool
     warnings: tuple[str, ...]
     metadata: dict
+    companions: tuple["ExportResult", ...] = field(default=(), kw_only=True)
+
+    @property
+    def files(self):
+        """All physical files for this program, primary first."""
+        return (self, *self.companions)
 
 
 class PostProcessor(Protocol):
@@ -78,13 +84,23 @@ def export_program(plugin_id, project, solved, **options) -> ExportResult:
     plugin = get_plugin(plugin_id)
     ir_keys = ("program_name", "uframe_num", "utool_num", "allow_unsafe", "user_frame_matrix",
                "joint_speed_pct")
-    ir = build_ir(project, solved, **{k: options.pop(k) for k in ir_keys if k in options})
+    strict = not getattr(plugin, "supports_draft", True)
+    if strict and options.get("allow_unsafe", False) is not False:
+        raise WeldError("ERR_EXPORT_UNSAFE", "该后处理器不允许导出未验证的草稿")
+    try:
+        ir = build_ir(project, solved, _strict_fk=strict,
+                      **{k: options.pop(k) for k in ir_keys if k in options})
+    except (AttributeError, KeyError, ValueError, TypeError, IndexError, ArithmeticError) as exc:
+        if not strict or isinstance(exc, WeldError) and exc.code in ("ERR_EXPORT_OPTION", "ERR_EXPORT_UNSAFE"):
+            raise
+        raise WeldError("ERR_EXPORT_UNSAFE", f"无法确认轨迹安全，{exc}") from exc
     return _render(plugin, ir, project, **options)
 
 
 def _render(plugin, ir, project, **options):
     result = plugin.process(ir, project, **options)
     if (not isinstance(result, ExportResult) or result.plugin_id != plugin.plugin_id
-            or result.is_complete != plugin.is_complete or result.text.encode(result.encoding) != result.content):
+            or any(f.plugin_id != plugin.plugin_id or f.is_complete != plugin.is_complete
+                   or f.text.encode(f.encoding) != f.content for f in result.files)):
         raise WeldError("ERR_EXPORT_PLUGIN", "后处理器返回值与注册声明或编码不一致")
     return result

@@ -9,7 +9,7 @@ def blend(a, b, fraction):
         return tuple(a)
     if fraction == 1.:
         return tuple(b)
-    return tuple((np.array(a)*(1-fraction)+np.array(b)*fraction).tolist())
+    return tuple(float(x)*(1-fraction)+float(y)*fraction for x, y in zip(a, b, strict=True))
 
 
 def motion(q0, q1, axes0, axes1, max_step, speed, *, linear_axes=()):

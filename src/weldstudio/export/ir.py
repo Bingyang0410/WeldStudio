@@ -202,16 +202,18 @@ def require_current_source(project, solved):
 
 
 def build_ir(project, solved, *, program_name=None, uframe_num=1, utool_num=1,
-             allow_unsafe=False, user_frame_matrix=IDENTITY, joint_speed_pct=20) -> TrajectoryIR:
+             allow_unsafe=False, user_frame_matrix=IDENTITY, joint_speed_pct=20, _strict_fk=False) -> TrajectoryIR:
     warnings = require_exportable(solved, allow_unsafe=allow_unsafe)
     robot = require_current_source(project, solved)
+    if _strict_fk and any(p.id == solved.program.id and p != solved.program for p in project.programs):
+        _unsafe("程序已修改，请重新规划")
     return _build_ir(project, solved, robot, program_name=program_name, uframe_num=uframe_num,
                      utool_num=utool_num, user_frame_matrix=user_frame_matrix, joint_speed_pct=joint_speed_pct,
-                     allow_unsafe=allow_unsafe, warnings=warnings)
+                     allow_unsafe=allow_unsafe, warnings=warnings, strict_fk=_strict_fk)
 
 
 def _build_ir(project, solved, robot, *, program_name=None, uframe_num=1, utool_num=1,
-              user_frame_matrix=IDENTITY, joint_speed_pct=20, allow_unsafe=False, warnings=(), dual=False):
+              user_frame_matrix=IDENTITY, joint_speed_pct=20, allow_unsafe=False, warnings=(), dual=False, strict_fk=False):
     """Shared point conversion after the appropriate single or joint source check."""
     phases = DUAL_PHASES if dual else PHASES
     for key, n, lo, hi in (("UFRAME", uframe_num, 0, 99), ("UTOOL", utool_num, 0, 99),
@@ -265,8 +267,9 @@ def _build_ir(project, solved, robot, *, program_name=None, uframe_num=1, utool_
         actual = world_tcp(solved.kin, q, solved.base_at(axes), tcp)
         if (not np.allclose(world, recorded, atol=1e-6, rtol=0)
                 or not np.allclose(world, actual, atol=1e-6, rtol=0)
-                or dual and (not np.allclose(actual, recorded, atol=1e-6, rtol=0)
-                             or any(np.linalg.norm(actual[:3, 3]-m[:3, 3]) > 1e-6 for m in (world, recorded)))):
+                or (dual or strict_fk) and (
+                    not np.allclose(actual, recorded, atol=1e-6, rtol=0)
+                    or any(np.linalg.norm(actual[:3, 3]-m[:3, 3]) > 1e-6 for m in (world, recorded)))):
             _unsafe(f"TCP 与检测记录或 FK 不一致 P[{i}]")
         local = user_world @ world
         xyz, wpr = matrix_to_xyz_wpr(local)

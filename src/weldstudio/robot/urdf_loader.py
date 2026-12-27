@@ -1,5 +1,6 @@
 """Restricted in-memory serial URDF importer. All public lengths/angles are mm/deg."""
 from collections.abc import Mapping
+from functools import cached_property
 from dataclasses import dataclass
 from io import BytesIO
 from math import degrees, inf, isfinite, radians
@@ -44,6 +45,30 @@ class RobotKin:
     # HECZ places the mounting face on the wrist, with a coordinate-only flange.
     flange_mount_link: str = "tool_flange"
     warnings: tuple[str, ...] = ()
+
+    @cached_property
+    def wrist_envelope(self):
+        """Bound the last movable origin by the chain lengths, excluding fixed tool links."""
+        tail = np.eye(4)
+        n = len(self.joints)
+        while n and self.joints[n-1].kind == "fixed":
+            n -= 1
+            tail = self.joints[n].origin @ tail
+        if not n or not np.any(tail[:3, 3]):
+            return None
+        # Transforms up through the first moving joint origin are constant.
+        origin = np.eye(4)
+        radius = 0.
+        moving = False
+        for j in self.joints[:n]:
+            if moving:
+                radius += np.linalg.norm(j.origin[:3, 3])
+            else:
+                origin = origin @ j.origin
+            moving |= j.kind != "fixed"
+            if j.kind == "prismatic":
+                radius += max(abs(j.lower), abs(j.upper))
+        return origin[:3, 3], float(radius), np.linalg.inv(tail)[:3, 3]
 
     @property
     def dof(self):

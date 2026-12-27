@@ -313,7 +313,8 @@ def test_desktop_export(qtbot, tmp_path, pair):
     unsafe(win.export_process_report, tmp_path/"allow.md", allow_unsafe=True)
     assert not list(tmp_path.iterdir())
     dialog = export_dialog.ProgramOptions(win)
-    assert dialog.plugins.count() == 3 and "成对" in dialog.windowTitle()
+    assert dialog.plugins.count() == 4 and "成对" in dialog.windowTitle()
+    assert dialog.plugins.findData("kuka_krl") >= 0
     for plugin, (suffix, ext) in BRANDS.items():
         dialog.plugins.setCurrentIndex(dialog.plugins.findData(plugin))
         assert suffix+"1" in dialog.note.text() and "同步握手" in dialog.note.text()
