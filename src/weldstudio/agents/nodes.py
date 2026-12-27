@@ -78,6 +78,9 @@ class WorkflowOptions:
     joint_limits: dict | None = None
     positioner_joints: dict | None = None
     profile: str = "core_8"  # Preserve the original headless API. The primary desktop action uses full_12.
+    title: str = ""
+    execution_mode: str = "auto"
+    review_process: bool = False
 
 
 def workstation(project, options):
@@ -136,12 +139,18 @@ def _contact(p, g):
                 fits_table=bool(bounds) and fits)
 
 
+def load_cad(part, geometry):
+    """Resolve supplied geometry, or read this part's embedded CAD bytes in the worker."""
+    if part.id not in geometry:
+        geometry[part.id] = read_geometry(part)
+    return geometry[part.id]
+
+
 def analyze(t):
     p, g = t.project, t.geometry
     for part in p.parts:
-        if part.id not in g:
-            g[part.id] = t.call(read_geometry, part, params={"part": part.name},
-                                describe=lambda geo: {"triangles": len(geo.mesh.faces)})
+        t.call(load_cad, part, g, params={"part": part.name, "source": "已载入" if part.id in g else "read_geometry"},
+               describe=lambda geo: {"triangles": len(geo.mesh.faces)})
     if not p.parts:
         if not p.welds:
             raise ValueError("工程没有工件或焊缝")
@@ -193,6 +202,11 @@ def identify(t):
         raise ValueError("未检测到焊缝或焊缝编号重复")
     labels = t.call(classify_project_welds, p, g, describe=len)
     counts = Counter(v.position_code for v in labels.values())
+    t.metrics["candidates"] = [
+        dict(weld_id=w.id, name=w.name, position=labels[w.id].position_code,
+             end_wrap=bool(labels[w.id].end_wrap), length_mm=w.length, enabled=w.enabled,
+             groove_angle_deg=w.points[len(w.points)//2].groove_angle_deg if w.points else None)
+        for w in p.welds]
     t.metrics.update(weld_count=len(p.welds), detected=detect, enabled=sum(w.enabled for w in p.welds),
                      positions={code: counts[code] for code in ("PB/2F", "PF/3F", "PC/2G", "PD/4F")},
                      end_wrap_count=sum(int(v.end_wrap) for v in labels.values()),
@@ -272,6 +286,8 @@ def sequence(t):
         if not t.call(require_setup_scope, p, describe=lambda x: x.id if x else None):
             raise ValueError("请先激活装夹工步")
         t.note("保留已有工步和启用范围，其他装夹须另行复验。")
+    elif t.options.execution_mode == "gates":
+        t.note("保留人工确认的当前装夹与逐缝方向，不自动拆分或替换已批准的范围。")
     elif mode == "keep" or _saved_axes(p):
         t.note("按指定范围或已保存的分缝转角保留当前装夹。")
     else:
@@ -421,7 +437,11 @@ def _single(t, welds):
         t.note(heal.summary_zh)
         if heal.healed and fully_clear(heal.solved) and heal.candidate_project:
             candidate = heal.candidate_project
-            if (candidate.fixtures != p.fixtures or candidate.positioners != p.positioners
+            if (t.options.execution_mode == "gates" and
+                    [(w.id, w.enabled, w.points, w.settings) for w in candidate.welds] !=
+                    [(w.id, w.enabled, w.points, w.settings) for w in p.welds]):
+                t.warn("自愈方案改变已确认的路径或绑定，未自动采纳")
+            elif (candidate.fixtures != p.fixtures or candidate.positioners != p.positioners
                     or candidate.parts != p.parts or candidate.robots != p.robots):
                 t.warn("自愈建议改变实体安装或夹具，未自动采纳，须重新确认工作站")
             else:
@@ -501,9 +521,13 @@ def solve(t):
     t.note("碰撞次数按各臂逐站接触对及联合互碰计数，滑鞍间距违规单列。转场和 Home 同样参与否决。")
     t.step.summary = f"{s.status}，{stations} 站，节拍 {s.duration_s:.3f} s"
     t.context.diagnostic_trajectory = s
-    if not clear or {k for k, row in by_weld.items() if row["weld_stations"]} != {w.id for w in enabled}:
-        raise WeldError("ERR_EXPORT_UNSAFE", f"整机未通过完整复验，禁止导出。{s.status} {codes}")
+    t.call(require_verified_scope, clear, s.status, codes, by_weld, enabled)
     t.context.solved = s
+
+
+def require_verified_scope(clear, status, codes, by_weld, enabled):
+    if not clear or {k for k, row in by_weld.items() if row["weld_stations"]} != {w.id for w in enabled}:
+        raise WeldError("ERR_EXPORT_UNSAFE", f"整机未通过完整复验，禁止导出。{status} {codes}")
 
 
 def publish(t):
@@ -649,6 +673,14 @@ def lineage(project, run):
         for attr in ("process_name", "current_a", "voltage_v", "travel_speed_mm_s",
                      "heat_input_kj_mm", "pass_count", "thickness_source"):
             setattr(row, attr, match.get(attr))
+        for review in run.reviews:
+            if review["gate"] == "weld_review":
+                row.reviews.append(dict(gate=review["gate"], at=review["at"],
+                                        enabled=key in review["enabled_weld_ids"],
+                                        flipped=key in review["flipped_weld_ids"]))
+            elif key in review["approved_ids"]:
+                row.reviews.append(dict(gate=review["gate"], at=review["at"],
+                                        change=review["changes"].get(key)))
         reasons = row.verdict_reasons
         if run.profile == "full_12":
             row.simulation = data = _simulation(run, key)

@@ -12,6 +12,7 @@ PALE, TRACK, RULE = "#f1f6fc", "#e6eef7", "#dce6f1"
 GREEN, AMBER, RED = "#007859", "#965306", "#b7334a"
 VERDICTS = {"放行": (GREEN, "#e1f6ed"), "复检": (AMBER, "#fff1d5"), "异常": (RED, "#ffe5e8")}
 STATUS = {
+    "awaiting_review": ("待确认", AMBER),
     "pending": ("待执行", SOFT), "running": ("执行中", BLUE), "completed": ("已完成", GREEN),
     "skipped": ("跳过", SOFT), "warning": ("告警", AMBER), "failed": ("异常", RED),
     "blocked": ("阻断", RED), "cancelled": ("已取消", SOFT),
@@ -515,6 +516,12 @@ class ChartCanvas(QWidget):
                     span = number(a["minimum"])+" 至 "+number(a["maximum"])
                 axes.append(f"{key}  E{i}   {span} {a['unit']}")
         self.pair("外轴", "\n".join(axes) or "无记录")
+        for record in r.reviews:
+            if record["gate"] == "weld_review":
+                state = "保留 · 方向翻转" if record["flipped"] else "保留" if record["enabled"] else "已剔除"
+                self.pair("人工确认", state, BLUE)
+            else:
+                self.pair("工艺复核", "已调整" if record["change"] else "原值通过", BLUE)
         self.pair("工艺 / 道次", f"{r.process_name or '—'}    ·    {r.pass_count or '—'} 道")
         self.pair("板厚来源", r.thickness_source or "未匹配")
         self.pair("电流 / 电压", f"{number(r.current_a)} A     {number(r.voltage_v)} V")

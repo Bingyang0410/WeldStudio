@@ -7,28 +7,31 @@ import json
 from PySide6.QtCore import Qt, QRect, Signal, Slot, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QAbstractButton, QButtonGroup, QDialog,
     QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
     QSizePolicy, QTextBrowser, QVBoxLayout, QWidget, QProgressBar,
 )
 
 from weldstudio.agents import (
-    AgentStepResult, FULL_SPECS, SPECS, StepStatus, WorkflowOptions, WorkflowPlan, WorkflowRun, list_runs, load_run, plan_workflow,
+    AgentStepResult, FULL_SPECS, SPECS, StepStatus, SubStep, WorkflowOptions, WorkflowPlan, WorkflowRun,
+    list_runs, load_run, plan_workflow,
 )
 from weldstudio.trajectory.dual_plan import DualSolvedTrajectory
 from weldstudio.trajectory.program import home_axes
 from .agent_charts import AgentCharts, BLUE, INK, RED, SHORT, FULL_SHORT, SOFT, STATUS, TIME, elapsed, font
+from weldstudio.agents.store import run_title
+from .agent_preview import Preview
+from .agent_review import ReviewPanel
+from .agent_run_dialog import BRANDS, RunDialog
 from .agent_worker import AgentWorker
 from .style import icon
 
 
 ROLES = {"decision": "决策", "control": "控制", "atomic": "原子"}
-BRANDS = {"fanuc_ls": "FANUC LS", "abb_rapid": "ABB RAPID", "yaskawa_inform": "Yaskawa INFORM",
-          "kuka_krl": "KUKA KRL"}
 KINDS = {"dual_gantry_inverted": "双臂倒挂龙门", "dual_floor_opposed": "双臂对置", "fixed": "单臂固定台",
          "positioner": "单臂变位机", "zhongke_v1_large": "中科 1.0 大型地轨", "zhongke_v1": "中科 1.0",
          "linear_track": "单臂地轨", "gantry_inverted": "单臂倒挂龙门"}
-RUNS = {"running": "执行中", "completed": "已完成", "cancelled": "已取消", "failed": "异常 · 阻断"}
+RUNS = {"awaiting_review": "待人工确认", "running": "执行中", "completed": "已完成", "cancelled": "已取消", "failed": "异常 · 阻断"}
 MODE_STYLE = """
 QWidget#switches {background:#e7eef6; border-radius:6px;}
 QPushButton {border:none; background:transparent; padding:6px 15px; color:#4d647e; font-weight:600;}
@@ -203,7 +206,7 @@ def html(value):
     return escape(str(value)).replace("\n", "<br>")
 
 
-def inspector(step, spec):
+def inspector(step, spec, reviews=()):
     chunks = []
 
     def heading(text):
@@ -214,6 +217,20 @@ def inspector(step, spec):
 
     if spec.description.startswith("离线"):
         heading(spec.description)
+    if step.substeps:
+        heading("子步骤追踪")
+        for sub in step.substeps:
+            mark, color = {"completed": ("✓", "#007859"), "running": ("⟳", BLUE)}.get(sub.status, ("✗", RED))
+            duration = "执行中" if sub.status == "running" else f"{sub.duration_ms:.2f} ms"
+            chunks.append(f'<p style="margin:4px 0;color:{color}" title="{html(sub.detail)}">'
+                          f'<b>{mark}  {html(sub.title)}</b>　{duration}<br>'
+                          f'<span style="color:{SOFT};font-size:12px">{html(sub.tool_name)}</span></p>')
+    if step.status == "awaiting_review":
+        line("⟳  待人工确认", "#975700")
+    if reviews:
+        heading("人工审批记录")
+        for record in reviews:
+            line(record["summary"])
     heading("决策依据与过程")
     for s in step.reasoning_trace or [step.summary or spec.description]:
         if not spec.description.startswith("离线") or s != spec.description:
@@ -344,54 +361,8 @@ class Inspector(QWidget):
         with QSignalBlocker(self.steps):
             self.steps.setCurrentRow(index)
         self.heading.setText(step.code+"    /    "+step.name.removesuffix("智能体"))
-        self.detail.setHtml(inspector(step, self.specs[index]))
-
-
-class RunDialog(QDialog):
-    def __init__(self, window, profile="full_12"):
-        super().__init__(window)
-        self.setWindowTitle("新建工单运行")
-        self.setMinimumWidth(430)
-        form = QFormLayout(self)
-        form.setContentsMargins(24, 20, 24, 20)
-        form.setSpacing(14)
-        plan = plan_workflow(window.project)
-        form.addRow("工作站", QLabel(KINDS[plan.workstation_kind]))
-        self.profile = QComboBox()
-        self.profile.addItem("完整 12 节点 · 含离线仿真与经验估算", "full_12")
-        self.profile.addItem("核心 8 节点 + 总控", "core_8")
-        self.profile.setCurrentIndex(self.profile.findData(profile))
-        form.addRow("工作流", self.profile)
-        self.brand = QComboBox()
-        for key, value in BRANDS.items():
-            self.brand.addItem(value, key)
-        self.brand.setCurrentIndex(self.brand.findData(plan.target_brand))
-        form.addRow("目标品牌", self.brand)
-        self.lay = QCheckBox("自动放平并复核贴台")
-        self.heal = QCheckBox("异常时尝试自愈并重新全检")
-        self.detect = QCheckBox("重新识别焊缝")
-        self.lay.setEnabled(not window.project.setups and not any(not a.carries_robot for a in window.project.positioners))
-        self.heal.setEnabled(not window.station.is_dual)
-        self.detect.setEnabled(not window.project.setups)
-        for b in (self.lay, self.heal, self.detect):
-            form.addRow(b)
-        note = QLabel("仅运行启用范围。完成后工步、工艺及规划结果将同步至工程台。非 CLEAR 禁止导出。")
-        note.setWordWrap(True)
-        note.setObjectName("hint")
-        form.addRow(note)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("开始运行")
-        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
-
-    def options(self):
-        return WorkflowOptions(profile=self.profile.currentData(), target_brand=self.brand.currentData(),
-                               auto_lay_flat=self.lay.isChecked(),
-                               auto_heal=self.heal.isChecked(), redetect=self.detect.isChecked(),
-                               dual_strategy=self.parent().station.dual_strategy)
+        reviews = self.run.reviews if self.run and index == len(self.specs)-1 else ()
+        self.detail.setHtml(inspector(step, self.specs[index], reviews))
 
 
 class AgentWorkspace(QWidget):
@@ -430,6 +401,20 @@ class AgentWorkspace(QWidget):
         self.charts = AgentCharts()
         self.charts.canvas.weld_selected.connect(self.highlight)
         grid.addWidget(self.charts, 2, 2)
+        self.preview = None
+        self.review = ReviewPanel()
+        self.review.hide()
+        self.review.selected.connect(self.select_preview)
+        self.review.changed.connect(self.preview_selection)
+        self.review.approved.connect(self.submit_review)
+        self.review.stopped.connect(self.cancel)
+        grid.addWidget(self.review, 2, 2)
+        self.banner = QLabel()
+        self.banner.setAlignment(Qt.AlignCenter)
+        self.banner.setWordWrap(True)
+        self.banner.setStyleSheet("background:#fff0d6;color:#8e4700;padding:10px;font-size:15px;font-weight:bold;")
+        scene.layout().insertWidget(0, self.banner)
+        self.banner.hide()
         self.badge = QLabel()
         self.badge.setStyleSheet("font-weight:600;color:#1e578c;padding:3px;")
         self.badge.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -476,6 +461,11 @@ class AgentWorkspace(QWidget):
         self.full_new = action("+ 新建工单运行", self.new_run)
         self.full_new.setObjectName("primary")
         self.new = action("核心工单", lambda: self.new_run("core_8"))
+        self.next_step = action("执行下一步 ▶", lambda: self.advance(False))
+        self.next_step.setObjectName("primary")
+        self.continuous = action("切为连续运行", lambda: self.advance(True))
+        self.next_step.hide()
+        self.continuous.hide()
         self.pause = action("暂停", self.toggle_pause)
         self.stop = action("停止", self.cancel)
         self.records = action("运行记录", self.open_history)
@@ -490,10 +480,14 @@ class AgentWorkspace(QWidget):
 
     def adjust_columns(self):
         self.left.setFixedWidth(min(405, max(335, int(self.width()*.22))))
+        self.review.setFixedWidth(min(550, max(460, int(self.width()*.29))))
         self.charts.setFixedWidth(min(456, max(360, int(self.width()*.244))))
         self.flow.setFixedHeight(158 if self.width() >= self.topology.minimumWidth() else 180)
 
     def set_active(self, enabled):
+        if self.worker and not enabled:
+            self.mode_group.button(1).setChecked(True)
+            return
         enabled = bool(enabled)
         self.mode_group.button(int(enabled)).setChecked(True)
         if self.active == enabled:
@@ -548,14 +542,14 @@ class AgentWorkspace(QWidget):
         self.progress.setValue(completed)
         self.progress_label.setText(f"进度  {completed}/{len(plan.steps)}")
         status = ("已暂停" if self.paused else RUNS.get(run.status, "待执行")) if run else "待执行"
-        title = ("历史记录   /   " if self.history else "")+(run.run_id if run else self.win.project.name)
+        title = ("历史记录   /   " if self.history else "")+((run.title or run.run_id) if run else self.win.project.name)
         if run and run.profile == "full_12":
             parts = run.node("analyze").metrics.get("parts", [])
             if parts:
                 title += "    ·    "+parts[0]["name"]+(" 等" if len(parts) > 1 else "")
             info = run.node("identify").metrics
             if "enabled" in info:
-                title += f"    ·    识别时启用 {info['enabled']}/{info['weld_count']} 条"
+                title += f"    ·    当前启用 {info['enabled']}/{info['weld_count']} 条"
         self.caption.setText(f"{title}    ·    {kind}    ·    {status}")
         self.caption.setToolTip(self.caption.text())
         brand = BRANDS.get(plan.target_brand, plan.target_brand)
@@ -602,22 +596,37 @@ class AgentWorkspace(QWidget):
     def new_run(self, profile="full_12"):
         dialog = RunDialog(self.win, profile)
         if dialog.exec():
-            self.start_run(dialog.options())
+            self.start_run(dialog.submitted, prepared=dialog.prepared)
 
     def _source(self):
         w, st = self.win, self.win.station
         return w.project, st.axes, st.limits, st.dual_strategy, w.correction, w.correction_weld_ids
 
-    def start_run(self, options=None):
+    def start_run(self, options=None, *, prepared=None):
         w, st = self.win, self.win.station
         if self.worker or st.busy or st.timer.isActive():
             raise ValueError("请先结束当前规划或工单")
-        if not st.kin:
-            raise ValueError("请在专业工程工作台装配机器人，再运行工单")
         if w.correction is not None:
-            raise ValueError("工程台仍有临时传感纠偏。请先确认并清除预览，避免按错误的工件位置规划。")
+            raise ValueError("请先确认并清除临时传感纠偏，避免按错误的工件位置规划。")
+        if prepared and not w.confirm():
+            return
         if w.hecz_preview.part:
             w.select("cell", None)
+        self.preview = Preview(w)
+        try:
+            if prepared:
+                self.preview.install(prepared)
+                options = replace(options, dual_strategy=st.dual_strategy)
+            return self._start(options)
+        except Exception:
+            self.preview.restore()
+            self.preview = None
+            raise
+
+    def _start(self, options):
+        w, st = self.win, self.win.station
+        if not st.kin:
+            raise ValueError("请先选择带机器人的工作站，再运行工单")
         if isinstance(options, dict):
             options = WorkflowOptions(**options)
         options = options or WorkflowOptions(dual_strategy=st.dual_strategy)
@@ -667,9 +676,82 @@ class AgentWorkspace(QWidget):
     def cancel(self):
         if self.worker:
             self.worker.cancel()
+            self.review.setEnabled(False)
+            self.next_step.setEnabled(False)
+            self.continuous.setEnabled(False)
+            self.banner.hide()
             self.stop.setEnabled(False)
             self.pause.setEnabled(False)
             self.win.statusBar().showMessage("正在安全停止，等待当前检查点…")
+
+    def select_preview(self, wid):
+        st = self.win.station
+        if self.worker and self.preview.visible and st.view:
+            st.view.set_active_weld(wid)
+            if self.review.gate == "weld_review":
+                self.preview.mark()
+            else:
+                st.view.update_home(st.axes)
+
+    def pick_preview(self, wid):
+        if self.review.gate and self.review.isEnabled():
+            self.review.pick(wid)
+
+    def preview_selection(self, ids):
+        st = self.win.station
+        if self.worker and self.preview.visible and st.view:
+            self.preview.mark(ids)
+
+    def submit_review(self, decision):
+        if self.worker:
+            try:
+                self.worker.submit_review(decision)
+                self.review.setEnabled(False)
+            except ValueError as exc:
+                self.review.message.setText(str(exc))
+
+    def advance(self, continuous):
+        if self.worker:
+            self.next_step.setEnabled(False)
+            self.continuous.setEnabled(False)
+            if continuous:
+                self.worker.switch_to_auto()
+            else:
+                self.worker.step_next()
+
+    def wait_ui(self, event):
+        gate = event.get("gate")
+        self.pause.setEnabled(False)
+        self.paused = False
+        self.pause.setText("暂停")
+        self.worker.resume()
+        self.code = event["agent_id"]
+        self.follow = True
+        self.run.status = StepStatus.AWAITING_REVIEW
+        if not gate:
+            for button in (self.next_step, self.continuous):
+                button.setEnabled(True)
+                button.show()
+            text = "单步演示  ·  "+" ∥ ".join(event["wave"])+" 已结束，请检查结果后执行下一步"
+        else:
+            self.run.steps[self.code] = AgentStepResult.from_dict(event["step_detail"])
+            self.charts.hide()
+            self.review.show()
+            self.review.present(gate, event["payload"])
+            text = ("待人工确认：请核对识别焊缝后点击「确认焊缝并继续后续工单」"
+                    if gate == "weld_review" else "待人工确认：核对电流、电压与焊速，修改后点击「确认工艺并继续」")
+        self.win.statusBar().showMessage(text)
+        self.banner.setText(text)
+        self.banner.show()
+
+    def clear_wait(self):
+        self.review.gate = None
+        self.review.hide()
+        self.charts.setVisible(self.active)
+        self.banner.hide()
+        self.next_step.hide()
+        self.continuous.hide()
+        self.pause.setEnabled(bool(self.worker and not self.worker.control.cancelled))
 
     @Slot(object)
     def on_event(self, event):
@@ -680,9 +762,39 @@ class AgentWorkspace(QWidget):
             p = WorkflowPlan.from_dict(event["plan"])
             steps = {s.id: AgentStepResult(s.id, s.code, s.name, s.role_type) for s in p.steps}
             self.run = WorkflowRun(p, p.workstation_kind, p.target_brand, p.step_order, steps,
-                                   run_id=event["run_id"], status=StepStatus.RUNNING)
+                                   run_id=event["run_id"], status=StepStatus.RUNNING,
+                                   title=event["title"], execution_mode=event["execution_mode"])
         elif not self.run or self.run.run_id != event["run_id"]:
             return
+        elif kind == "stage_preview":
+            if not self.worker.control.cancelled:
+                try:
+                    self.preview.display(event)
+                except Exception as exc:
+                    self.win.log(f"预览异常，已停止工单 · {exc}")
+                    self.cancel()
+        elif kind in ("review_required", "step_waiting"):
+            if not self.worker.control.cancelled:
+                try:
+                    self.wait_ui(event)
+                    self.refresh()
+                except Exception as exc:
+                    self.win.log(f"无法进入人工确认，已停止工单 · {exc}")
+                    self.cancel()
+        elif kind in ("review_applied", "step_resumed"):
+            self.clear_wait()
+            self.run.status = StepStatus.RUNNING
+            if "review" in event:
+                self.run.reviews.append(event["review"])
+                self.run.steps[key].status = StepStatus.RUNNING
+            self.refresh()
+        elif kind == "step_subprogress":
+            step = self.run.steps[key]
+            sub = SubStep.from_dict(event["substep"])
+            index = event["index"]
+            step.substeps[index:index+1] = [sub]
+            if key == self.code:
+                self.left.select(step)
         elif kind == "step_started":
             self.run.steps[key].status = StepStatus.RUNNING
             if self.follow and self.left.group.checkedId() == 0:
@@ -756,6 +868,8 @@ class AgentWorkspace(QWidget):
             return
         worker.wait()
         self.run = worker.result
+        self.clear_wait()
+        self.win.viewport.show_paths = self.preview.paths
         self.paused = False
         try:
             if worker.error:
@@ -768,6 +882,12 @@ class AgentWorkspace(QWidget):
         except Exception as exc:
             self.win.log(f"工单未回写   ·   {exc}")
         finally:
+            if not self.linked and self.win.project is self.original:
+                try:
+                    self.preview.restore()
+                except Exception as exc:
+                    self.win.log("恢复视口失败 · "+str(exc))
+            self.preview = None
             self.worker = self.original = self.constraints = None
             worker.deleteLater()
             self.busy(False)
@@ -810,7 +930,11 @@ class AgentWorkspace(QWidget):
         runs.addItem("返回当前工程")
         paths = list_runs(self.base_dir)
         for path in paths:
-            runs.addItem(path.name)
+            try:
+                title = run_title(path, self.base_dir)
+            except (OSError, ValueError):
+                title = "归档不可读"
+            runs.addItem(f"{title} · {path.name}" if title else path.name)
         runs.setCurrentRow(1 if paths and not self.history else 0)
         runs.itemDoubleClicked.connect(dialog.accept)
         col.addWidget(runs)

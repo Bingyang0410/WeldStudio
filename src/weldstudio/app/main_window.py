@@ -943,6 +943,8 @@ class MainWindow(QMainWindow):
         self.align_face_button.setEnabled(False)
 
     def _picked(self, pid, kind, key):
+        if self.agent_workspace.worker:
+            return
         self.create_button.setEnabled(kind == "edge")
         self.align_face_button.setEnabled(kind == "face")
         part = next(p for p in self.project.parts if p.id == pid)
@@ -953,6 +955,9 @@ class MainWindow(QMainWindow):
         self.log(f"{part.name}   /   选中{info}")
 
     def _weld_picked(self, wid):
+        if self.agent_workspace.worker:
+            self.agent_workspace.pick_preview(wid)
+            return
         weld = next((w for w in self.project.welds if w.id == wid), None)
         if weld is None:
             return

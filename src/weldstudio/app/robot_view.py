@@ -73,17 +73,7 @@ class RobotView:
         self.dual_assignment = None
         self.welds = []
         self.active_weld_id = None
-        v.weld_actors.clear()
-        v.weld_pick_points.clear()
-        radius = 2.4 if not self.dual else max(3., min(12., .004*max(k.reach_mm for k in self.kins)))
-        for w in project.welds:
-            coords = np.asarray([p.xyz for p in w.points], float)
-            path = line(coords).tube(radius=radius if w.enabled else 1.5)
-            actor = v.add_mesh(path, color="#027ee5" if w.enabled else DISABLED,
-                               opacity=1. if w.enabled else .78, lighting=False, render=False, pickable=False)
-            v.weld_actors[w.id] = actor
-            v.weld_pick_points[w.id] = coords
-            self.welds.append((w, actor))
+        self.replace_welds(project)
         self.update_home(self.axes_home)
         bounds = np.array([actor.bounds for group in self.actors.values() for actor in group]).reshape(-1, 3, 2)
         lo, hi = bounds[:, :, 0].min(0), bounds[:, :, 1].max(0)
@@ -94,6 +84,28 @@ class RobotView:
         v.workshop_floor(lo[2] if v.fit_points is None else v.fit_points[:, 2].min())
         v.draw_guides(project, kin)
         v.orient()
+
+    def replace_welds(self, project):
+        """Refresh a detached preview without reloading the robot and fixture meshes."""
+        v = self.v
+        for _, actor in self.welds:
+            v.remove_actor(actor, reset_camera=False, render=False)
+        self.welds.clear()
+        v.weld_actors.clear()
+        v.weld_pick_points.clear()
+        self.project = project
+        self.mounts = cell_mounts(project)
+        for part in project.parts:
+            self.home[part.id] = np.reshape(part.matrix, (4, 4))
+        radius = 2.4 if not self.dual else max(3., min(12., .004*max(k.reach_mm for k in self.kins)))
+        for w in project.welds:
+            coords = np.asarray([p.xyz for p in w.points], float)
+            path = line(coords).tube(radius=radius if w.enabled else 1.5)
+            actor = v.add_mesh(path, color="#027ee5" if w.enabled else DISABLED,
+                               opacity=1. if w.enabled else .78, lighting=False, render=False, pickable=False)
+            v.weld_actors[w.id] = actor
+            v.weld_pick_points[w.id] = coords
+            self.welds.append((w, actor))
 
     def _add_arm(self, slot, kin):
         v, project = self.v, self.project

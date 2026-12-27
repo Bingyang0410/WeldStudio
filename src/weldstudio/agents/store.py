@@ -62,6 +62,13 @@ def list_runs(base_dir=None):
                    if _RUN.fullmatch(p.name) and p.is_dir()), reverse=True)
 
 
+def run_title(run_dir, base_dir=None):
+    """Read a display label only. Always use load_run for verified details."""
+    folder = _run_dir(_root(base_dir), run_dir)
+    raw = json.loads(_child(folder, "manifest.json").read_text(encoding="utf-8"))
+    return raw.get("title", "")
+
+
 def step_path(step):
     return f"steps/{step.code}_{step.agent_id}.json"
 
@@ -97,7 +104,7 @@ def load_run(run_dir, base_dir=None):
         if not set(step.inputs) <= (valid if deps else {"project"}):
             raise ValueError("工单输入越界或未登记")
         path = _file(folder, step_path(step), "steps")
-        if step.agent_id != key or path.read_bytes() != encode(step.to_dict()):
+        if step.agent_id != key or path.read_bytes() != encode(raw["steps"][key]):
             raise ValueError("节点数据与清单不一致")
         for ref in step.outputs:
             path = _file(folder, ref.path, "artifacts")

@@ -25,7 +25,7 @@ NAV = ("open_agent_workspace", "open_engineering_view", "open_error_guide", "ope
 KINDS = {"dual_gantry_inverted": "双臂倒挂龙门", "dual_floor_opposed": "双臂对置", "fixed": "单臂固定台",
          "positioner": "单臂变位机", "zhongke_v1_large": "中科 1.0 大型地轨", "zhongke_v1": "中科 1.0",
          "linear_track": "单臂地轨", "gantry_inverted": "单臂倒挂龙门", "empty": "未装配机器人"}
-RUN_STATUS = {"running": "执行中", "completed": "已完成", "cancelled": "已取消", "failed": "失败",
+RUN_STATUS = {"awaiting_review": "待人工确认", "running": "执行中", "completed": "已完成", "cancelled": "已取消", "failed": "失败",
               "paused": "已暂停", "pending": "等待执行", "none": "尚未运行"}
 _ENV = "WELDSTUDIO_LLM_"
 

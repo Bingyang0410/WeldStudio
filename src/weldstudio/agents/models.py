@@ -17,6 +17,7 @@ def new_run_id():
 
 
 class StepStatus(StrEnum):
+    AWAITING_REVIEW = "awaiting_review"
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
@@ -105,6 +106,15 @@ class StepTiming(Record):
 
 
 @dataclass
+class SubStep(Record):
+    title: str
+    status: StepStatus
+    tool_name: str
+    detail: str = ""
+    duration_ms: float = 0.
+
+
+@dataclass
 class AgentStepResult(Record):
     agent_id: str
     code: str
@@ -123,6 +133,13 @@ class AgentStepResult(Record):
     metrics: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
+    substeps: list[SubStep] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data):
+        if isinstance(data, dict):
+            data = {"substeps": [], **data}
+        return super().from_dict(data)
 
 
 @dataclass
@@ -149,12 +166,13 @@ class WeldLineage(Record):
     verdict_reasons: list[str] = field(default_factory=list)
     step_refs: dict[str, str] = field(default_factory=dict)
     simulation: dict = field(default_factory=dict)
+    reviews: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data):
         # Pre-12d archives have no simulation payload. Keep every other field strict.
-        if isinstance(data, dict) and "simulation" not in data:
-            data = dict(data, simulation={})
+        if isinstance(data, dict):
+            data = {"simulation": {}, "reviews": [], **data}
         return super().from_dict(data)
 
     @property
@@ -211,6 +229,16 @@ class WorkflowRun(Record):
         "离线离散仿真，仅对本次激活工步和已采样轨迹有效，未验证连续扫掠、装夹与实体控制器联锁。",
         "放行仅指通过本次离线复验。现场须复核 WPS、坐标系、标定及安全条件，严禁直接上机。",
     ])
+
+    title: str = ""
+    execution_mode: str = "auto"
+    reviews: list[dict] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data):
+        if isinstance(data, dict):
+            data = {"title": "", "execution_mode": "auto", "reviews": [], **data}
+        return super().from_dict(data)
 
     @property
     def profile(self):

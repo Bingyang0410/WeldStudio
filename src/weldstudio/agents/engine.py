@@ -6,8 +6,8 @@ from dataclasses import dataclass, field, replace
 from threading import Barrier, Condition, RLock, get_ident
 from time import perf_counter
 
-from . import nodes
-from .models import AgentStepResult, StepStatus, WorkflowPlan, WorkflowRun, timestamp
+from . import nodes, review
+from .models import AgentStepResult, StepStatus, SubStep, WorkflowPlan, WorkflowRun, timestamp
 from .store import archive_run, encode, step_path
 
 
@@ -44,6 +44,12 @@ def _options(value):
 def plan_workflow(project, options=None, *, profile=None):
     options = _options(options)
     kind, brand = nodes.workstation(project, options)
+    if options.execution_mode not in ("auto", "gates", "step"):
+        raise ValueError("未知工单执行模式")
+    if type(options.review_process) is not bool:
+        raise ValueError("工艺确认开关无效")
+    if not isinstance(options.title, str) or len(options.title) > 100 or not options.title.isprintable():
+        raise ValueError("工单名须在 100 个可显示字符以内")
     mode = options.profile if profile is None else profile
     if mode not in ("core_8", "full_12"):
         raise ValueError("未知工单模式")
@@ -61,6 +67,60 @@ class WorkflowControl:
     def __init__(self):
         self._condition = Condition()
         self._paused = self._announced = self._cancelled = self._sealed = False
+        self._gate = self._payload = self._decision = None
+        self._waiting = self._next = self._continuous = False
+
+    def wait_for_review(self, gate_id, payload, emit):
+        with self._condition:
+            if self._cancelled:
+                raise _Cancelled
+            self._gate, self._payload, self._decision = gate_id, deepcopy(payload), None
+        try:
+            emit("review_required", gate=gate_id, payload=deepcopy(payload))
+            with self._condition:
+                self._condition.wait_for(lambda: self._cancelled or self._decision is not None)
+                if self._cancelled:
+                    raise _Cancelled
+                return self._decision
+        finally:
+            with self._condition:
+                self._gate = self._payload = self._decision = None
+
+    def submit_review(self, decision):
+        with self._condition:
+            if self._cancelled or not self._gate or self._decision is not None:
+                raise ValueError("当前没有等待提交的确认关卡")
+            self._decision = review.validate(self._gate, self._payload, deepcopy(decision))
+            self._condition.notify_all()
+
+    def step_next(self):
+        with self._condition:
+            if self._waiting:
+                self._next = True
+                self._condition.notify_all()
+
+    def switch_to_auto(self):
+        with self._condition:
+            self._continuous = True
+            self._condition.notify_all()
+
+    def wait_for_step(self, emit, wave):
+        with self._condition:
+            if self._cancelled or self._continuous:
+                return
+            self._waiting, self._next = True, False
+        try:
+            emit("step_waiting", wave=wave)
+            with self._condition:
+                self._condition.wait_for(lambda: self._cancelled or self._next or self._continuous)
+                if not self._cancelled:
+                    resumed = "auto" if self._continuous else "step"
+                else:
+                    return
+            emit("step_resumed", mode=resumed)
+        finally:
+            with self._condition:
+                self._waiting = self._next = False
 
     def pause(self):
         with self._condition:
@@ -125,6 +185,24 @@ def _ms(start):
     return 1000*(perf_counter()-start)
 
 
+_SUBTITLES = {
+    "workstation": "识别工作站", "load_robot": "加载机器人模型", "load_cad": "加载 CAD 几何",
+    "require_verified_scope": "核验全检状态及焊缝范围",
+    "world_mesh": "计算世界网格", "auto_lay_flat_on_table": "工件放平贴台", "_contact": "复核承载面接触",
+    "simulate_coarse_3d_scan": "多视角粗扫仿真", "solve_icp_correction": "点云配准",
+    "apply_correction": "应用配准结果", "detect_fillets": "识别角焊缝", "detect_assembly_seams": "识别装配焊缝",
+    "classify_project_welds": "焊位与端面包角分类", "simulate_laser_groove_ransac": "截面重建仿真",
+    "order_welds": "焊缝排序", "assign_dual_welds": "双臂任务分配", "assess_gantry_reach": "检查可达包络",
+    "compute_gantry_stationing": "计算导轨站位", "_fixed_coverage": "固定台可达性分析",
+    "load_builtin_process_library": "读取工艺库", "preview_process_matches": "按板厚与焊位匹配工艺",
+    "apply_process_matches": "绑定工艺与道次", "simulate_thermal_penetration": "线能量与熔深估算",
+    "plan_program": "单臂整机规划", "plan_dual_program": "双臂联合规划", "auto_heal_plan": "自愈并复验",
+    "export_program": "校验并生成程序", "export_dual_program": "校验并生成双臂程序",
+    "export_report": "生成工艺报表", "export_dual_report": "生成双臂报表",
+    "apply_weld_review": "应用人工焊缝清单", "apply_process_review": "应用人工工艺参数",
+}
+
+
 class _Task:
     def __init__(self, context, step, control, emit):
         self.context, self.step, self.control, self.emit = context, step, control, emit
@@ -161,15 +239,24 @@ class _Task:
         self.control.checkpoint(self.emit)
         record = dict(function=getattr(fn, "__name__", type(fn).__name__), params=params or {}, thread_id=get_ident())
         self.step.tool_calls.append(record)
+        name = record["function"]
+        info = "  ".join(f"{k}={v}" for k, v in record["params"].items())
+        sub = SubStep(_SUBTITLES.get(name, name), StepStatus.RUNNING, name, info)
+        index = len(self.step.substeps)
+        self.step.substeps.append(sub)
+        self.emit("step_subprogress", self.step, index=index, substep=sub.to_dict())
         start = perf_counter()
         try:
             value = fn(*args, **kwargs)
             record["result"] = describe(value) if describe else "完成"
+            sub.status = StepStatus.COMPLETED
         except Exception as exc:
-            record["error"] = str(exc) or "中断"
+            sub.status = StepStatus.FAILED
+            sub.detail = record["error"] = str(exc) or "中断"
             raise
         finally:
-            record["elapsed_ms"] = _ms(start)
+            sub.duration_ms = record["elapsed_ms"] = _ms(start)
+            self.emit("step_subprogress", self.step, index=index, substep=sub.to_dict())
         self.control.checkpoint(self.emit)
         return value
 
@@ -227,7 +314,37 @@ def _join(tasks, context):
     context.assignment, context.project = draft.assignment, draft.project
     context.preparation = draft.preparation
     for task in tasks:
+        task.context = context
         task.metrics["merged"] = True
+
+
+def _review(task, run, gate):
+    step, ctx = task.step, task.context
+    data = review.payload(task, gate)
+    step.status = run.status = StepStatus.AWAITING_REVIEW
+    start = perf_counter()
+    try:
+        decision = task.control.wait_for_review(
+            gate, data, lambda kind, **kw: task.emit(kind, step, step_detail=step.to_dict(), **kw))
+    finally:
+        step.status = run.status = StepStatus.RUNNING
+    waited = _ms(start)
+    start = perf_counter()
+    if gate == "weld_review":
+        record = task.call(review.apply_weld_review, ctx.project, decision)
+        task.metrics["enabled"] = record["after_count"]
+        text = (f"人工确认焊缝 {record['before_count']} → {record['after_count']} 条，"
+                f"剔除 {len(record['excluded_ids'])} 条，翻转 {len(record['flipped_weld_ids'])} 条")
+    else:
+        record = task.call(review.apply_process_review, ctx.project, task.metrics, decision)
+        ctx.preparation = task.metrics["by_weld"]
+        text = f"人工确认工艺 {len(record['approved_ids'])} 条，修改 {len(record['changes'])} 条"
+    record.update(gate=gate, at=timestamp(), wait_ms=waited, summary=text)
+    task.metrics["review"] = record
+    task.note(text)
+    run.reviews.append(record)
+    step.timing.exec_ms += _ms(start)
+    task.emit("review_applied", step, gate=gate, review=deepcopy(record))
 
 
 def _archive(archive, task, started):
@@ -265,9 +382,12 @@ def run_workflow(project, geometry=None, *, options=None, base_dir=None, control
         options = replace(options, profile=profile)
     plan = plan_workflow(project, options)
     batches = _waves(plan.steps)
+    if options.execution_mode != "auto" and control is None:
+        raise ValueError("人工确认或单步运行需传入 WorkflowControl，用于提交决定或取消工单")
     control = control or WorkflowControl()
     steps = {s.id: AgentStepResult(s.id, s.code, s.name, s.role_type) for batch in batches for s in batch}
-    run = WorkflowRun(plan, plan.workstation_kind, plan.target_brand, plan.step_order, steps)
+    run = WorkflowRun(plan, plan.workstation_kind, plan.target_brand, plan.step_order, steps,
+                      title=options.title.strip(), execution_mode=options.execution_mode)
     start = perf_counter()
     if plan.profile == "full_12":
         run.safety_disclaimers.extend(nodes.SIMULATION_NOTES)
@@ -286,7 +406,15 @@ def run_workflow(project, geometry=None, *, options=None, base_dir=None, control
 
     run.status = StepStatus.RUNNING
     with archive_run(run, base_dir) as archive:
-        emit("run_started", plan=plan.to_dict())
+        emit("run_started", plan=plan.to_dict(), title=run.title, execution_mode=run.execution_mode)
+
+        def preview(task, stage):
+            if on_event and not control.cancelled:
+                # The receiver owns detached Python data only, never a live CAD handle or Qt object.
+                solved = context.diagnostic_trajectory if stage == "solve" else None
+                emit("stage_preview", task.step, stage=stage,
+                     project=deepcopy(context.project), trajectory=deepcopy(solved))
+
         for batch in batches:
             tasks, starts = [], {}
             for spec in batch:
@@ -330,6 +458,24 @@ def run_workflow(project, geometry=None, *, options=None, base_dir=None, control
                 for task in ready:
                     task.step.status = StepStatus.BLOCKED
                     task.step.summary = task.step.error = "并发组未能完整启动"
+            tail = tasks[-1]
+            key = plan.keys[int(tail.step.code)]
+            succeeded = all(t.step.status in (StepStatus.RUNNING, StepStatus.SKIPPED) for t in tasks)
+            if key == "solve" and not succeeded and context.diagnostic_trajectory is not None:
+                preview(tail, key)
+            if succeeded and not control.cancelled:
+                try:
+                    if key in ("analyze", "identify", "sequence", "solve") or (
+                            key == "register" and tail.step.status != StepStatus.SKIPPED):
+                        preview(tail, key)
+                    if options.execution_mode == "gates":
+                        if key == "identify":
+                            _review(tail, run, "weld_review")
+                            preview(tail, "weld_review")
+                        elif key == "recommend" and options.review_process:
+                            _review(tail, run, "process_review")
+                except Exception as exc:
+                    tail.fail(exc)
             if batch[-1].code == plan.code("publish") and ready:
                 try:
                     control.checkpoint(emit, seal=True)
@@ -339,6 +485,12 @@ def run_workflow(project, geometry=None, *, options=None, base_dir=None, control
                 if control.cancelled and task.step.status == StepStatus.RUNNING:
                     task.fail(_Cancelled())
                 _archive(archive, task, starts[task.step.agent_id])
+            if (options.execution_mode == "step" and key != "publish" and
+                    all(t.step.status in (StepStatus.COMPLETED, StepStatus.WARNING, StepStatus.SKIPPED)
+                        for t in tasks)):
+                run.status = StepStatus.AWAITING_REVIEW
+                control.wait_for_step(lambda kind, **kw: emit(kind, tail.step, **kw), [s.code for s in batch])
+                run.status = StepStatus.RUNNING
         if control.cancelled:
             run.status = StepStatus.CANCELLED
             emit("run_cancelled")

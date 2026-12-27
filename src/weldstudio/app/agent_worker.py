@@ -36,6 +36,15 @@ class AgentWorker(QThread):
     def resume(self):
         self.control.resume()
 
+    def submit_review(self, decision):
+        self.control.submit_review(decision)
+
+    def step_next(self):
+        self.control.step_next()
+
+    def switch_to_auto(self):
+        self.control.switch_to_auto()
+
     def cancel(self):
         self.control.cancel()
 
