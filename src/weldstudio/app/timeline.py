@@ -97,13 +97,62 @@ class TimelineController(QObject):
 
 
 class PhaseStrip(QWidget):
-    """Index of phases. The separate time ruler below is linear in seconds."""
+    """Time-proportional phase bar aligned 1:1 with the linear time slider below."""
+    _PAD = 7  # Half of the 14 px slider handle so strip x matches the slider thumb center.
+
     def __init__(self, timeline):
         super().__init__()
         self.timeline = timeline
         self.setFixedHeight(25)
         self.program = None
         self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+
+    def segment_spans(self):
+        """Return [(index, seg, start_s, end_s, x0, x1)] in exact timeline coordinates."""
+        if not self.program:
+            return []
+        segments = self.program.segments
+        solved = self.timeline.solved
+        pad = self._PAD
+        usable = max(1, self.width() - 2 * pad)
+        if solved is None or isinstance(solved, DualSolvedTrajectory) or not getattr(solved, "duration_s", 0.):
+            count = max(1, len(segments))
+            return [
+                (i, seg, 0., 0., pad + i * usable // count, pad + (i + 1) * usable // count)
+                for i, seg in enumerate(segments)
+            ]
+        duration = max(.001, float(solved.duration_s))
+        end_by_seg = {}
+        for f in solved.frames:
+            end_by_seg[f.segment_index] = float(f.t_s)
+        spans = []
+        prev_t = 0.
+        for i, seg in enumerate(segments):
+            start_s = prev_t
+            end_s = max(start_s, end_by_seg.get(i, start_s))
+            prev_t = end_s
+            x0 = pad + round(start_s / duration * usable)
+            x1 = pad + round(end_s / duration * usable)
+            spans.append((i, seg, start_s, end_s, x0, x1))
+        return spans
+
+    def _x_for_time(self, t_s: float) -> int:
+        solved = self.timeline.solved
+        pad = self._PAD
+        usable = max(1, self.width() - 2 * pad)
+        duration = max(.001, float(solved.duration_s)) if solved else 1.
+        ratio = max(0., min(1., float(t_s) / duration))
+        return pad + round(ratio * usable)
+
+    def _time_for_x(self, px: float) -> float:
+        solved = self.timeline.solved
+        if not solved or not solved.duration_s:
+            return 0.
+        pad = self._PAD
+        usable = max(1, self.width() - 2 * pad)
+        ratio = max(0., min(1., (float(px) - pad) / usable))
+        return ratio * float(solved.duration_s)
 
     def paint_dual(self, solved):
         painter = QPainter(self)
@@ -139,20 +188,63 @@ class PhaseStrip(QWidget):
         if not self.program:
             return
         painter = QPainter(self)
-        segments = self.program.segments
+        solved = self.timeline.solved
         frame = self.timeline.frame
-        for i, seg in enumerate(segments):
-            x, right = i*self.width()//len(segments), (i+1)*self.width()//len(segments)
-            width = right-x-2
+        pad = self._PAD
+        usable = max(1, self.width() - 2 * pad)
+        painter.fillRect(pad, 0, usable, 24, QColor("#e1e9f1"))
+        spans = self.segment_spans()
+        fm = painter.fontMetrics()
+        for i, seg, start_s, end_s, x0, x1 in spans:
+            raw_w = x1 - x0
+            # Keep short segments visibly color-coded at their exact start position without shifting later segments.
+            draw_w = max(2, raw_w - 1) if raw_w > 0 else (3 if i == 0 else 0)
+            if draw_w <= 0:
+                continue
             active = frame is not None and frame.segment_index == i
-            painter.fillRect(x, 0, width, 24, QColor(COLORS[seg.phase]).lighter(105 if active else 100))
-            painter.setPen(Qt.white)
-            text = f"{i+1:02}   {PHASE[seg.phase]}"
-            if width > painter.fontMetrics().horizontalAdvance(text)+8:
-                painter.drawText(x, 0, width, 22, Qt.AlignCenter, text)
+            color = QColor(COLORS[seg.phase]).lighter(110 if active else 100)
+            painter.fillRect(x0, 0, draw_w, 24, color)
             if active:
-                painter.fillRect(x, 21, width, 3, QColor("#ffcc5e"))
+                painter.fillRect(x0, 21, draw_w, 3, QColor("#ffcc5e"))
+            painter.setPen(Qt.white)
+            dur = end_s - start_s
+            candidates = (
+                f"{i+1:02} {PHASE[seg.phase]} ({dur:.1f}s)",
+                f"{i+1:02} {PHASE[seg.phase]}",
+                PHASE[seg.phase],
+            ) if solved and dur > 0 else (f"{i+1:02} {PHASE[seg.phase]}", PHASE[seg.phase])
+            for text in candidates:
+                if raw_w > fm.horizontalAdvance(text) + 10:
+                    painter.drawText(x0, 0, raw_w, 22, Qt.AlignCenter, text)
+                    break
+        if solved is not None and solved.duration_s > 0:
+            for f in solved.frames:
+                if f.status not in ("CLEAR", "OK"):
+                    cx = self._x_for_time(f.t_s)
+                    painter.fillRect(cx - 2, 20, 4, 4, QColor("#ff324e"))
+            if frame is not None:
+                px = self._x_for_time(frame.t_s)
+                painter.fillRect(px - 2, 0, 4, 24, QColor("#0a213b"))
+                painter.fillRect(px - 1, 0, 2, 24, QColor("#ffffff"))
         painter.end()
+
+    def mouseMoveEvent(self, event):
+        solved = self.timeline.solved
+        if isinstance(solved, DualSolvedTrajectory):
+            x = max(0., min(1., (event.position().x() - 64) / max(1, self.width() - 64)))
+            self.setToolTip(f"联合时刻 {x * solved.duration_s:.2f} / {solved.duration_s:.2f} s")
+            return
+        if solved is None or not self.program or solved.duration_s <= 0:
+            self.setToolTip("")
+            return
+        t = self._time_for_x(event.position().x())
+        for i, seg, start_s, end_s, _, _ in self.segment_spans():
+            if start_s <= t < end_s or (start_s < t == end_s == solved.duration_s):
+                self.setToolTip(
+                    f"{i+1:02} {PHASE[seg.phase]}  ·  {start_s:.2f} s ～ {end_s:.2f} s"
+                    f"（本段时长 {end_s - start_s:.2f} s / 总时长 {solved.duration_s:.2f} s）"
+                )
+                return
 
     def mousePressEvent(self, event):
         if self.timeline.solved:
@@ -161,10 +253,8 @@ class PhaseStrip(QWidget):
                 x = (event.position().x()-64)/max(1, self.width()-64)
                 self.timeline.seek(self.timeline.sample_time(x*self.timeline.solved.duration_s))
                 return
-            count = len(self.program.segments)
-            i = max(0, min(count-1, int(event.position().x()*count/self.width())))
             self.timeline.pause()
-            self.timeline.seek(next(f.t_s for f in self.timeline.solved.frames if f.segment_index == i))
+            self.timeline.seek(self._time_for_x(event.position().x()))
 
 
 class TimelinePanel(QWidget):
@@ -219,6 +309,7 @@ class TimelinePanel(QWidget):
     def load(self, program, solved, *, preview=False):
         self.preview = preview
         self.strip.setFixedHeight(49 if isinstance(solved, DualSolvedTrajectory) else 25)
+        self.strip.setToolTip("")
         self.strip.program = program
         self.timeline.load(solved)
         self.strip.update()

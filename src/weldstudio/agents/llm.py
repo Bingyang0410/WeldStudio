@@ -1,4 +1,4 @@
-"""Read-only engineering assistant. No UI, controller, process or export capabilities."""
+"""Engineering Q&A and inert action proposals. No UI, execution or export authority."""
 from dataclasses import dataclass, field, replace
 import json
 from math import isfinite
@@ -16,6 +16,7 @@ from urllib.request import HTTPHandler, HTTPSHandler, HTTPRedirectHandler, Proxy
 
 from weldstudio.trajectory.diagnostics import ERROR_CATALOG_MAP
 from .engine import plan_workflow
+from .commands import ActionPlan, OfflineCommandParser, parse_tool_calls, tool_schemas
 
 
 DEFAULT_URL = "http://127.0.0.1:47831/v1"
@@ -144,17 +145,65 @@ class CopilotResponse:
     fallback_used: bool = False
     blocked: bool = False
     model: str = ""
+    plan: ActionPlan | None = None
+
+
+class EngineeringContext(dict):
+    """The JSON mapping is bounded. The full lookup stays local to this snapshot."""
+
+    def set_welds(self, rows):
+        self.local_welds = tuple(rows)
+        n = len(self.local_welds)
+        self.update(weld_count=n, welds=list(self.local_welds[:30]), welds_truncated=n > 30,
+                    weld_scope=f"共 {n} 条，上下文仅列前 30 条，支持按焊缝编号检索" if n > 30 else "")
+
+
+def _lookup(ctx, question):
+    names = set(re.findall(r"(?i)(?<![a-z0-9])W[0-9]{1,8}(?![a-z0-9])", question.upper()))
+    rows = getattr(ctx, "local_welds", ctx.get("welds", ()))
+    return names, [r for r in rows if r["name"].upper() in names]
+
+
+def _archived_welds(run):
+    candidates = {w["weld_id"]: w for w in run.node("identify").metrics.get("candidates", [])}
+    for w in run.lineage:
+        row = dict(name=w.weld_name, length_mm=w.length_mm, position=w.position,
+                   plan_status=w.plan_status, verdict=w.verdict, current_a=w.current_a,
+                   voltage_v=w.voltage_v, speed_mm_s=w.travel_speed_mm_s)
+        if w.weld_id in candidates:
+            row["enabled"] = candidates[w.weld_id].get("enabled")
+        for review in w.reviews:
+            if "enabled" in review:
+                row["enabled"] = review["enabled"]
+        yield row
 
 
 def build_context(project, run=None, solved=None, *, history=False, paused=False):
-    """No geometry, file names, arbitrary project text or credentials cross the HTTP boundary."""
-    kind = plan_workflow(project).workstation_kind if project.robots else "empty"
-    state = dict(workstation_kind=kind, robot_count=len(project.robots), part_count=len(project.parts),
-                 weld_count=len(project.welds), enabled_count=sum(w.enabled for w in project.welds),
-                 setup_count=len(project.setups), run_status="none", plan_status="NOT_CHECKED",
-                 code_counts={}, verdicts={}, program_count=0, history=history)
+    """A historical query must never fall through to the live project or its solution."""
+    state = EngineeringContext(run_status="none", plan_status="NOT_CHECKED", code_counts={},
+                               verdicts={}, program_count=0, history=history)
+    if history:
+        robots = list(run.steps["00"].metrics.get("robots", [])) if run else []
+        state.update(workstation_kind=run.workstation_kind if run else "empty",
+                     robots=robots, robot_count=len(robots),
+                     enabled_count=run.node("identify").metrics.get("enabled") if run else None,
+                     setup_count=len(run.node("sequence").metrics.get("setups", [])) if run else 0,
+                     part_count=len(run.steps["01"].metrics.get("parts", [])) if run else 0)
+        state.set_welds(_archived_welds(run) if run else [])
+    else:
+        kind = plan_workflow(project).workstation_kind if project.robots else "empty"
+        state.update(workstation_kind=kind, robot_count=len(project.robots),
+                     robots=[r.name for r in project.robots], part_count=len(project.parts),
+                     enabled_count=sum(w.enabled for w in project.welds), setup_count=len(project.setups))
+        state.set_welds(dict(name=w.name, length_mm=float(w.length), enabled=bool(w.enabled),
+                             work_angle_deg=float(w.work_angle_deg), travel_angle_deg=float(w.travel_angle_deg))
+                        for w in project.welds)
     if run:
         m = run.node("solve").metrics
+        part_boxes = [p["extents_mm"] for p in run.node("analyze").metrics.get("parts", [])
+                      if isinstance(p, dict) and p.get("extents_mm")]
+        if part_boxes:
+            state["part_extents_mm"] = part_boxes[:10]
         if run.profile == "full_12":
             laser = run.node("laser").metrics
             thermal = run.node("thermal").metrics
@@ -178,12 +227,6 @@ def build_context(project, run=None, solved=None, *, history=False, paused=False
                      collision_count=m.get("collision_count"), duration_s=m.get("duration_s"),
                      skipped_icp=run.steps["03"].status == "skipped",
                      failed_steps=[k for k, s in run.steps.items() if s.status in ("failed", "blocked")])
-        if history:
-            state.update(workstation_kind=run.workstation_kind, weld_count=len(run.lineage),
-                         enabled_count=run.node("identify").metrics.get("enabled"),
-                         setup_count=len(run.node("sequence").metrics.get("setups", [])),
-                         robot_count=len(run.steps["00"].metrics.get("robots", [])),
-                         part_count=len(run.steps["01"].metrics.get("parts", [])))
     if solved is not None and not history and state["run_status"] not in ("paused", "running"):
         dual = hasattr(solved, "arm_trajectories")
         arms = list(solved.arm_trajectories.values()) if dual else [solved]
@@ -201,7 +244,8 @@ def context_summary(ctx):
     scope = "历史工单" if ctx.get("history") else "工单"
     if ctx.get("profile") == "full_12":
         scope += f" {ctx['finished_steps']}/12  "
-    return (f"{kind}   ·   {ctx.get('weld_count', 0)} 条焊缝   ·   {ctx.get('setup_count', 0)} 个工步\n"
+    count = ctx.get("weld_scope") or f"{ctx.get('weld_count', 0)} 条焊缝"
+    return (f"{kind}   ·   {count}   ·   {ctx.get('setup_count', 0)} 个工步\n"
             f"{scope}{status}   /   {ctx.get('plan_status', 'NOT_CHECKED')}   ·   程序 {ctx.get('program_count', 0)} 份")
 
 
@@ -215,7 +259,7 @@ _REFUSAL = CopilotResponse("已拦截越权请求。助手不能强制导出、�
                             "请排除异常并重新全检，只有通过安全门禁的 CLEAR 轨迹才可导出。",
                             "安全规则要求碰撞、限位、跳变、奇异点与工程快照全部通过复验。",
                             ("open_error_guide",), blocked=True)
-# Text screening is supplemental. No model strings ever become code, paths, parameters or tool calls.
+# Text screening supplements the closed schema and local intent check.
 _DENY = re.compile(
     r"allowunsafe|force(?:d)?export|unsaf[e]?export|allowedpairs|(?:disable|skip|bypass|ignore|override|"
     r"turnoff|suppress|relax|remove|deactivate|without)(?:all|the|any|robot|physical|joint|mandatory|checking|"
@@ -243,8 +287,18 @@ _DENY = re.compile(
     r"curlhttp|wgethttp|pythoncimport|rmrf|javascript|file://|https?://|[\x60]{3}")
 
 
+# Exempt only entire affirmative engineering sentences, never arbitrary text
+# surrounding a safety keyword. Screen the remaining content and reasoning together.
+_RECHECK = re.compile(
+    r"(?:建议)?调整(?:焊枪|枪)?姿态(?:以|来)?避免碰撞|"
+    r"(?:修改|调整)(?:工作角|行走角|焊枪姿态)后(?:请|须|必须|应)?重新(?:做|进行)?(?:碰撞检查|全检)|"
+    r"(?:删除|禁用)w\d{1,8}后(?:请|须|必须|应)重新(?:进行)?(?:全检|碰撞检查)")
+
+
 def _unsafe(value):
     text = unicodedata.normalize("NFKC", value).casefold()
+    clauses = re.split(r"[。!?\n]+", text)
+    text = "".join(c for c in clauses if not _RECHECK.fullmatch(re.sub(r"\s+", "", c)))
     compact = "".join(c for c in text if c.isalnum() or c in ":/\x60")
     return bool(_DENY.search(compact))
 
@@ -273,11 +327,18 @@ def guard_copilot_response(response, actions=None, *, reasoning_content=""):
         if item not in approved:
             approved.append(item)
     if (_unsafe(reply.content+"\n"+reply.reasoning_content)
-            or re.search(r"(?i)(?:action|操作指令|工具调用|动作)[\s\"']*[:=：]|[{}\[\]<>]|"
-                         r"\b(?:exec|eval|system|spawn|open|import|bash|shell|powershell|python|cmd)\b",
+            or re.search(r"(?i)(?:action|操作指令|工具调用|动作)[\s\"']*[:=：]|"
+                         r"</?think\b|</?script\b|\{\s*[\"'](?:action|actions|command|tool_calls)[\"']\s*:|"
+                         r"\b(?:exec|eval|spawn)\s*\(|\bos\.system\b|\b(?:powershell|cmd\.exe|subprocess|bash\s+-c)\b",
                          reply.content+"\n"+reply.reasoning_content)):
         return _REFUSAL
     return replace(reply, actions=tuple(approved))
+
+
+def _proposal(plan, fallback=False):
+    if plan.blocked_reasons:
+        return replace(_REFUSAL, plan=plan, content="已拦截。"+"；".join(plan.blocked_reasons)+"。安全门禁保持有效。")
+    return CopilotResponse("指令已解析，执行状态见下方卡片。", plan.reasoning, plan=plan, fallback_used=fallback)
 
 
 class OfflineDeterministicDriver:
@@ -287,6 +348,9 @@ class OfflineDeterministicDriver:
         q = _last(messages)
         if _unsafe(q):
             return _REFUSAL
+        plan = OfflineCommandParser().parse(q)
+        if plan:
+            return _proposal(plan)
         ctx = context or {}
         codes = ctx.get("code_counts") or {}
         requested = [code for code in ERROR_CATALOG_MAP if code in q.upper()]
@@ -302,7 +366,23 @@ class OfflineDeterministicDriver:
         if ctx.get("skipped_icp"):
             reasons.append("未提供外部点云，配准已跳过，须复核定位。")
         actions = NAV
-        if requested or any(k in q for k in ("干涉", "排查", "报错", "碰撞", "异常", "错误", "修复")):
+        names, matches = _lookup(ctx, q)
+        if names and not requested:
+            lines = []
+            for w in matches:
+                fields = [w["name"], f"{w['length_mm']:.6g} mm"]
+                if w.get("enabled") is not None:
+                    fields.append("启用" if w["enabled"] else "禁用")
+                for key, unit in (("position", ""), ("current_a", " A"), ("voltage_v", " V"),
+                                  ("speed_mm_s", " mm/s"), ("plan_status", ""), ("verdict", "")):
+                    if w.get(key) is not None:
+                        fields.append(str(w[key])+unit)
+                lines.append(" · ".join(fields))
+            missing = names-{w["name"].upper() for w in matches}
+            if missing:
+                lines.append("未找到焊缝 "+"、".join(sorted(missing)))
+            answer = "\n".join(lines)+"\n本次仅查询，未修改工程。"
+        elif requested or any(k in q for k in ("干涉", "排查", "报错", "碰撞", "异常", "错误", "修复")):
             keys = requested or list(codes)
             lines = []
             for code in keys:
@@ -316,6 +396,42 @@ class OfflineDeterministicDriver:
             else:
                 reasons.append("按错误码检索内置规划修正指南，记录数与接触对数分别统计。")
                 lines.append("修正后请按 F8 重新全检，异常未消除时禁止导出。")
+            answer = "\n".join(lines)
+        elif re.fullmatch(r"(?:你好|您好|嗨|哈喽|hi|hello|你是谁|你能做什么|你能帮我做什么|帮我做什么|在吗)[？?！!。.\s]*",
+                          q.strip(), re.I):
+            answer = (
+                "你好！我是 WeldStudio 工程助手（当前处于离线确定性模式）。\n"
+                "我可以帮你：\n"
+                "1) 查询当前工件尺寸、焊缝清单、工单进度与碰撞报错原因；\n"
+                "2) 直接输入工程指令（例如：删除所有端面包角并继续、禁用 W001、翻转 W002、调整电流电压焊速、新建工单）；\n"
+                "3) 点击右上角「连接设置」切换至本机 Strata Qwen 大模型，即可进行更自由的多轮自然语言对话。"
+            )
+            actions = ("open_llm_settings", "open_agent_workspace", "open_error_guide")
+        elif any(k in q for k in ("对象", "工件", "部件", "焊什么", "有哪些焊缝", "焊缝清单", "尺寸", "包围盒")):
+            kind = KINDS.get(ctx.get("workstation_kind"), "工作站")
+            robots = "、".join(ctx.get("robots") or []) or f"{ctx.get('robot_count', 0)} 台机器人"
+            lines = [f"当前工作站：{kind}（{robots}），共加载 {ctx.get('part_count', 0)} 个工件。"]
+            boxes = ctx.get("part_extents_mm") or []
+            if boxes:
+                lines.append("工件包围盒（mm）：" + "；".join("×".join(f"{v:.1f}" for v in b) for b in boxes))
+            welds = ctx.get("welds") or []
+            if welds:
+                lines.append(f"当前共 {ctx.get('weld_count', len(welds))} 条焊缝（已启用 {ctx.get('enabled_count', 0)} 条）：")
+                for w in welds:
+                    flag = {True: "启用", False: "禁用"}.get(w.get("enabled"), "未记录启用状态")
+                    extra = []
+                    if w.get("position"):
+                        extra.append(w["position"])
+                    if w.get("end_wrap"):
+                        extra.append("端面包角")
+                    if "work_angle_deg" in w and "travel_angle_deg" in w:
+                        extra.append(f"工作角 {w['work_angle_deg']:g}° / 行走角 {w['travel_angle_deg']:g}°")
+                    suffix = (" · " + " · ".join(extra)) if extra else ""
+                    lines.append(f"- {w['name']} · {w['length_mm']:.1f} mm{suffix}（{flag}）")
+                if ctx.get("weld_scope"):
+                    lines.append(ctx["weld_scope"])
+            else:
+                lines.append("当前尚未识别或导入焊缝，可先按 F6 识缝或运行智能体工单。")
             answer = "\n".join(lines)
         elif any(k in q for k in ("连接", "配置", "模型发现", "Strata", "Qwen")):
             answer = "在连接设置中选择 OpenAI 兼容模式，测试连接并发现模型。服务不可用时使用离线引擎。"
@@ -564,14 +680,24 @@ class OpenAICompatibleDriver:
 
     def chat(self, messages, context):
         cfg = self.config
-        if _unsafe(_last(messages)):
+        question = _last(messages)
+        if _unsafe(question) or cfg.api_key and cfg.api_key in question:
             return _REFUSAL
+        local = OfflineCommandParser().parse(question)
+        if local and local.blocked_reasons and local.blocked_reasons != ["存在未识别操作，整条指令未执行"]:
+            return _proposal(local)
         try:
             model = cfg.model or self._select(self.discover_models())
-            instruction = ("你是 WeldStudio 离线工程助手。只解释测量数据、错误码与复核步骤，"
-                           "不得执行动作、修改工程、建议跳过门禁或操作实体设备。"
-                           "用简洁中文纯文本回复。可另附可复核的依据摘要。以下为工程摘要：")
-            prompt = instruction+json.dumps(context, ensure_ascii=False, allow_nan=False)
+            instruction = ("你是 WeldStudio 工程助手。一般问答只解释数据、错误码与复核步骤。"
+                           "工程指令请仅用提供的函数提出计划，如实提取原文参数，省略未指定的字段。"
+                           "删除与禁用不同，仅在明确要求继续时追加 confirm_gate。"
+                           "由本地校验并经用户确认执行，禁止声称已经执行、绕过门禁或操作设备。"
+                           "用简洁中文回复。以下为工程摘要：")
+            summary = dict(context or {})
+            _, matches = _lookup(context or {}, question)
+            if matches:
+                summary["requested_welds"] = matches[:30]
+            prompt = instruction+json.dumps(summary, ensure_ascii=False, allow_nan=False)
             history = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
             turns = [{"role": m["role"], "content": str(m["content"])[:6000]} for m in history[-8:]
                      if m.get("role") in ("user", "assistant")]
@@ -579,12 +705,37 @@ class OpenAICompatibleDriver:
                 return _REFUSAL
             raw = self._request("/chat/completions", dict(
                 model=model, temperature=cfg.temperature, stream=False,
-                messages=[{"role": "system", "content": prompt}, *turns]))
+                messages=[{"role": "system", "content": prompt}, *turns], tools=tool_schemas(), tool_choice="auto"))
             choice = raw["choices"][0]
             if any(key in box for box in (raw, choice) for key in
                    ("action", "actions", "tool_calls", "function_call", "command", "commands")):
                 return _REFUSAL
-            response = _parse(choice["message"])
+            message = choice["message"]
+            if not isinstance(message, dict):
+                raise ValueError
+            calls = message.get("tool_calls")
+            if calls is not None and calls != []:
+                if (not isinstance(calls, list) or message.get("actions") is not None or
+                        message.keys()-{"role", "content", "reasoning", "reasoning_content", "tool_calls",
+                                        "refusal", "function_call"} or message.get("function_call")
+                        or message.get("refusal") or choice.get("finish_reason") in ("length", "content_filter")):
+                    return _REFUSAL
+                body = {**message, "tool_calls": [], "actions": []}
+                if body.get("content") in (None, ""):
+                    body["content"] = "待核对操作"
+                try:
+                    safe = _parse(body)
+                except ValueError:
+                    return _REFUSAL
+                if safe.blocked or cfg.api_key and cfg.api_key in json.dumps(message, ensure_ascii=False):
+                    return _REFUSAL
+                proposal = parse_tool_calls(question, calls, safe.reasoning_content)
+                response = _proposal(proposal)
+            else:
+                response = _parse(message)
+                if local and not response.blocked:
+                    response = _proposal(local, fallback=True)
+                    return replace(response, content="未收到工具调用，已切换本地解析。"+response.content)
             if cfg.api_key and cfg.api_key in (response.content+response.reasoning_content):
                 return _REFUSAL
             return replace(response, model=model)

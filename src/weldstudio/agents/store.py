@@ -88,6 +88,8 @@ def load_run(run_dir, base_dir=None):
             or run.step_order != tuple(run.steps) or run.workstation_kind != run.plan.workstation_kind
             or run.target_brand != run.plan.target_brand):
         raise ValueError("工单目录或计划与清单不一致")
+    if run.summary.get("gantry") != run.steps["00"].metrics.get("gantry"):
+        raise ValueError("双臂配置与总控节点记录不一致")
     if _child(folder, "lineage.json").read_bytes() != encode(raw["lineage"]):
         raise ValueError("血缘数据与清单不一致")
     specs = {s.id: s for s in run.plan.steps}
@@ -139,6 +141,9 @@ class Archive:
         _file(self.folder, step_path(result), "steps").write_bytes(encode(result.to_dict()))
 
     def finish(self, run):
+        gantry = run.steps["00"].metrics.get("gantry")
+        if gantry:
+            run.summary["gantry"] = gantry
         doc = run.to_dict()
         (self.folder/"lineage.json").write_bytes(encode(doc["lineage"]))
         (self.folder/"manifest.json").write_bytes(encode(doc))

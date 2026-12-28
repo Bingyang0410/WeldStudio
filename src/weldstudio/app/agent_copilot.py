@@ -1,4 +1,4 @@
-"""Read-only Copilot drawer. All navigation originates in local, user-clicked controls."""
+"""Copilot drawer. Tool proposals are inert until explicitly confirmed on the GUI thread."""
 from dataclasses import replace
 import os
 
@@ -13,6 +13,7 @@ from weldstudio.agents.llm import (
     ACTIONS, LLMConfig, OfflineDeterministicDriver, OpenAICompatibleDriver, build_context, context_summary,
     load_llm_config, save_llm_config,
 )
+from .agent_actions import ActionCard, CommandSession
 from .style import icon
 
 
@@ -188,7 +189,11 @@ class LLMSettingsDialog(QDialog):
             self.model.clear()
             self.model.addItems(result.models)
             self.model.setCurrentText(result.model)
-            self.notice.setText(f"连接正常    ·    {result.latency_ms:.1f} ms    ·    {len(result.models)} 个模型")
+            idx = self.mode.findData("openai_compatible")
+            if idx >= 0:
+                self.mode.setCurrentIndex(idx)
+            self.notice.setText(f"已发现模型列表（{len(result.models)} 个，{result.latency_ms:.1f} ms）。"
+                                "仅验证模型查询，实际对话尚未验证。点击「保存设置」后才生效。")
         else:
             self.notice.setText((result.error if result else "连接失败")+"。问答将自动回退到离线引擎。")
 
@@ -228,6 +233,10 @@ class ReplyCard(QWidget):
         self.toggle.toggled.connect(self.expand)
         layout.addWidget(self.toggle)
         layout.addWidget(self.analysis)
+        self.action_card = None
+        if reply.plan and not reply.blocked:
+            self.action_card = ActionCard(panel.session, reply.plan)
+            layout.addWidget(self.action_card)
         if reply.actions:
             grid = QGridLayout()
             grid.setSpacing(5)
@@ -277,11 +286,12 @@ class CopilotPanel(QWidget):
         self.win, self.config_path = window, config_path
         self.worker = self.dialog = self.last = None
         self.config = LLMConfig()
+        self.session = CommandSession(window)
         self.initialized = False
         self.viewport_minimum = None
         self.cards = []
         self.turns = []
-        self.session_project = None
+        self.session_project = self.session_scope = None
         self.setObjectName("copilot")
         self.setAttribute(Qt.WA_StyledBackground)
         self.setStyleSheet("#copilot{background:white;border-right:1px solid #cedded;}")
@@ -336,7 +346,7 @@ class CopilotPanel(QWidget):
         self.feed.setContentsMargins(0, 0, 7, 0)
         self.feed.setSpacing(10)
         self.welcome = _label("从上方选择检查项，或询问当前工单、焊缝和 PE 报错。"
-                              "助手仅提供分析与导航，不直接控制设备。", "color:#55708f;font-size:14px;padding:12px;")
+                              "也可输入工程指令，核对影响预览后点击确认执行。", "color:#55708f;font-size:14px;padding:12px;")
         self.feed.addWidget(self.welcome)
         self.feed.addStretch()
         self.scroll.setWidget(feed)
@@ -345,7 +355,7 @@ class CopilotPanel(QWidget):
         column.addWidget(self.hint)
         compose = QHBoxLayout()
         self.input = QLineEdit()
-        self.input.setPlaceholderText("询问当前工程或报错…")
+        self.input.setPlaceholderText("询问工程问题，或输入焊缝与工单指令…")
         self.input.setMaxLength(2000)
         self.input.setClearButtonEnabled(True)
         self.input.returnPressed.connect(self.send)
@@ -381,12 +391,7 @@ class CopilotPanel(QWidget):
             minimum = self.viewport_minimum
             self.win.viewport.setMinimumHeight(min(245, minimum) if compact and ws.active else minimum)
             self.show()
-            if not self.initialized:
-                try:
-                    self.configure(load_llm_config(self.config_path))
-                except (ValueError, OSError):
-                    self.configure(LLMConfig())
-                    self.hint.setText("连接配置无效，已切换到离线模式。")
+            self.ensure_configured()
             self.refresh()
             self.timer.start()
             self.input.setFocus()
@@ -399,13 +404,46 @@ class CopilotPanel(QWidget):
             self.win.layout().activate()
             self.win.resize(size)
 
+    def ensure_configured(self):
+        if not self.initialized:
+            try:
+                self.configure(load_llm_config(self.config_path))
+            except (ValueError, OSError):
+                self.configure(LLMConfig())
+                self.hint.setText("连接配置无效，已切换到离线模式。")
+        return self.config
+
     def context(self):
         ws, station = self.win.agent_workspace, self.win.station
         run = ws.run
         if ws.linked and station.timeline.solved is not ws.linked_trajectory:
             run = None
-        return build_context(self.win.project, run, station.dual_solved or station.solved,
-                             history=ws.history or bool(run and not ws.worker and not ws.linked), paused=ws.paused)
+        history = ws.history or bool(run and not ws.worker and not ws.linked)
+        if history:
+            return build_context(None, run, history=True)
+        current = station.view.project if ws.worker and ws.preview.visible and station.view else self.win.project
+        ctx = build_context(current, run, None if ws.worker else station.dual_solved or station.solved,
+                            paused=ws.paused)
+        panel = ws.review
+        if panel.gate:
+            ctx.update(review_gate=panel.gate, revision=panel.revision)
+            if panel.gate == "weld_review":
+                ctx.set_welds(dict(name=r["name"], length_mm=float(r["length_mm"]),
+                                   position=r.get("position"), end_wrap=bool(r.get("end_wrap")),
+                                   enabled=bool(r.get("enabled", True)), flipped=bool(r.get("flipped")),
+                                   work_angle_deg=r.get("work_angle_deg"), travel_angle_deg=r.get("travel_angle_deg"))
+                              for r in panel.rows)
+                ctx["enabled_count"] = sum(w["enabled"] for w in ctx.local_welds)
+            elif panel.gate == "process_review":
+                by_name = {r["name"]: r for r in panel.rows}
+                for weld in ctx.local_welds:
+                    row = by_name.get(weld["name"])
+                    if row:
+                        weld.update(current_a=row.get("current_a"), voltage_v=row.get("voltage_v"),
+                                    speed_mm_s=row.get("travel_speed_mm_s"))
+                ctx["process_rows"] = [dict(name=r["name"], current_a=r.get("current_a"), voltage_v=r.get("voltage_v"),
+                                            speed_mm_s=r.get("travel_speed_mm_s")) for r in panel.rows[:30]]
+        return ctx
 
     def refresh(self):
         if self.isHidden():
@@ -424,7 +462,7 @@ class CopilotPanel(QWidget):
         if config.mode == "offline":
             self.badge.setText("●   离线确定性引擎    ·    本地就绪")
         else:
-            state = ("已连接" if connection.ok else "未连接") if connection else "待连接"
+            state = ("列表已连接 · 对话待验证" if connection.ok else "未连接") if connection else "待连接"
             self.badge.setText(f"●   Strata Qwen  ·  {config.model or '自动发现'}  ·  {state}")
 
     def open_settings(self):
@@ -475,13 +513,19 @@ class CopilotPanel(QWidget):
         else:
             self.ask(self.input.text().strip())
 
+    def _conversation_scope(self):
+        ws = self.win.agent_workspace
+        return (ws.run.run_id if ws.run else None, ws.history, ws.linked, ws.review.gate, ws.review.revision)
+
     def ask(self, question):
         if not question or self.worker:
             return
+        self.session.pending = None
         self.input.clear()
-        if self.session_project is not self.win.project:
+        scope = self._conversation_scope()
+        if self.session_project is not self.win.project or self.session_scope != scope:
             self.turns.clear()
-            self.session_project = self.win.project
+            self.session_project, self.session_scope = self.win.project, scope
         if self.config.api_key and self.config.api_key in question:
             self.hint.setText("请勿在对话中粘贴访问凭据。")
             return
@@ -516,17 +560,18 @@ class CopilotPanel(QWidget):
             self.hint.setText("请求已停止或未获得有效回复。")
             self.replied.emit(None)
             return
-        if self.request_project is not self.win.project or self.asked_context != self.context():
+        if (self.request_project is not self.win.project or self.asked_context != self.context()
+                or self.session_scope != self._conversation_scope()):
             self.hint.setText("工程状态已变化，已丢弃旧回复。请重新提问。")
             self.replied.emit(None)
             return
         if answer.fallback_used:
-            self.badge.setText("●   离线确定性引擎    ·    Strata 不可用，已回退")
+            self.badge.setText("●   离线确定性引擎    ·    已回退")
         elif answer.model:
             self.badge.setText("●   Strata Qwen  ·  "+answer.model+"  ·  已连接")
         self.hint.setText("离线采样仅供复核，严禁直接上机。")
         self.welcome.hide()
-        if not answer.blocked and not answer.fallback_used:
+        if not answer.blocked and not answer.fallback_used and not answer.plan:
             self.turns = (self.turns+[{"role": "user", "content": self.question},
                                      {"role": "assistant", "content": answer.content}])[-6:]
         self.last = ReplyCard(self, self.question, answer)
@@ -544,6 +589,7 @@ class CopilotPanel(QWidget):
 
     def shutdown(self):
         self.timer.stop()
+        self.session.shutdown()
         if self.dialog:
             self.dialog.shutdown()
         worker, self.worker = self.worker, None

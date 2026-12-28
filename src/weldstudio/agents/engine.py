@@ -334,7 +334,10 @@ def _review(task, run, gate):
         record = task.call(review.apply_weld_review, ctx.project, decision)
         task.metrics["enabled"] = record["after_count"]
         text = (f"人工确认焊缝 {record['before_count']} → {record['after_count']} 条，"
-                f"剔除 {len(record['excluded_ids'])} 条，翻转 {len(record['flipped_weld_ids'])} 条")
+                f"已删除 {record['deleted_count']} 条，禁用 {len(record['excluded_ids'])} 条，"
+                f"翻转 {len(record['flipped_weld_ids'])} 条")
+        if record["deleted"]:
+            text += "。删除清单 " + "、".join(item["name"] for item in record["deleted"])
     else:
         record = task.call(review.apply_process_review, ctx.project, task.metrics, decision)
         ctx.preparation = task.metrics["by_weld"]

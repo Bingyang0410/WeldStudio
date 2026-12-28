@@ -11,11 +11,13 @@ from PySide6.QtWidgets import (
 
 from weldstudio import EXAMPLES
 from weldstudio.agents import WorkflowOptions, plan_workflow
+from weldstudio.agents.nodes import gantry_description, gantry_details
 from weldstudio.cad.importer import import_part, read_geometry
 from weldstudio.core.models import Project, WeldPoint, WeldSeam, Workpiece, uid
 from weldstudio.core.project_io import load_project
 from weldstudio.core.standard_scenes import (
-    _clear_scene_fixtures, build_standard_scene, has_zhongke_urdf, list_standard_scenes, zhongke_urdf_dir,
+    _clear_scene_fixtures, build_standard_scene, has_zhongke_urdf, list_standard_scenes,
+    load_zhongke_urdf_assets, zhongke_urdf_dir,
 )
 from weldstudio.robot import load_robot
 from weldstudio.robot.layout import place_dual_gantry_workcell
@@ -57,8 +59,13 @@ def presets():
             continue
         if all(k in records and (spec.folder/records[k]["stl"]).is_file() for k in keys):
             yield title, spec.id
-    if DEMO.is_file():
-        yield "双臂倒挂龙门（内置示例）", DUAL
+    if kr70_available() or DEMO.is_file():
+        yield "双臂倒挂龙门", DUAL
+
+
+def _record_origin(project, source):
+    # Session-only provenance travels with deepcopy, never into the .weldproj schema.
+    project._gantry_origin = {(r.id, r.urdf_file): source for r in project.robots}
 
 
 def dual_scene(p, geometry):
@@ -73,6 +80,20 @@ def dual_scene(p, geometry):
             pts = [WeldPoint((center+x, -4., 80.), (1., 0., 0.)) for x in (-30., 30.)]
             normal = (0., -2**-.5, 2**-.5)
             p.welds.append(WeldSeam(f"W{i:03}", pts, normal, work_angle_deg=70., part_id=part.id))
+    loaded = load_zhongke_urdf_assets() if kr70_available() else None
+    if loaded is not None:
+        arm, assets = loaded
+        # Inverted preset Home. All motion still requires full collision and joint checks.
+        arm = replace(arm, joint_zeros=(0., 75., -85., 0., 35., 0.))
+        p.robots = [arm, replace(arm, id=uid())]
+        p.assets.update(assets)
+        p.cell.length_mm, p.cell.nozzle_radius_mm = 260., 9.
+        p.cell.body_radius_mm, p.cell.stickout_clearance_mm = 20., 18.
+        p.cell.tcp_matrix = torch_mount(p.cell)
+        chains = [load_robot(r, p.assets) for r in p.robots]
+        place_dual_gantry_workcell(p, geometry, chains, table_preset="table_adaptive", gantry_lateral_mm=0.)
+        _record_origin(p, "本地缓存")
+        return p
     template = load_project(DEMO)
     arm, = template.robots
     p.robots = [arm, replace(arm, id=uid())]
@@ -81,6 +102,7 @@ def dual_scene(p, geometry):
     p.cell.tcp_matrix = torch_mount(p.cell)
     chains = [load_robot(r, p.assets) for r in p.robots]
     place_dual_gantry_workcell(p, geometry, chains, table_preset="table_adaptive", gantry_lateral_mm=-264.)
+    _record_origin(p, "无缓存内置回退")
     return p
 
 
@@ -122,6 +144,7 @@ class RunDialog(QDialog):
         self.setWindowTitle("新建自定义工单")
         self.setMinimumWidth(760)
         self.prepared = self.submitted = None
+        self._preview_key = self._preview_gantry = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(26, 20, 26, 20)
         outer.setSpacing(15)
@@ -206,7 +229,8 @@ class RunDialog(QDialog):
 
     def change_station(self):
         key = self.station.currentData()
-        brand = ("fanuc_ls" if key == DUAL else "kuka_krl") if key else self.default_brand
+        brand = ("kuka_krl" if kr70_available() else "fanuc_ls") if key == DUAL else (
+            "kuka_krl" if key else self.default_brand)
         self.brand.setCurrentIndex(self.brand.findData(brand))
         self.refresh()
 
@@ -223,8 +247,24 @@ class RunDialog(QDialog):
         self.review_process.setEnabled(gates)
         note = {"gates": "识缝后暂停，核对焊缝与方向后继续。", "step": "每波结束后暂停，并发分支一起确认。",
                 "auto": "自动运行至完成或安全阻断。"}[self.mode.currentData()]
+        if dual and (preset == DUAL or any(a.carries_robot and a.kind == "linear_track" for a in p.positioners)):
+            note += "\n"+self.gantry_summary(preset, self.cad.text() if local else "")+"\n"
         self.note.setText(note+"只有整机全检 CLEAR 才可导出。\n"
                           "更换 CAD 会替换现有工件和路径，停止工单可恢复运行前的工程。")
+
+    def gantry_summary(self, preset, path):
+        window = self.parent()
+        try:
+            key = (preset, path, Path(path).stat().st_mtime_ns if path else None, kr70_available())
+            if key != self._preview_key:
+                # Preview on the same detached assembly used at launch, including CAD height.
+                p = prepare_scene(window, preset, path)[0] if preset else window.project
+                self._preview_gantry = gantry_details(p)
+                self._preview_key = key
+            return gantry_description(self._preview_gantry)
+        except Exception as exc:
+            self._preview_key = self._preview_gantry = None
+            return "双臂配置待核对 · "+str(exc)
 
     def choose_cad(self):
         path = QFileDialog.getOpenFileName(self, "选择本地 CAD 工件", "",
@@ -236,6 +276,7 @@ class RunDialog(QDialog):
         self.source.setCurrentIndex(1)
         self.cad.setText(str(path))
         self.cad.setToolTip(str(path))
+        self.refresh()
         self.lay.setChecked(True)
         self.detect.setChecked(True)
         if not self.title.isModified():
@@ -273,7 +314,11 @@ class RunDialog(QDialog):
             project = self.prepared[0] if self.prepared else self.parent().project
             if not project.robots:
                 raise ValueError("请在工作站环境中选择可用预设")
-            plan_workflow(project, opts)
+            plan = plan_workflow(project, opts)
+            if plan.workstation_kind == DUAL and gantry_details(project) != self._preview_gantry:
+                self._preview_key = None
+                self.refresh()
+                raise ValueError("双臂配置已变化，请核对机型、TCP、Home 和梁高后重新启动")
         except Exception as exc:
             self.error.setText("工件导入或工作站装配失败，请检查选择。"+str(exc))
             self.error.show()

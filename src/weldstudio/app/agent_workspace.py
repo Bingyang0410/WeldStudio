@@ -375,6 +375,7 @@ class AgentWorkspace(QWidget):
         self.active = self.history = self.paused = self.linked = False
         self.profile = "full_12"
         self.linked_trajectory = None
+        self.pending_scope = (0, 0)
         self.worker = self.base_dir = self.run = None
         self.code = "00"
         self.modes, self.mode_group = switches(["专业工程工作台", "智能体协同管控"], window.set_agent_mode)
@@ -406,6 +407,7 @@ class AgentWorkspace(QWidget):
         self.review.hide()
         self.review.selected.connect(self.select_preview)
         self.review.changed.connect(self.preview_selection)
+        self.review.scope_changed.connect(lambda rows: self.preview.review_scope(rows))
         self.review.approved.connect(self.submit_review)
         self.review.stopped.connect(self.cancel)
         grid.addWidget(self.review, 2, 2)
@@ -549,7 +551,11 @@ class AgentWorkspace(QWidget):
                 title += "    ·    "+parts[0]["name"]+(" 等" if len(parts) > 1 else "")
             info = run.node("identify").metrics
             if "enabled" in info:
-                title += f"    ·    当前启用 {info['enabled']}/{info['weld_count']} 条"
+                total = info["weld_count"] - info.get("review", {}).get("deleted_count", 0)
+                active = info["enabled"]
+                if self.review.gate == "weld_review":
+                    active, total = self.pending_scope
+                title += f"    ·    当前启用 {active}/{total} 条"
         self.caption.setText(f"{title}    ·    {kind}    ·    {status}")
         self.caption.setToolTip(self.caption.text())
         brand = BRANDS.get(plan.target_brand, plan.target_brand)
@@ -701,12 +707,15 @@ class AgentWorkspace(QWidget):
         st = self.win.station
         if self.worker and self.preview.visible and st.view:
             self.preview.mark(ids)
+            self.pending_scope = len(ids), len(self.review.rows)
+            self.refresh()
 
     def submit_review(self, decision):
         if self.worker:
             try:
                 self.worker.submit_review(decision)
                 self.review.setEnabled(False)
+                return True
             except ValueError as exc:
                 self.review.message.setText(str(exc))
 
@@ -746,6 +755,7 @@ class AgentWorkspace(QWidget):
 
     def clear_wait(self):
         self.review.gate = None
+        self.review.discard_card()
         self.review.hide()
         self.charts.setVisible(self.active)
         self.banner.hide()

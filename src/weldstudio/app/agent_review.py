@@ -1,12 +1,15 @@
 """Interactive gate editor. Decisions contain only IDs and validated numeric fields."""
+from copy import deepcopy
+
 from PySide6.QtCore import Qt, QSignalBlocker, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QGridLayout, QHeaderView, QLabel, QPushButton, QTableWidget,
+    QAbstractItemView, QGridLayout, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from weldstudio.agents.review import LIMITS, validate
+from weldstudio.agents.review import ANGLES, LIMITS, validate
+from weldstudio.agents.command_edits import similar
 
 
 class ReviewPanel(QWidget):
@@ -14,15 +17,19 @@ class ReviewPanel(QWidget):
     changed = Signal(object)
     approved = Signal(object)
     stopped = Signal()
+    scope_changed = Signal(object)
+    requested = Signal(str)
+    closing = Signal()
 
     def __init__(self):
         super().__init__()
         self.setObjectName("panel")
         self.setAttribute(Qt.WA_StyledBackground)
-        self.gate = None
+        self.gate = self.card = None
+        self.revision = 0
         col = QVBoxLayout(self)
         col.setContentsMargins(16, 16, 16, 16)
-        col.setSpacing(12)
+        col.setSpacing(8)
         self.heading = QLabel()
         self.heading.setStyleSheet("font-size:19px;font-weight:bold;color:#143e68")
         col.addWidget(self.heading)
@@ -40,11 +47,15 @@ class ReviewPanel(QWidget):
             b.clicked.connect(slot)
             return b
 
-        self.remove_wraps = action("一键剔除全部端面包角", 0, 0, lambda: self.mark(False, lambda r: r["end_wrap"]), 2)
+        self.remove_wraps = action("一键剔除端面包角（禁用）", 0, 0, lambda: self.mark(False, lambda r: r["end_wrap"]), 2)
         self.remove_similar = action("一键取消同尺寸同类", 0, 2, self.similar, 2)
         self.select_all = action("全选", 1, 0, lambda: self.mark(True))
         self.select_none = action("全不选", 1, 1, lambda: self.mark(False))
         self.flip = action("翻转所选方向", 1, 2, self.flip_selected, 2)
+        self.delete_selected = action("删除所选焊缝", 2, 0, self.delete_selection, 2)
+        self.delete_wraps = action("彻底删除全部端面包角", 2, 2, self.delete_end_wraps, 2)
+        for button in (self.delete_selected, self.delete_wraps):
+            button.setStyleSheet("color:#b33142;background:#fff4f4;border:1px solid #eec6ca;font-weight:600")
         col.addWidget(self.actions)
         self.table = t = QTableWidget()
         t.setAlternatingRowColors(True)
@@ -63,7 +74,24 @@ class ReviewPanel(QWidget):
         col.addWidget(t, 1)
         self.message = QLabel()
         self.message.setWordWrap(True)
-        col.addWidget(self.message)
+        info = QHBoxLayout()
+        self.undo = QPushButton("撤销上一步")
+        self.undo.clicked.connect(self.undo_last)
+        info.addWidget(self.message, 1)
+        info.addWidget(self.undo)
+        col.addLayout(info)
+        row = QHBoxLayout()
+        self.command = QLineEdit()
+        self.command.setMaxLength(2000)
+        self.parse = QPushButton("发送 / 解析")
+        self.parse.clicked.connect(lambda: self.requested.emit(self.command.text().strip()))
+        self.command.returnPressed.connect(self.parse.click)
+        self.command.textChanged.connect(self.discard_card)
+        row.addWidget(self.command, 1)
+        row.addWidget(self.parse)
+        col.addLayout(row)
+        self.preview_box = QVBoxLayout()
+        col.addLayout(self.preview_box)
         self.confirm = QPushButton()
         self.confirm.setObjectName("primary")
         self.confirm.setMinimumHeight(44)
@@ -73,10 +101,67 @@ class ReviewPanel(QWidget):
         self.abort.clicked.connect(self.stopped)
         col.addWidget(self.abort)
 
+    def closeEvent(self, event):
+        self.closing.emit()
+        super().closeEvent(event)
+
     def present(self, gate, data):
-        self.gate, self.data, self.rows = gate, data, data["welds"]
-        self.flipped = set()
-        self.welding = weld = gate == "weld_review"
+        self.gate, self.data = gate, data
+        self.revision += 1
+        self.discard_card()
+        self.command.clear()
+        self.welding = gate == "weld_review"
+        self.command.setPlaceholderText(
+            "输入焊缝指令（如：取消12mm焊缝）或直接向智能体提问…" if self.welding
+            else "输入工艺调整指令，或直接向智能体提问…")
+        self.initial = {r["weld_id"]: r for r in data["welds"]}
+        self.history = []
+        self.rows = deepcopy(data["welds"])
+        self._display()
+
+    def discard_card(self):
+        if self.card:
+            self.card.hide()
+            self.card.deleteLater()
+            self.card = None
+
+    def show_plan(self, card):
+        self.discard_card()
+        self.card = card
+        self.preview_box.addWidget(card)
+
+    def delete_selection(self):
+        chosen = {it.row() for it in self.table.selectionModel().selectedRows()}
+        self.delete_rows(chosen)
+
+    def delete_end_wraps(self):
+        self.delete_rows({i for i, row in enumerate(self.rows) if row["end_wrap"] and row["selectable"]})
+
+    def delete_rows(self, indices):
+        if not indices or len(indices) == len(self.rows) or any(not self.rows[i]["selectable"] for i in indices):
+            self.message.setText("请选择当前工步中的焊缝，并至少保留一条。")
+            return
+        self.set_rows([row for i, row in enumerate(self.rows) if i not in indices])
+
+    def set_rows(self, rows, *, record=True):
+        if self.rows == rows:
+            return
+        if record:
+            self.history.append(self.rows)
+            self.history = self.history[-50:]
+        self.rows = deepcopy(rows)
+        self.revision += 1
+        if self.welding:
+            self.scope_changed.emit(self.rows)
+        self._display()
+
+    def undo_last(self):
+        if self.history and self.gate:
+            self.set_rows(self.history.pop(), record=False)
+
+    def _display(self):
+        weld = self.welding
+        self.flipped = {r["weld_id"] for r in self.rows if r.get("flipped")}
         self.actions.setVisible(weld)
         self.setEnabled(True)
         if weld:
@@ -124,7 +209,11 @@ class ReviewPanel(QWidget):
             header.setSectionResizeMode(1 if weld else 0, QHeaderView.Stretch)
             if self.rows:
                 t.setCurrentCell(0, 1)
-        self.check()
+        self._rendering = True
+        try:
+            self.check()
+        finally:
+            self._rendering = False
         self.row_changed(t.currentRow())
 
     def row_changed(self, i, *_):
@@ -149,8 +238,7 @@ class ReviewPanel(QWidget):
         i = self.table.currentRow()
         if i >= 0:
             ref = self.rows[i]
-            self.mark(False, lambda r: r["position"] == ref["position"] and r["end_wrap"] == ref["end_wrap"]
-                      and abs(r["length_mm"]-ref["length_mm"]) <= max(2., .05*ref["length_mm"]))
+            self.mark(False, lambda r: similar(r, ref))
 
     def flip_selected(self):
         for index in self.table.selectionModel().selectedRows():
@@ -167,7 +255,15 @@ class ReviewPanel(QWidget):
                 item.setText("翻转" if r["weld_id"] in self.flipped else "原向")
                 item.setToolTip(item.text())
             self.changed.emit(set(ids))
-            return dict(enabled_weld_ids=ids, flipped_weld_ids=sorted(self.flipped))
+            live = {r["weld_id"] for r in self.rows}
+            angles = {}
+            for r in self.rows:
+                key = r["weld_id"]
+                change = {k: r[k] for k in ANGLES if r.get(k) != self.initial[key].get(k)}
+                if change and key in ids:
+                    angles[key] = change
+            return dict(enabled_weld_ids=ids, flipped_weld_ids=sorted(self.flipped),
+                        deleted_weld_ids=[key for key in self.initial if key not in live], angle_updates=angles)
         updates = {}
         for i, r in enumerate(self.rows):
             for j, key in enumerate(LIMITS, 1):
@@ -175,19 +271,37 @@ class ReviewPanel(QWidget):
                     v = float(self.table.item(i, j).text())
                 except ValueError:
                     raise ValueError(r["name"]+" 的工艺参数必须是数值") from None
-                if v != r[key]:
+                if v != self.initial[r["weld_id"]][key]:
                     updates.setdefault(r["weld_id"], {})[key] = v
         return dict(updates=updates)
 
     def check(self, *_):
         if not self.gate:
             return
+        if not self._rendering:
+            self.revision += 1
         try:
             with QSignalBlocker(self.table):
-                self.decision = validate(self.gate, self.data, self.read())
+                raw = self.read()
+            if self.welding:
+                enabled = set(raw["enabled_weld_ids"])
+                current = [dict(r, enabled=r["weld_id"] in enabled, flipped=r["weld_id"] in self.flipped)
+                           for r in self.rows]
+            else:
+                current = [dict(self.initial[r["weld_id"]], **raw["updates"].get(r["weld_id"], {}))
+                           for r in self.rows]
+                validate(self.gate, self.data, raw)
+            if current != self.rows:
+                if not self._rendering:
+                    self.history.append(self.rows)
+                    self.history = self.history[-50:]
+                self.rows = current
+            self.undo.setEnabled(bool(self.history))
+            self.decision = validate(self.gate, self.data, raw)
             if self.welding:
                 n = len(self.decision["enabled_weld_ids"])
-                text = f"保留 {n} / {len(self.rows)} 条    ·    剔除 {len(self.rows)-n} 条    ·    翻转 {len(self.flipped)} 条"
+                deleted = len(self.initial)-len(self.rows)
+                text = f"保留 {n} 条  ·  禁用 {len(self.rows)-n} 条  ·  删除 {deleted} 条  ·  翻转 {len(self.flipped)} 条"
             else:
                 text = f"已检查 {len(self.rows)} 条    ·    调整 {len(self.decision['updates'])} 条"
             self.message.setText(text)

@@ -302,17 +302,18 @@ class Viewport(QtInteractor):
         self.frame_actors.append(actor)
 
     def _triad(self, title, origin, basis):
-        length = self.span*.089
+        # Clamp triad size so large/far-coordinate scenes never inflate axes over the workpiece.
+        length = max(60., min(260., self.span*.045))
         for axis, direction, color in zip("XYZ", basis.T, ("#ed3446", "#00975e", "#1673ff")):
-            arrow = pv.Arrow(start=origin, direction=direction, tip_length=.23,
-                             tip_radius=.065, shaft_radius=.018, scale=length)
+            arrow = pv.Arrow(start=origin, direction=direction, tip_length=.22,
+                             tip_radius=.042, shaft_radius=.012, scale=length)
             self.frame_actors.append(self._annotation(arrow, color, layer=self.guides))
-            self._frame_label(axis, origin+direction*length*1.14, color)
-        offset = (0, -54 if title == "Robot Base" else -34)
+            self._frame_label(axis, origin+direction*length*1.12, color)
+        offset = (0, -44 if title == "Robot Base" else -28)
         if title.startswith("Arm-"):
-            offset = (-88, -22) if basis[2, 2] < 0 else (-34, -67)
+            offset = (-78, -20) if basis[2, 2] < 0 else (-30, -56)
         elif title == "WCS / Table":
-            offset = (-54, -40)
+            offset = (-46, -34)
         self._frame_label(" "+title+" ", origin, offset=offset)
 
     def draw_guides(self, project, kin=None, *, kins=None):

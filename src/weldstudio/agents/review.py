@@ -5,9 +5,29 @@ from math import isfinite
 
 from weldstudio.welds.process_library import _rebind_program
 from weldstudio.welds.setups import require_setup_scope
+from .models import WeldReviewDecision
 
 
 LIMITS = {"current_a": (20., 600.), "voltage_v": (10., 60.), "travel_speed_mm_s": (.1, 50.)}
+
+
+ANGLES = {"work_angle_deg": (0., 90.), "travel_angle_deg": (-85., 85.)}
+
+
+def remove_welds(project, ids):
+    """Remove all references while retaining the other seams' rotary targets and Home."""
+    keys = set(ids)
+    if not keys:
+        return
+    if not keys <= {w.id for w in project.welds}:
+        raise ValueError("待删除的焊缝已失效")
+    project.welds[:] = [w for w in project.welds if w.id not in keys]
+    for setup in project.setups:
+        setup.weld_ids[:] = [k for k in setup.weld_ids if k not in keys]
+    for program in project.programs:
+        program.segments[:] = [s for s in program.segments if s.weld_id not in keys]
+        if not any(s.phase == "weld" for s in program.segments):
+            program.segments[:] = [s for s in program.segments if s.phase == "home"]
 
 
 def payload(task, gate):
@@ -25,12 +45,15 @@ def payload(task, gate):
 
 
 def validate(gate, data, decision):
+    if isinstance(decision, WeldReviewDecision):
+        decision = decision.to_dict()
     if not isinstance(decision, dict) or decision.get("gate", gate) != gate:
         raise ValueError("确认关卡或提交格式不正确")
     rows = {r["weld_id"]: r for r in data["welds"]}
     if gate == "weld_review":
-        if set(decision)-{"enabled_weld_ids", "flipped_weld_ids", "gate"}:
+        if set(decision)-{"enabled_weld_ids", "flipped_weld_ids", "deleted_weld_ids", "angle_updates", "gate"}:
             raise ValueError("焊缝确认包含未知操作")
+
         def ids(field):
             items = decision.get(field, [])
             if (not isinstance(items, (list, tuple)) or not all(isinstance(k, str) for k in items)
@@ -44,7 +67,20 @@ def validate(gate, data, decision):
             raise ValueError("请至少勾选一条有效焊缝，再确认继续")
         if not set(flipped) <= set(enabled):
             raise ValueError("只可翻转保留的焊缝")
-        return dict(enabled_weld_ids=enabled, flipped_weld_ids=flipped)
+        deleted = ids("deleted_weld_ids")
+        if set(deleted).intersection(enabled):
+            raise ValueError("不能同时删除和启用同一焊缝")
+        angles = decision.get("angle_updates", {})
+        if not isinstance(angles, dict) or not angles.keys() <= set(enabled):
+            raise ValueError("仅可调整保留的焊缝角度")
+        for fields in angles.values():
+            if not isinstance(fields, dict) or not fields or not fields.keys() <= ANGLES.keys():
+                raise ValueError("角度字段无效")
+            for key, val in fields.items():
+                lo, hi = ANGLES[key]
+                if type(val) not in (float, int) or not lo <= val <= hi:
+                    raise ValueError(f"角度须在 {lo:g} 至 {hi:g} 度之间")
+        return WeldReviewDecision(enabled, flipped, deleted, angles).to_dict()
     if gate != "process_review" or set(decision)-{"gate", "updates"}:
         raise ValueError("工艺确认包含未知操作")
     edits = decision.get("updates", {})
@@ -66,12 +102,18 @@ def validate(gate, data, decision):
 def apply_weld_review(project, decision):
     before = [w.id for w in project.welds if w.enabled]
     enabled, flipped = set(decision["enabled_weld_ids"]), set(decision["flipped_weld_ids"])
+    deleted = set(decision.get("deleted_weld_ids", []))
+    removed = [dict(weld_id=w.id, name=w.name, length_mm=w.length) for w in project.welds if w.id in deleted]
+    remove_welds(project, deleted)
     for weld in project.welds:
         weld.enabled = weld.id in enabled
+        for field, val in decision.get("angle_updates", {}).get(weld.id, {}).items():
+            setattr(weld, field, val)
         if weld.id in flipped:
             weld.flip()
     require_setup_scope(project)
-    return dict(**decision, before_count=len(before), before_ids=before, after_count=len(enabled),
+    return dict(**decision, deleted=removed, deleted_count=len(removed),
+                before_count=len(before), before_ids=before, after_count=len(enabled),
                 excluded_ids=[w.id for w in project.welds if w.id not in enabled],
                 removed_ids=[k for k in before if k not in enabled], added_ids=sorted(enabled-set(before)))
 

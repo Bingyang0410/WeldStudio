@@ -35,6 +35,7 @@ class Preview:
             return
         self.visible = True
         self.stage = event["stage"]
+        self.stage_project = event["project"]
         for trace in self.traces.values():
             v.overlay.RemoveActor(trace)
         self.traces.clear()
@@ -61,6 +62,26 @@ class Preview:
                            for wid, points in v.weld_pick_points.items()}
         elif self.stage == "sequence" and w.agent_workspace.run.execution_mode == "gates":
             v.orient()
+
+    def review_scope(self, rows):
+        """Rebuild from the unedited event so undo also restores picking and far-side traces."""
+        st, v = self.win.station, self.win.viewport
+        project = deepcopy(self.stage_project)
+        scope = {r["weld_id"]: r for r in rows}
+        project.welds[:] = [w for w in project.welds if w.id in scope]
+        for weld in project.welds:
+            row = scope[weld.id]
+            weld.enabled = row["enabled"]
+            if row.get("flipped"):
+                weld.flip()
+            weld.work_angle_deg = row["work_angle_deg"]
+            weld.travel_angle_deg = row["travel_angle_deg"]
+        for actor in self.traces.values():
+            v.overlay.RemoveActor(actor)
+        st.view.replace_welds(project)
+        st.view.update_home(st.axes)
+        self.traces = {wid: v._annotation(line(points), "#027ee5")
+                       for wid, points in v.weld_pick_points.items()}
 
     def mark(self, ids=None):
         """Highlight review rows without mutating the event, source, or worker copy."""

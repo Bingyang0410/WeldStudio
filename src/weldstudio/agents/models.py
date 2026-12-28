@@ -246,3 +246,44 @@ class WorkflowRun(Record):
 
     def node(self, key):
         return self.steps[self.plan.code(key)]
+
+
+Risk = Literal["safe", "modify", "destructive"]
+
+
+@dataclass(frozen=True)
+class AgentAction(Record):
+    tool: str
+    params: dict
+    risk: Risk
+    summary: str
+
+
+@dataclass(frozen=True)
+class ActionPlan(Record):
+    plan_id: str
+    raw_instruction: str
+    source: Literal["strata_llm", "offline_parser"]
+    reasoning: str
+    actions: list[AgentAction]
+    risk_level: Risk
+    preview_lines: list[str]
+    blocked_reasons: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ActionResult(Record):
+    ok: bool
+    executed_actions: list[AgentAction] = field(default_factory=list)
+    receipt_lines: list[str] = field(default_factory=list)
+    undo_available: bool = False
+    undo_token: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class WeldReviewDecision(Record):
+    enabled_weld_ids: list[str]
+    flipped_weld_ids: list[str] = field(default_factory=list)
+    deleted_weld_ids: list[str] = field(default_factory=list)
+    angle_updates: dict = field(default_factory=dict)

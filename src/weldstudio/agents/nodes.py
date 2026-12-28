@@ -15,7 +15,7 @@ from weldstudio.robot import load_robot
 from weldstudio.robot.dual_arm import assign_dual_welds
 from weldstudio.robot.layout import (
     assess_gantry_reach, auto_lay_flat_on_table, bearing_surface, compute_gantry_stationing,
-    compute_reach_envelope,
+    compute_reach_envelope, SADDLE_HEIGHT,
 )
 from weldstudio.robot.platforms import rests_on_surface
 from weldstudio.trajectory.diagnostics import auto_heal_plan, fully_clear
@@ -105,6 +105,34 @@ def workstation(project, options):
     return kind, brand
 
 
+def gantry_details(project):
+    """Describe the installed cell, independently of the host's current cache availability."""
+    arms = []
+    for r in project.robots:
+        source = getattr(project, "_gantry_origin", {}).get((r.id, r.urdf_file), "当前工程内嵌")
+        home = next((pg.home_joints for pg in project.programs if pg.robot_id == r.id),
+                    r.joint_zeros or (0.,)*6)
+        arms.append(dict(model=r.name, source=source, home_deg=list(home)))
+    rail = next(p for p in project.positioners if p.carries_robot and p.kind == "linear_track")
+    height = rail.placement[11]+SADDLE_HEIGHT-bearing_surface(project).top_z
+    return dict(arms=arms, tcp_offset_mm=list(project.cell.tcp_matrix[3:12:4]), beam_height_mm=round(height, 6))
+
+
+def gantry_description(details):
+    def vector(xs):
+        return "("+", ".join(f"{v:g}" for v in xs)+")"
+    arms = details["arms"]
+    lines = []
+    for i, a in enumerate(arms):
+        if i and a == arms[0]:
+            continue
+        label = "双臂" if len(arms) == 2 and arms[0] == arms[1] else f"臂 {i+1}"
+        model = a["model"].removeprefix("中科 1.0 (").removesuffix(")") if a["source"] == "本地缓存" else a["model"]
+        lines.append(f"{label} · {model}（{a['source']}） · Home {vector(a['home_deg'])}°")
+    lines.append(f"TCP 偏移 {vector(details['tcp_offset_mm'])} mm · 梁高 {details['beam_height_mm']:g} mm（相对台面）")
+    return "\n".join(lines)
+
+
 def supervise(t):
     p = t.project
     kind, brand = t.call(workstation, p, t.options, describe=lambda pair: list(pair))
@@ -114,6 +142,9 @@ def supervise(t):
                                describe=lambda k: {"dof": k.dof, "reach_mm": k.reach_mm}) for r in p.robots]
     t.metrics.update(workstation_kind=kind, target_brand=brand, robots=[r.name for r in p.robots],
                      plan=t.context.plan.to_dict())
+    if kind == "dual_gantry_inverted":
+        t.metrics["gantry"] = gantry_details(p)
+        t.note(gantry_description(t.metrics["gantry"]))
     source = "用户指定" if t.options.target_brand else "根据机器人型号选择默认品牌"
     plan = t.context.plan
     t.metrics["profile"] = plan.profile
@@ -205,6 +236,7 @@ def identify(t):
     t.metrics["candidates"] = [
         dict(weld_id=w.id, name=w.name, position=labels[w.id].position_code,
              end_wrap=bool(labels[w.id].end_wrap), length_mm=w.length, enabled=w.enabled,
+             work_angle_deg=w.work_angle_deg, travel_angle_deg=w.travel_angle_deg,
              groove_angle_deg=w.points[len(w.points)//2].groove_angle_deg if w.points else None)
         for w in p.welds]
     t.metrics.update(weld_count=len(p.welds), detected=detect, enabled=sum(w.enabled for w in p.welds),

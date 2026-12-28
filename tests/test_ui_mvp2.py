@@ -109,6 +109,10 @@ def test_play_pause_scrub_step_loop_incremental(window, qtbot):
     assert not t.timer.isActive() and t.frame.t_s == paused
     panel.slider.setValue(panel.slider.maximum()//2)
     assert t.frame.t_s == pytest.approx(s.duration_s*.5) and t.frame.phase == "weld"
+    spans = {seg.phase: (end_s - start_s, x1 - x0) for _, seg, start_s, end_s, x0, x1 in panel.strip.segment_spans()}
+    assert spans["weld"][0] > spans["approach"][0] and spans["weld"][1] > spans["approach"][1]
+    assert abs(panel.strip._x_for_time(t.frame.t_s) - panel.strip.width() / 2) <= 2
+    assert not panel.strip.grab().isNull()
     previous = t.frame.t_s
     panel.step.click()
     assert t.frame.t_s == next(f.t_s for f in s.frames if f.t_s > previous)
