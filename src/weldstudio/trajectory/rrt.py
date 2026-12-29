@@ -54,6 +54,13 @@ def _invalid(scene, limits, q, axes, allowed_pairs):
 
 def check_joint_edge(scene, q_a, q_b, axes_a, axes_b, *, max_step_deg=5., joint_limits=None,
                      allowed_pairs=None, cancel_check=None) -> bool:
+    """Check a complete edge. Public callers never supply or reuse cached verdicts."""
+    return _check_joint_edge(scene, q_a, q_b, axes_a, axes_b, max_step_deg=max_step_deg,
+                             joint_limits=joint_limits, allowed_pairs=allowed_pairs, cancel_check=cancel_check)
+
+
+def _check_joint_edge(scene, q_a, q_b, axes_a, axes_b, *, max_step_deg, joint_limits,
+                      allowed_pairs, cancel_check, _poses=None):
     """Check all commands and subdivisions at <=0.5° or <=5 mm for carrier slides."""
     if not isfinite(max_step_deg) or max_step_deg <= 0:
         raise WeldError("ERR_PROGRAM", "转场采样步长必须为正")
@@ -61,15 +68,34 @@ def check_joint_edge(scene, q_a, q_b, axes_a, axes_b, *, max_step_deg=5., joint_
     x, y = _axes(scene, axes_a), _axes(scene, axes_b)
     limits = _operating_limits(scene.kin, joint_limits)
     pairs = None if allowed_pairs is None else tuple(allowed_pairs)
-    if (cancel_check and cancel_check()) or _invalid(scene, limits, a, x, pairs):
+
+    def invalid(q, axes):
+        if cancel_check and cancel_check():
+            return True
+        if _poses is None:
+            return _invalid(scene, limits, q, axes, pairs)
+        key = (tuple(q), tuple(axes.items()))
+        if key not in _poses:
+            if len(_poses) >= 32768:
+                _poses.clear()
+            _poses[key] = _invalid(scene, limits, q, axes, pairs)
+        return _poses[key]
+
+    if invalid(a, x):
         return False
-    # Subdivide *each* command interval so both the original grid and a denser
-    # check are retained. A different uniform grid alone can skip a command.
+    # Preserve BOTH original grids, including command endpoints. During RRT,
+    # probe the actual middle command first, never an off-grid interpolation.
     previous, external = a, x
-    for q, axes, _ in motion(a, b, x, y, max_step_deg, 1., linear_axes=scene.linear_axes):
+    commands = motion(a, b, x, y, max_step_deg, 1., linear_axes=scene.linear_axes)
+    if _poses is not None:
+        commands = list(commands)
+        q, axes, _ = commands[len(commands)//2]
+        if invalid(q, axes) or invalid(b, y):
+            return False
+    for q, axes, _ in commands:
         for point, pose, _ in motion(previous, q, external, axes, EDGE_CHECK_STEP, 1.,
                                      linear_axes=scene.linear_axes):
-            if (cancel_check and cancel_check()) or _invalid(scene, limits, point, pose, pairs):
+            if invalid(point, pose):
                 return False
         previous, external = q, axes
     return True
@@ -187,11 +213,19 @@ def plan_rrt_connect(scene, q_start, q_goal, axes_start, axes_goal, *, max_step_
         u = node[-1]/travel if travel else 0.
         return {k: blend(xs[k], xg[k], u) for k in xs}
 
+    # Search-local caches. Coordinates are unrounded, edges directed; limits,
+    # exemptions, external interpolation and geometry are fixed for one search.
+    poses, edges = {}, {}
+
     def edge(a, b):
-        # Always use execution order; even the reverse tree sees the same station grid.
-        return check_joint_edge(scene, a[:-1], b[:-1], external(a), external(b),
-                                max_step_deg=max_step_deg, joint_limits=joint_limits,
-                                allowed_pairs=pairs, cancel_check=poll)
+        poll()
+        scene.ensure_current()
+        key = a.tobytes(), b.tobytes()
+        if key not in edges:
+            edges[key] = _check_joint_edge(scene, a[:-1], b[:-1], external(a), external(b),
+                                          max_step_deg=max_step_deg, joint_limits=joint_limits,
+                                          allowed_pairs=pairs, cancel_check=poll, _poses=poses)
+        return edges[key]
 
     def unpack(path):
         return tuple(tuple(node[:-1].tolist()) for node in path), tuple(external(node) for node in path)

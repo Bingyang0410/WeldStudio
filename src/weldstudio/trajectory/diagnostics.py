@@ -172,6 +172,7 @@ class PlanDiagnosis:
     recommended_actions: tuple[str, ...]
     affected_weld_ids: tuple[str, ...]
     station_summaries: dict[int, str]
+    planning_details: dict | None = None
 
     @property
     def category(self):
@@ -270,7 +271,12 @@ def diagnose_station(project, frame, kin, station_index=0):
             category = "unreachable"
             excess = _excess(project, kin, frame, d)
             title = "目标位姿不可达" if code == PE_IK_UNREACHABLE else "目标位姿逆解未收敛"
-            if excess > 0:
+            if d.get("reason") == "outside_wrist_envelope":
+                gap = d.get("wrist_gap_mm", d["nearest_distance_mm"])
+                title = f"腕心超出可达包络下界 {gap:.2f} mm"
+            elif d.get("reason") == "search_exhausted":
+                title = f"逆解搜索耗尽（{d.get('seed_count', 0)} 次），尚不能判定物理不可达"
+            elif excess > 0:
                 title += f"，超出约 {excess:.1f} mm"
             else:
                 title += "，位于参考臂展内，需检查姿态与关节约束"
@@ -297,6 +303,31 @@ def diagnose_station(project, frame, kin, station_index=0):
     return tuple(issues)
 
 
+def planning_summary(details):
+    if not details:
+        return ""
+    phase = {"entry_rrt": "进场转场", "return_rrt": "回程转场", "dual_sync": "双臂同步",
+             **_PHASES}.get(details["failed_stage"])
+    reason = {"success": "成功", "start_in_collision": "起点碰撞", "goal_in_collision": "终点碰撞",
+              "cancelled": "已取消", "max_iterations": "迭代耗尽", "not_entered": "未进入"}
+    counts = f"已检 {details['checked_frames']} / {details['total_frames']} 帧"
+    fields = [counts]
+    if phase:
+        fields.append("首个异常 · "+phase)
+    if "rrt_reason" in details:
+        r = details["rrt_reason"]
+        fields.append("RRT "+reason.get(r, r))
+    if details.get("collision_pairs"):
+        fields.append(" ↔ ".join(details["collision_pairs"][0]))
+    trials = details.get("candidates", ())
+    rejected = sum("rejected" in c for c in trials)
+    if rejected:
+        fields.append(f"候选受阻 {rejected}/{len(trials)}")
+    if phase:
+        fields.append("禁止导出")
+    return "    ·    ".join(fields)
+
+
 def fully_clear(solved):
     """Reject incomplete scans, warnings and inconsistencies between samples and frames."""
     if (not solved or solved.cancelled or solved.status != "CLEAR" or not solved.frames
@@ -321,14 +352,15 @@ def diagnose_plan(project, solved, kin, geometry=None) -> PlanDiagnosis:
         prefix = f"#{i:03}  {_PHASES.get(frame.phase, frame.phase)}  {names.get(frame.weld_id, '')}".strip()
         reason = "；".join(dict.fromkeys(e.headline_zh for e in events))
         summaries[i] = prefix+" · "+(reason or ("该站检查通过" if frame.status == "CLEAR" else "该站未通过检查"))
+    details = solved.planning_details
     if fully_clear(solved):
         return PlanDiagnosis("CLEAR", CLEAR_TEXT, "整机规划全部站位安全通过（CLEAR）",
-                             "可导出机器人程序与工艺报表", (), (), (), summaries)
+                             "可导出机器人程序与工艺报表", (), (), (), summaries, details)
     status = "NOT_CHECKED" if solved.cancelled or solved.status == "CLEAR" else solved.status
     if solved.cancelled or not issues:
         title = "规划已取消" if solved.cancelled else "轨迹未完成检查"
         return PlanDiagnosis(status, title+"，请重新执行 F8。", title, "重新执行 F8 全程检查，通过前请勿导出。",
-                             tuple(issues), (), (), summaries)
+                             tuple(issues), (), (), summaries, details)
     priority = ("torch_part_collision", "table_collision", "self_or_pedestal_collision", "fixture_collision",
                 "unreachable", "kinematic_warning")
     first = min(issues, key=lambda e: priority.index(e.category) if e.category in priority else len(priority))
@@ -336,7 +368,7 @@ def diagnose_plan(project, solved, kin, geometry=None) -> PlanDiagnosis:
     ids = tuple(dict.fromkeys(e.weld_id for e in issues if e.weld_id))
     count = len({e.station_index for e in issues})
     summary = f"{count} 个异常站位 · {first.headline_zh}。{first.advice_zh}"
-    return PlanDiagnosis(status, summary, first.headline_zh, first.advice_zh, tuple(issues), actions, ids, summaries)
+    return PlanDiagnosis(status, summary, first.headline_zh, first.advice_zh, tuple(issues), actions, ids, summaries, details)
 
 
 @dataclass(frozen=True)

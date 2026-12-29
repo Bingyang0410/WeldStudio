@@ -133,11 +133,63 @@ class _Surface:
         else:
             self.root = self.lower, self.upper
 
-    def pairs(self, lower, upper):
+    def moving_faces(self, target, rotation, offset, guard):
+        """Cull *groups* of moving triangles against the other local hierarchy.
+
+        Both trees already include EPS. Transform the entire node box, not its
+        centroid alone. Restore mesh order for R-tree witness tie breaking.
+        This is surface-only: closed-solid containment still runs in both directions.
+        """
+        low, high = self.root
+        lower, upper = target.root
+        center = (low+high)*.5 @ rotation.T + offset
+        radius = (high-low)*.5 @ abs(rotation).T + guard
+        i, j = np.nonzero(_overlap((center-radius)[:, None], (center+radius)[:, None], lower, upper))
+        # If the pair is deep in overlap, the regular packed scan is cheaper.
+        if len(i) > 512:
+            return None
+        if not len(i):
+            return i
+        size = self.fanout**len(self.levels)
+        if len(self.levels) > 1:
+            # Each parent pair gives 16 children vs one *specific* target
+            # node. Do not merge separated target boxes into a single slab.
+            lo, hi = self.levels[-1]
+            rows, cols = np.nonzero(np.isfinite(lo[i, :, 0]))
+            low, high = lo[i[rows], cols], hi[i[rows], cols]
+            center = (low+high)*.5 @ rotation.T + offset
+            radius = (high-low)*.5 @ abs(rotation).T + guard
+            selected = _overlap(center-radius, center+radius, lower[j[rows]], upper[j[rows]])
+            i = (i[rows]*self.fanout+cols)[selected]
+            size //= self.fanout
+        indices = (np.unique(i)[:, None]*size+np.arange(size)).ravel()
+        return np.sort(self.order[indices[indices < len(self.order)]])
+
+    def pairs(self, lower, upper, triangles=None, tolerance=None):
         """Descend only overlapping nodes. Infinite empty slots never reach SAT."""
         lo, hi = self.root
         i, j = np.nonzero(_overlap(lower[:, None], upper[:, None], lo, hi))
+        if triangles is not None and len(i):
+            # Large thin plates often have a huge rotated AABB. An entire node
+            # strictly outside the tool-face SAT slab cannot contribute a hit.
+            edge = np.roll(triangles, -1, axis=1)-triangles
+            normals = np.cross(edge[:, 0], edge[:, 1])[:, None]
+            axes = np.concatenate((normals, np.cross(normals, edge)), axis=1)
+            proj = axes @ triangles.transpose(0, 2, 1)
+            slack = tolerance*np.linalg.norm(axes, axis=2)
+            minimum, maximum = proj.min(2)-slack, proj.max(2)+slack
+        parent_lo, parent_hi = self.root
         for lo, hi in reversed(self.levels):
+            if triangles is not None and len(i) > 16:
+                for axis in range(4):
+                    if len(i) <= 16:
+                        break
+                    normal = axes[i, axis]
+                    a, b = parent_lo[j]*normal, parent_hi[j]*normal
+                    inside = ~((np.minimum(a, b).sum(1) > maximum[i, axis]) |
+                               (np.maximum(a, b).sum(1) < minimum[i, axis]))
+                    i, j = i[inside], j[inside]
+            parent_lo, parent_hi = lo.reshape(-1, 3), hi.reshape(-1, 3)
             if not len(i):
                 return i, j
             if len(i) > 16384:
@@ -223,7 +275,8 @@ class Obstacle:
         # The baseline visits blocks of 128 R-tree entries, then tool face,
         # then target face. Resolve ties in that same order on actual contact.
         neighborhood = None
-        if isinstance(tool, Obstacle) and 256 < len(faces) <= 1024:
+        if (isinstance(tool, Obstacle) and 256 < len(faces) <= 1024
+                and len(tool.mesh.faces) == len(faces) and len(surface.tri) < 4096):
             neighborhood = surface.neighborhood(vertices, faces, self._nearby, tool)
         best = ranks = None
         # A wide plate face can span an entire dense robot link. Subdivide
@@ -239,12 +292,13 @@ class Obstacle:
                 mask = _overlap(lower[i], upper[i], surface.lower[j], surface.upper[j])
                 i, j = i[mask], j[mask]
             else:
-                if len(faces) > 256:
+                if len(faces) > 256 or isinstance(tool, Obstacle) and len(tool.mesh.faces) > 256:
                     mask = _overlap(lower, upper, self.bounds[0]-_EPS, self.bounds[1]+_EPS)
                     if not mask.any():
                         continue
                     tri, lower, upper = tri[mask], lower[mask], upper[mask]
-                pairs = surface.pairs(lower, upper)
+                wide = len(surface.tri) >= 4096 and len(faces) <= 2048
+                pairs = surface.pairs(lower, upper, tri, tolerance) if wide else surface.pairs(lower, upper)
                 if pairs is None or len(pairs[0]) > 65536:
                     if stop-start > 1:
                         mid = (start+stop)//2
@@ -309,11 +363,25 @@ class Obstacle:
             guard = _ROUNDING*(self._scale + tool._scale + abs(offset).max())
             if np.any(abs(self.center-center) > self.radius+radius+_EPS+guard):
                 return None
+        faces = np.asarray(mesh.faces)
+        if cached and len(faces) > 4096 and tool._surface is not None and self._surface is not None:
+            selected = tool._surface.moving_faces(self._surface, rotation, offset, guard)
+            if selected is not None:
+                faces = faces[selected]
+                if not len(faces):
+                    # Test both directions with exactly the oracle seed transforms.
+                    # Skip vertex expansion only if even the enclosing boxes rule
+                    # out every seed; otherwise retain the original solid tests.
+                    forward = tool.seeds @ rotation.T+offset
+                    reverse = (self.seeds-offset) @ rotation
+                    if (not _overlap(forward, forward, *self.bounds).any() and
+                            not _overlap(reverse, reverse, *tool.bounds).any()):
+                        return None
         vertices = np.asarray(mesh.vertices) @ rotation.T + offset
         lo, hi = vertices.min(0), vertices.max(0)
         if np.any(self.bounds[0] > hi+_EPS) or np.any(self.bounds[1] < lo-_EPS):
             return None
-        hit = self._surface_hit(vertices, np.asarray(mesh.faces), lo, hi, tool)
+        hit = self._surface_hit(vertices, faces, lo, hi, tool)
         if hit is NotImplemented:
             return self.reference_contact(tool, transform)
         if hit is not None:

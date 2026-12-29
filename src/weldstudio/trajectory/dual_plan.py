@@ -76,6 +76,22 @@ class DualSolvedTrajectory:
     # joint scan merely because the enclosing dataclass still says CLEAR.
     _verified: tuple = field(default=(), repr=False, compare=False)
 
+    checked_frames: int = 0
+    total_frames: int = 0
+
+    @property
+    def planning_details(self):
+        arms = [a.planning_details for a in self.arm_trajectories.values()]
+        errors = [a["first_error"] for a in arms if a["first_error"]]
+        errors.extend(dict(stage="dual_sync", t_s=c.t_s, code=c.code, pairs=c.names) for c in self.conflicts)
+        first = min(errors, key=lambda e: e["t_s"], default=None)
+        stage = first["stage"] if first else ("dual_sync" if self.status != "CLEAR" else None)
+        pairs = {c.names for c in self.conflicts}
+        for a in arms:
+            pairs.update(a["collision_pairs"])
+        return dict(failed_stage=stage, first_error=first, checked_frames=self.checked_frames,
+                    total_frames=self.total_frames, arms=arms, collision_pairs=sorted(pairs))
+
     def _scan_inputs(self):
         paths = []
         for rid in self.robot_ids:
@@ -202,6 +218,8 @@ class SpacetimeCheck:
     min_clearance_mm: float | None
     cancelled: bool
     incomplete: bool
+    checked_frames: int = 0
+    total_frames: int = 0
 
 
 def _pitch(bodies, requested):
@@ -236,6 +254,7 @@ def verify_dual_spacetime(project, arm_trajectories, *, dt_s=.05, min_saddle_gap
     times = {f.t_s for a in arms.values() for f in a.frames}
     times.update(i*dt_s for i in range(floor(duration/dt_s)+1) if i*dt_s <= duration)
     times = sorted(times)
+    total, checked = len(times), 0
     gaps = clearance = inf
     cancelled = False
     incomplete = any(b.scene.missing_links for b in _bodies)
@@ -249,6 +268,8 @@ def verify_dual_spacetime(project, arm_trajectories, *, dt_s=.05, min_saddle_gap
         frames, axes = _frames(arms, t)
         f1, f2 = frames.values()
         incomplete |= f1.joints_deg is None or f2.joints_deg is None
+        if f1.joints_deg is not None and f2.joints_deg is not None and not any(b.scene.missing_links for b in _bodies):
+            checked += 1
 
         def record(code, i, j, point=None, gap=None, **extra):
             pair = left.ids[i], right.ids[j]
@@ -288,7 +309,7 @@ def verify_dual_spacetime(project, arm_trajectories, *, dt_s=.05, min_saddle_gap
     elif cancelled or incomplete:
         clearance = inf
     return SpacetimeCheck(tuple(hits), tuple(times), pitch, gaps if gaps < inf else None,
-                          clearance if clearance < inf else None, cancelled, incomplete)
+                          clearance if clearance < inf else None, cancelled, incomplete, checked, total)
 
 
 def _wait_at_home(arm, until, prefix=None):
@@ -317,7 +338,9 @@ def _wait_at_home(arm, until, prefix=None):
     def shift(attr):
         return (*getattr(prefix, attr, ()), *(i+offset for i in getattr(arm, attr)))
 
+    routes = (*getattr(prefix, "routes", ()), *(dict(r, segment=r["segment"]+offset) for r in arm.routes))
     return replace(arm, frames=frames, report=report, program=program, source_inputs=(),
+                   routes=routes, candidates=(*getattr(prefix, "candidates", ()), *arm.candidates),
                    transitions_retried=shift("transitions_retried"),
                    transitions_lifted=shift("transitions_lifted"), transitions_rrt=shift("transitions_rrt"))
 
@@ -437,7 +460,8 @@ def plan_dual_program(project, kins, *, strategy="spatial_split", welds=None, ge
             ids, arms, allocation, (barrier,) if barrier else (), result.conflicts, result.sample_times_s,
             duration, reference, reference/duration if duration else 0., result.min_saddle_gap_mm,
             result.observed_min_saddle_gap_mm, 0. if state == "COLLISION" else result.min_clearance_mm,
-            state, interrupted, tuple(log), dict(counts), strategy, source)
+            state, interrupted, tuple(log), dict(counts), strategy, source,
+            checked_frames=result.checked_frames, total_frames=result.total_frames)
         if state == "CLEAR":
             return replace(solved, _verified=deepcopy(solved._scan_inputs()))
         return solved

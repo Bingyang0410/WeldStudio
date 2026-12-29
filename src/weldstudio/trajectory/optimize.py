@@ -7,11 +7,13 @@ import numpy as np
 
 from weldstudio.collision.scene import StaticScene, _operating_limits
 from weldstudio.core.models import (
-    PE_JOINT_FLIP, PE_JOINT_WRAP, PE_SINGULARITY, WeldError,
+    PE_IK_UNREACHABLE, PE_JOINT_FLIP, PE_JOINT_WRAP, PE_SINGULARITY, WeldError,
 )
 from weldstudio.robot.limits import manipulability_ratio
-from .plan import plan_program
-from .program import cell_mounts
+from weldstudio.robot.kinematics import wrist_branch_candidates
+from weldstudio.robot.layout import TRACKING_STEP_MM, carrier_tracking, compute_gantry_stationing
+from .plan import _offset, plan_program, screen_branch, weld_targets
+from .program import cell_mounts, home_axes
 
 WARNINGS = frozenset((PE_JOINT_FLIP, PE_JOINT_WRAP, PE_SINGULARITY))
 
@@ -27,6 +29,7 @@ class AngleCandidate:
     max_joint_delta_deg: float
     score: float
     stations: int
+    rejection: dict | None = None
 
     @property
     def rank(self):
@@ -74,6 +77,36 @@ def _quality(kin, limits, frames, nominal_distance):
     return ratio, margin, delta, score
 
 
+def _probe_angle(scene, weld, approach_mm, step_mm, stop):
+    """For automatic rails probe both wrist starts before a costly full scan.
+
+    These sparse results can only eliminate an angle from this bounded search.
+    Never count their points as verified stations or promote them as a path.
+    """
+    project, kin = scene.project, scene.kin
+    from .program import pass_weld, weld_runs
+    _, _, _, spec = next(iter(weld_runs(project, [weld])))
+    seam = pass_weld(weld, spec)
+    poses = weld_targets(project, seam, min(step_mm, 10.))
+    tr = carrier_tracking(project, kin, poses)
+    if tr is not None and step_mm > TRACKING_STEP_MM:
+        poses = weld_targets(project, seam, TRACKING_STEP_MM)
+        tr = carrier_tracking(project, kin, poses)
+    axes = {**home_axes(project), **compute_gantry_stationing(project, [weld], kin)[0]}
+    stations = [axes]*len(poses) if tr is None else [{**axes, scene.carrier.id: (x,)} for x in tr]
+    tcp = _offset(poses[0][1], approach_mm)
+    target = np.linalg.inv(scene.base_at(stations[0])) @ tcp @ np.linalg.inv(scene.flange_tcp)
+    home = scene.robot.joint_zeros or (0.,)*kin.dof
+    starts = wrist_branch_candidates(kin, target, prev_q=home)
+    if not starts:
+        return dict(stage="approach", reason=PE_IK_UNREACHABLE, pairs=[])
+    for cand in starts:
+        risk = screen_branch(scene, cand.q_deg, tcp, poses, stations, approach_mm, stop)
+        if not risk:
+            return None
+    return risk
+
+
 def optimize_torch_angles(project, robot_model, kin, weld, *, work_angle_range=(25., 80.),
                           travel_angle_range=(-25., 25.), positioner_joints=None, joint_limits=None,
                           static_scene=None, mounts=None, approach_mm=30., step_mm=10., seed=20261223,
@@ -110,6 +143,11 @@ def optimize_torch_angles(project, robot_model, kin, weld, *, work_angle_range=(
     work, travel = (np.linspace(*b, n) for b, n in zip(bounds, (5, 3)))
     # Sample across the work-angle span before testing the outer travel angles.
     queue = [center, *((a, center[1]) for a in work), *product(work, travel)]
+    screening = (scene.carrier is not None and scene.carrier.kind == "linear_track"
+                 and not positioner_joints and not mounts and not scene.mounts and max_evaluations > 1)
+    if screening:
+        scene.ensure_current()
+        queue = [center, *((a, center[1]) for a in (25., 38.75, 55., 65.) if lo[0] <= a <= hi[0]), *queue[1:]]
     step = (hi-lo)/[8., 4.]
     while len(records) < max_evaluations:
         if cancel_check and cancel_check():
@@ -128,6 +166,16 @@ def optimize_torch_angles(project, robot_model, kin, weld, *, work_angle_range=(
             continue
         seen.add(angles)
         candidate = replace(weld, work_angle_deg=angles[0], travel_angle_deg=angles[1])
+        if screening and records:
+            risk = _probe_angle(scene, candidate, approach_mm, step_mm, cancel_check or (lambda: False))
+            if cancel_check and cancel_check():
+                return cancelled()
+            if risk:
+                records.append(AngleCandidate(*angles, "NOT_CHECKED", {risk["reason"]: 1},
+                                              0., 0., 0., 0., 0, rejection=risk))
+                if progress_cb:
+                    progress_cb(len(records), max_evaluations)
+                continue
         solved = plan_program(project, robot_model, kin, [candidate], approach_mm=approach_mm,
                               positioner_joints=positioner_joints, joint_limits=joint_limits,
                               static_scene=scene, mounts=mounts, step_mm=step_mm, use_rrt=False,
@@ -140,8 +188,8 @@ def optimize_torch_angles(project, robot_model, kin, weld, *, work_angle_range=(
                                       *quality, len(solved.frames)))
         if progress_cb:
             progress_cb(len(records), max_evaluations)
-    best = min(records, key=lambda item: item.rank)
-    feasible = best.rank[0] == 0 and best.status in ("CLEAR", "WARNING")
+    best = min((r for r in records if r.rejection is None), key=lambda item: item.rank)
+    feasible = best.rank[0] == 0 and best.status == "CLEAR"
     return AngleOptimizationResult(feasible, "success" if feasible else "no_feasible_candidate",
                                    best.work_angle_deg, best.travel_angle_deg, best.min_manipulability,
                                    best.min_joint_margin, best.code_counts, tuple(records))

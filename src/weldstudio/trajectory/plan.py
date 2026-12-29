@@ -7,10 +7,10 @@ import numpy as np
 
 from weldstudio.collision import torch
 from weldstudio.collision.scene import (
-    CarrierMotion, Station, StaticScene, scan_stations, _add_wraps, _configuration, _scene,
+    CarrierMotion, Station, StaticScene, scan_stations, _add_wraps, _configuration, _scene, probe_contacts,
 )
 from weldstudio.core.models import (
-    CollisionReport, CollisionSample, CorrectionResult, Diagnostic, IDENTITY, PE_JOINT_FLIP,
+    CollisionReport, CollisionSample, CorrectionResult, Diagnostic, IDENTITY, PE_COLLISION, PE_JOINT_FLIP,
     PE_JOINT_WRAP, PE_JOINT_LIMIT, PE_IK_NO_CONVERGE, PE_SINGULARITY,
     PE_NOT_CHECKED, Program, WeldError,
 )
@@ -73,6 +73,13 @@ class SolvedTrajectory:
     carrier: CarrierMotion | None = field(default=None, repr=False, compare=False)
     checked_axes: tuple = field(default=(), repr=False, compare=False)
 
+    routes: tuple = field(default=(), compare=False)
+    candidates: tuple = field(default=(), compare=False)
+
+    @property
+    def planning_details(self):
+        return scan_details(self.report.samples, self.frames, self.routes, self.candidates, self.cancelled)
+
     def base_at(self, axes):
         return self.base if self.carrier is None else self.carrier.delta(axes) @ self.base
 
@@ -104,6 +111,36 @@ class SolvedTrajectory:
         return self.report.status
 
 
+def _contact_names(event):
+    # Older diagnostics may contain only body keys without UI display names.
+    return tuple(event.detail.get("names") or event.detail.get("pair") or ())
+
+
+def scan_details(samples, frames, routes=(), candidates=(), cancelled=False):
+    """Derive evidence from published samples, separate from rejected trial paths."""
+    checked = 0
+    first = None
+    pairs = set()
+    for index, (s, frame) in enumerate(zip(samples, frames, strict=True)):
+        checked += int(s.joints is not None and PE_NOT_CHECKED not in s.codes)
+        stage = {"transition": "entry_rrt", "park": "return_rrt"}.get(frame.phase, frame.phase)
+        for d in s.diagnostics:
+            if d.code == PE_COLLISION and (pair := _contact_names(d)):
+                pairs.add(pair)
+            if first is None:
+                if frame.phase == "transition" and d.code.startswith("PE_IK_"):
+                    stage = "approach"
+                first = dict(index=index, t_s=frame.t_s, stage=stage, code=d.code, details=d.detail,
+                             segment=frame.segment_index)
+    reason = "cancelled" if cancelled else "not_entered"
+    if not cancelled and routes:
+        relevant = [r for r in routes if first and r["segment"] == first["segment"]]
+        reason = (relevant or routes)[-1]["reason"]
+    return dict(checked_frames=checked, total_frames=len(frames), first_error=first,
+                failed_stage=first["stage"] if first else None, collision_pairs=sorted(pairs),
+                rrt_reason=reason, routes=routes, candidates=candidates)
+
+
 def _offset(matrix, distance):
     pose = matrix.copy()
     pose[:3, 3] += pose[:3, 2]*distance
@@ -132,6 +169,44 @@ def _global_samples(samples, kin):
     _add_wraps(kin, samples)
 
 
+def screen_branch(scene, start_q, approach_tcp, poses, stations, retract_mm, stop):
+    """Fast negative evidence only. Never approves a motion or substitutes a sample."""
+    if start_q is None:
+        return None
+    n = len(poses)
+    probes = [("approach", approach_tcp, stations[0])]
+    probes.extend(("weld", poses[i][1], stations[i]) for i in sorted({0, n//2, n-1}))
+    probes.append(("retract", _offset(poses[-1][1], retract_mm), stations[-1]))
+    q = start_q
+    inv_tcp = np.linalg.inv(scene.flange_tcp)
+    for i, (phase, tcp, axes) in enumerate(probes):
+        if stop():
+            return None
+        placement = scene.placement(axes)
+        if i:
+            goal = np.linalg.inv(scene.base_at(placement=placement)) @ tcp @ inv_tcp
+            result = solve_ik(scene.kin, goal, prev_q=q, retry=False)
+            if result.solution is None or result.diagnostics:
+                # A sparse warm start can miss a solution reached on the full grid.
+                continue
+            q = result.solution.q_deg
+        hits = probe_contacts(scene, q, placement)
+        if hits:
+            return dict(stage=phase, reason=PE_COLLISION, pairs=[h.names for h in hits], q=q)
+    return None
+
+
+def alternate_stations(scene, stations):
+    """Translate the complete automatic saddle profile, preserving every sampled delta."""
+    axis = scene.carrier.axes[0]
+    key = scene.carrier.id
+    lo, hi = axis.operating_limit
+    original = [s[key][0] for s in stations]
+    for delta in (-150., 150.):
+        if lo <= min(original)+delta and max(original)+delta <= hi:
+            yield delta, [{**s, key: (x+delta,)} for s, x in zip(stations, original)]
+
+
 class _Planner:
     def __init__(self, scene, program, max_step, speed, limits, cancel_check, progress_cb, *,
                  use_rrt=True, rrt_seed=20261223, rrt_max_iters=600, step_mm=10.):
@@ -140,6 +215,8 @@ class _Planner:
         self.limits, self.stop, self.progress = limits, cancel_check, progress_cb
         self.samples, self.metadata = [], []
         self.retried, self.lifted, self.rrt = [], [], []
+        self.routes, self.candidates = [], []
+        self.defer_search = False
         self.use_rrt, self.rrt_seed, self.rrt_max_iters = use_rrt, rrt_seed, rrt_max_iters
         self.step_mm = min(10., step_mm)
         self.cancelled = False
@@ -308,11 +385,13 @@ class _Planner:
             q, axes = goal, target_axes
         return route
 
-    def detour(self, end_q, axes, tcp):
+    def detour(self, index, end_q, axes, tcp):
         result = plan_rrt_connect(self.scene, self.previous, end_q, self.axes, axes,
                                   max_step_deg=self.max_step, max_iters=self.rrt_max_iters,
                                   joint_limits=self.limits, seed=self.rrt_seed,
                                   cancel_check=self.cancelled_now)
+        self.routes.append(dict(segment=index, entered=True, iterations=result.iterations,
+                                reason="max_iterations" if result.reason == "max_iters_exceeded" else result.reason))
         if not result.success:
             return None
         waypoints = [(q, x, world_tcp(self.scene.kin, q, self.scene.base_at(x), self.scene.flange_tcp))
@@ -345,6 +424,13 @@ class _Planner:
         route = self.fast_route([(end_q, axes, tcp)])
         if any(s.hits for s in route[2]) and not self.cancelled_now():
             self.retried.append(index)
+            # Neither a via point nor an RRT can repair a colliding fixed endpoint.
+            blocked = ("start_in_collision" if self.samples[-1].hits else
+                       "goal_in_collision" if route[2][-1].hits else None)
+            if blocked or self.defer_search:
+                self.routes.append(dict(segment=index, entered=False, reason=blocked or "not_entered"))
+                self.append(index, *route)
+                return
             start = np.reshape(self.samples[-1].matrix, (4, 4))
             via = tcp.copy()
             via[:3, 3] = (start[:3, 3]+tcp[:3, 3])*.5
@@ -358,7 +444,7 @@ class _Planner:
                     route = alternate
                     self.lifted.append(index)
             if self.use_rrt and any(s.hits for s in route[2]) and not self.cancelled_now():
-                verified = self.detour(end_q, axes, tcp)
+                verified = self.detour(index, end_q, axes, tcp)
                 if verified is not None:
                     route = verified
                     self.rrt.append(index)
@@ -429,56 +515,116 @@ class _Planner:
                     if travel.max() > TRACKING_STEP_MM+1e-7:
                         raise WeldError("ERR_PROGRAM", "焊中地轨步长超限")
                     durations = np.maximum(durations, travel/TRACKING_SPEED_MM_S)
-                self.append(index+j, requests, durations, notify=j != 3 or len(cands) < 2)
+                self.append(index+j, requests, durations, notify=j != 3 or len(cands) < 2 or bool(park))
 
-        if len(cands) < 2:
-            run_seam(cands[0].q_deg if cands else None)
-            return
+            if park:
+                home = home_axes(self.scene.project)
+                q = tuple(joint_vector(self.scene.kin, park.joints).tolist())
+                pose = world_tcp(self.scene.kin, q, self.scene.base_at(home), self.scene.flange_tcp)
+                self.transition(index+4, pose, home, q)
 
+        park = self.program.segments[-1] if (index+5 == len(self.program.segments)
+                                             and self.program.segments[-1].phase == "park") else None
         snap = self._snapshot_state()
-        run_seam(cands[0].q_deg)
-        seam_samples = [
-            sample for (_, seg_i, _), sample in zip(self.metadata[snap[1]:], self.samples[snap[0]:])
-            if seg_i != index
-        ]
-        wrist = {joint.name for joint in self.scene.kin.active[3:6]}
-        has_wrist_issue = any(
-            (d.code in (PE_JOINT_FLIP, PE_JOINT_WRAP, PE_JOINT_LIMIT) and d.detail.get("joint") in wrist)
-            or (d.code == PE_SINGULARITY and d.detail.get("type") == "wrist")
-            or d.code == PE_IK_NO_CONVERGE
-            for s in seam_samples for d in s.diagnostics
-        )
-        # Retry with the alternate wrist branch only when approach/weld/retract hit a wrist issue.
-        if has_wrist_issue and not self.cancelled_now():
-            first_score = self._seam_score(self.samples[snap[0]:])
-            first_end = (
-                list(self.samples[snap[0]:]),
-                list(self.metadata[snap[1]:]),
-                self.previous,
-                dict(self.axes),
-                self.time,
-                list(self.retried[snap[5]:]),
-                list(self.lifted[snap[6]:]),
-                list(self.rrt[snap[7]:]),
-            )
+        route_start = len(self.routes)
+        baseline = stations
+
+        def reset():
             self._restore_state(snap)
-            run_seam(cands[1].q_deg)
-            alt_score = self._seam_score(self.samples[snap[0]:])
-            if self.cancelled_now():
-                # Neither speculative suffix is a completed check. Keep the earlier
-                # accepted prefix and materialize cancelled stations for this run.
-                self._restore_state(snap)
+            del self.routes[route_start:]
+            self.defer_search = False
+
+        def trial(q, branch, delta, primary):
+            risk = None
+            if self.use_rrt and q is not None and not self.cancelled:
+                risk = screen_branch(self.scene, q, approach_start, poses, stations,
+                                     retract.approach_mm, self.cancelled_now)
+            record = dict(weld=seam.name, branch=branch, offset_mm=delta, screen=risk)
+            self.candidates.append(record)
+            if risk and not primary:
+                record.update(rejected="probe_collision", pairs=risk["pairs"])
+                return False
+            self.defer_search = bool(risk)
+            run_seam(q)
+            self.defer_search = False
+            samples = self.samples[snap[0]:]
+            # Sparse IK may land on a different root. If detailed welding was
+            # clean, never let the probe suppress a feasible transfer search.
+            if risk and not self.cancelled and not any(
+                    s.hits for s, (_, i, _) in zip(samples, self.metadata[snap[1]:])
+                    if index < i <= index+3) and any(s.hits for s in samples):
+                reset()
+                run_seam(q)
+                samples = self.samples[snap[0]:]
+            record["routes"] = self.routes[route_start:]
+            first = next((s for s in samples if s.codes), None)
+            if first:
+                record.update(rejected=first.codes[0], pairs=sorted({_contact_names(d) for s in samples
+                              for d in s.diagnostics if d.code == PE_COLLISION}))
+            return first is None and not self.cancelled
+
+        def alternatives():
+            if len(cands) > 1:
+                yield 0., baseline, cands[1:]
+            if automatic and self.use_rrt:
+                for offset, positions in alternate_stations(self.scene, baseline):
+                    reset()
+                    starts = self._wrist_candidates(approach_start, poses, positions)
+                    if not starts:
+                        self.candidates.append(dict(weld=seam.name, offset_mm=offset, rejected="approach_ik"))
+                    yield offset, positions, starts
+
+        primary = cands[0].q_deg if cands else None
+        if trial(primary, 0, 0., True) or self.cancelled:
+            self.report_progress(index+3)
+            return
+        original = self.samples[snap[0]:]
+        wrist = {j.name for j in self.scene.kin.active[3:6]}
+        retry_wrist = any(
+            (d.code in (PE_JOINT_FLIP, PE_JOINT_WRAP, PE_JOINT_LIMIT) and d.detail.get("joint") in wrist)
+            or (d.code == PE_SINGULARITY and d.detail.get("type") == "wrist") or d.code == PE_IK_NO_CONVERGE
+            for s, (_, i, _) in zip(original, self.metadata[snap[1]:]) if index < i <= index+3
+            for d in s.diagnostics)
+        retry_collision = self.use_rrt and any(s.hits for s in original)
+        if not (retry_wrist or retry_collision) or self.previous is None and not cands:
+            self.report_progress(index+3)
+            return
+        # Preserve the full diagnostic path on failure, never splice a clear
+        # endpoint into a different approach or carry over an old RRT verdict.
+        saved = (original, self.metadata[snap[1]:], self.previous, self.axes, self.time,
+                 self.retried[snap[5]:], self.lifted[snap[6]:], self.rrt[snap[7]:], self.routes[route_start:])
+        accepted = False
+        for delta, stations, starts in alternatives():
+            for branch, start_pose in enumerate(starts, int(not delta)):
+                reset()
+                if self.cancelled_now():
+                    break
+                if trial(start_pose.q_deg, branch, delta, False):
+                    accepted = True
+                    if delta:
+                        self.tracked = True
+                    break
+                if retry_wrist and not delta and len(self.samples) > snap[0] and not self.cancelled:
+                    alt = self.samples[snap[0]:]
+                    if self._seam_score(alt) < self._seam_score(saved[0]):
+                        saved = (alt, self.metadata[snap[1]:], self.previous, self.axes, self.time,
+                                 self.retried[snap[5]:], self.lifted[snap[6]:],
+                                 self.rrt[snap[7]:], self.routes[route_start:])
+            if accepted or self.cancelled:
+                break
+        if not accepted:
+            reset()
+            if self.cancelled:
+                stations = baseline
                 run_seam(None)
-            elif alt_score >= first_score:
-                self._restore_state(snap)
-                self.samples.extend(first_end[0])
-                self.metadata.extend(first_end[1])
-                self.previous = first_end[2]
-                self.axes = first_end[3]
-                self.time = first_end[4]
-                self.retried.extend(first_end[5])
-                self.lifted.extend(first_end[6])
-                self.rrt.extend(first_end[7])
+            else:
+                samples, metadata, self.previous, self.axes, self.time, retried, lifted, rrt, routes = saved
+                self.samples.extend(samples)
+                self.metadata.extend(metadata)
+                self.retried.extend(retried)
+                self.lifted.extend(lifted)
+                self.rrt.extend(rrt)
+                self.routes.extend(routes)
         self.report_progress(index+3)
 
     def finish(self, source_inputs):
@@ -495,7 +641,8 @@ class _Planner:
         return SolvedTrajectory(self.program, tuple(frames), CollisionReport(self.program.id, self.samples),
                                 self.scene.kin, self.scene.base, self.scene.flange_tcp, self.cancelled,
                                 tuple(self.retried), tuple(self.lifted), source_inputs, tuple(self.rrt),
-                                carrier=self.scene.carrier_motion, checked_axes=checked_axes)
+                                carrier=self.scene.carrier_motion, checked_axes=checked_axes,
+                                routes=tuple(self.routes), candidates=tuple(self.candidates))
 
 
 def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_speed_mm_s=None,
@@ -605,9 +752,5 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
         fast = weld.length/planner.step_mm > 32 if use_dls is None else use_dls
         with dls_mode(fast):
             planner.weld(1+4*i, weld, axes, pass_index, spec, automatic=automatic)
-    if park:
-        q = tuple(joint_vector(kin, segments[-1].joints).tolist())
-        tcp = world_tcp(kin, q, scene.base_at(home_axes(project)), scene.flange_tcp)
-        planner.transition(len(segments)-1, tcp, home_axes(project), q)
     return replace(planner.finish(source_inputs), correction=correction,
                    correction_weld_ids=correction_weld_ids)

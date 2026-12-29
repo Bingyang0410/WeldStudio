@@ -217,11 +217,11 @@ class StaticScene:
             if key in self.indices or mesh.is_empty or not np.isfinite(mesh.vertices).all():
                 raise WeldError("ERR_SCENE", key)
             self.indices[key] = Obstacle(mesh)
-            if key == "fixture:"+ENV_GANTRY:
-                # The bridge AABB encloses the entire working volume. Only
-                # reject disjoint component boxes when every face is covered.
+            if key == "fixture:"+ENV_GANTRY or key.startswith("part:"):
+                # A bridge or a stiffened assembly may enclose mostly empty
+                # space. Only prune when closed components cover every face.
                 obstacle = self.indices[key]
-                if sum(len(s.faces) for s in obstacle.solids) == len(mesh.faces):
+                if len(obstacle.solids) > 1 and sum(len(s.faces) for s in obstacle.solids) == len(mesh.faces):
                     bounds = np.asarray([s.bounds for s in obstacle.solids])
                     obstacle.bridge_boxes = (bounds.mean(axis=1), (bounds[:, 1]-bounds[:, 0])*.5)
             self.names[key] = name
@@ -440,6 +440,12 @@ def build_dual_home_world(project, kins, geometry=None, axes=None):
     return replace(shared, robot_links=tuple(links), torch=tuple(torches), allowed_pairs=frozenset(allowed))
 
 
+def probe_contacts(scene, q, placement):
+    """Check a speculative pose with exactly the full scene's pair policy."""
+    scene.ensure_current()
+    return check_world(_assemble(scene, q, placement))
+
+
 def check_dual_home_clear(project, kins, geometry=None, axes=None):
     """Return True only when the shared Home snapshot has no collision."""
     return not check_world(build_dual_home_world(project, kins, geometry, axes))
@@ -469,8 +475,8 @@ def check_world(world, allowed_pairs=None) -> list[CollisionHit]:
         left, right = bodies[a], bodies[b]
         if _pair(left.key, right.key) in allowed:
             continue
-        if not reference and "fixture:"+ENV_GANTRY in (left.key, right.key):
-            idx, other = (a, b) if left.key == "fixture:"+ENV_GANTRY else (b, a)
+        if not reference:
+            idx, other = (a, b) if hasattr(left.obstacle, "bridge_boxes") else (b, a)
             boxes = getattr(bodies[idx].obstacle, "bridge_boxes", None)
             if boxes is not None:
                 if idx not in bridge_boxes:

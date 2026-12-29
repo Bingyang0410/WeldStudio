@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
 from weldstudio.core.models import DUAL_PE_CODES
-from weldstudio.trajectory.diagnostics import dual_explanation
+from weldstudio.trajectory.diagnostics import dual_explanation, planning_summary
 from weldstudio.robot.platforms import ENV_TABLE, ENV_RISERS, is_platform
 from .properties import button
 
@@ -42,6 +42,11 @@ class DiagnosisBar(QFrame):
         line.addWidget(self.title, 1)
         line.addWidget(self.details)
         column.addLayout(line)
+        self.trace = QLabel()
+        self.trace.setTextFormat(Qt.PlainText)
+        self.trace.setWordWrap(True)
+        self.trace.setStyleSheet("font-size:13px;color:#244462;font-weight:600")
+        column.addWidget(self.trace)
         row = QHBoxLayout()
         self.advice = QLabel()
         self.advice.setTextFormat(Qt.PlainText)
@@ -80,6 +85,7 @@ class DiagnosisBar(QFrame):
         self.title.setText(title)
         self.title.setToolTip(title)
         self.details.clear()
+        self.trace.hide()
         self.advice.setText(advice)
         self.advice.setToolTip(advice)
         for key, control in self.buttons.items():
@@ -105,6 +111,15 @@ class DiagnosisBar(QFrame):
             self.message("CLEAR", title, advice, "clear")
         else:
             self.message(solved.status, "双臂联合检查未通过", solved.resolution_log[-1], "error")
+
+        self.show_trace(solved.planning_details)
+
+    def show_trace(self, details):
+        text = planning_summary(details)
+        self.trace.setText(text)
+        self.trace.setVisible(bool(text))
+        if text:
+            self.trace.setToolTip("\n".join([text, *(" ↔ ".join(pair) for pair in details["collision_pairs"])]))
 
     def available(self, diagnosis):
         if not diagnosis or not diagnosis.recommended_actions:
@@ -139,6 +154,7 @@ class DiagnosisBar(QFrame):
         tone = "clear" if clear else "error" if diagnosis.status == "COLLISION" else "warning"
         self.message(badge, headline, issue.advice_zh if issue else diagnosis.advice_zh,
                      tone, actions=self.available(diagnosis))
+        self.show_trace(diagnosis.planning_details)
         if station is not None:
             self.title.setToolTip(diagnosis.station_summaries[station])
             if issue and issue.contact_mm is not None:

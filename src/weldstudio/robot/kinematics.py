@@ -296,6 +296,15 @@ def _warm_dls(kin, target, previous, budget, jump_deg):
     return None
 
 
+def recovery_seeds(kin):
+    """Opposite shoulder and folded-elbow starts, never changes to Home or joint bounds."""
+    if kin.dof != 6 or any(j.kind == "prismatic" for j in kin.active):
+        return []
+    patterns = [(side*90., 115., -183., 0., -40., side*90.) for side in (1., -1.)]
+    return [tuple(min(j.upper, max(j.lower, q)) for j, q in zip(kin.active, seed))
+            for seed in patterns]
+
+
 def solve_ik(kin: RobotKin, target_flange_matrix, seeds_deg=None, *, prev_q=None,
              optimizer_budget=DEFAULT_BUDGET, jump_deg=30., penalty=.01,
              retry=True, use_dls=None) -> IKResult:
@@ -312,7 +321,8 @@ def solve_ik(kin: RobotKin, target_flange_matrix, seeds_deg=None, *, prev_q=None
     if wrist_gap > POSITION_MM:
         reference = previous if previous is not None else (kin.model.joint_zeros or (0.,)*kin.dof)
         detail = _outside(kin, target, reference, wrist_gap).detail
-        detail.update(reason="outside_wrist_envelope", distance_kind="wrist_lower_bound")
+        detail.update(reason="outside_wrist_envelope", distance_kind="wrist_lower_bound",
+                      wrist_gap_mm=wrist_gap, reference_residual_mm=detail["residual_mm"])
         return IKResult(None, (Diagnostic(PE_IK_UNREACHABLE, detail),), 0)
 
     attempts = []
@@ -336,12 +346,21 @@ def solve_ik(kin: RobotKin, target_flange_matrix, seeds_deg=None, *, prev_q=None
     if retry and not any(s.converged for s in attempts):
         expanded = list(dict.fromkeys([*seeds, *default_seeds(kin)]))
         attempts.extend(ik_all(kin, target, expanded, optimizer_budget=2*optimizer_budget))
+    fallback = []
+    if expanded and previous is not None and not any(s.converged for s in attempts):
+        # Preserve the ordinary branch and cold-start budget. Retry only failed
+        # continuation searches, with the same residual and mechanical checks.
+        fallback = [seed for seed in recovery_seeds(kin) if seed not in expanded]
+        for seed in fallback:
+            result = _candidate(kin, target, seed, 2*optimizer_budget)
+            attempts.append(replace(result, detail=dict(result.detail, recovery_seed_deg=seed,
+                                                        seed_count=len(attempts)+1)))
     valid = [s for s in attempts if s.converged]
     if not valid:
         closest = min(attempts, key=lambda s: s.residual_mm)
         exhausted = len(expanded) > 1 and any(np.isfinite(s.residual_mm) for s in attempts)
         code = PE_IK_UNREACHABLE if exhausted else PE_IK_NO_CONVERGE
-        detail = dict(closest.detail, seed_count=len(attempts),
+        detail = dict(closest.detail, seed_count=len(attempts), recovery_seeds=len(fallback),
                       optimizer_budget=optimizer_budget*(2 if retry else 1),
                       reason="search_exhausted" if exhausted else "no_convergence",
                       distance_kind="best_attempt_estimate")
