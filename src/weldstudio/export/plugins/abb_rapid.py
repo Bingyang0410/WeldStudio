@@ -6,7 +6,7 @@ from scipy.spatial.transform import Rotation
 
 from weldstudio.core.models import WeldError
 from .common import (check_options, draft_lines, dual_header, setup_header, sync_at, external_values, controller_name, number,
-                     pass_label, process_numbers, result, schedule_label, timestamp_utc)
+                     pass_label, process_numbers, result, schedule_label, timestamp_utc, motion_notes, coordination_enabled)
 
 
 def _vector(values, digits=9):
@@ -46,8 +46,13 @@ def _schedules(schedules):
         yield f"PERS welddata weld{k} := [{speed},0,[{k},0,0,0,0,0,0,0,0],{off}];"
         if proc.weave:
             width = number(proc.weave_width_mm)
-            yield f"! Weave width {width} mm - verify pattern and pitch"
-            yield f"PERS weavedata weave{k} := [1,1,2,{width},0,0,0,0,0,0,0,0,0,0,0];"
+            yield "! weavedata: type, mode, shape, amplitude mm, radius mm, dwell s, Hz, reserved"
+            shape_id = {"zigzag": 1, "sinusoid": 2, "circular": 2}.get(proc.weave_pattern, 1)
+            yield f"! WEAVE {k}: shape {proc.weave_pattern} width {width} mm freq {number(proc.weave_frequency_hz)} Hz dwell {number(proc.weave_dwell_s)} s"
+            # Keep the legacy human-readable marker alongside the structured
+            # controller contract so old reports remain searchable.
+            yield f"! Weave width {width} mm"
+            yield f"PERS weavedata weave{k} := [1,1,{shape_id},{width}, {number(proc.weave_shape_mm)}, {number(proc.weave_dwell_s)}, {number(proc.weave_frequency_hz)},0,0,0,0,0,0,0,0];"
 
 
 def _delay(seconds):
@@ -59,6 +64,8 @@ def _delay(seconds):
 
 def _moves(ir, mode, schedules, speeds, tool):
     for pt in ir.points:
+        for row in motion_notes(ir, pt, "ABB"):
+            yield "! "+row
         if pt.phase != "weld":
             joint = pt.motion_type == "joint" or mode == "joint"
             op = "MoveAbsJ j" if joint else "MoveL p"
@@ -83,7 +90,9 @@ def _moves(ir, mode, schedules, speeds, tool):
             yield "ArcLStart "+args
             if proc.arc_start_s:
                 yield f"! WaitTime {_delay(proc.arc_start_s)}; verify ignition delay in seam data"
-        if pt.arc_event == "none":
+        if pt.dwell_s:
+            yield f"WaitTime {_delay(pt.dwell_s)};"
+        elif pt.arc_event == "none":
             yield "ArcL "+args
         if pt.arc_event in ("end", "start_end"):
             yield "ArcLEnd "+args
@@ -92,6 +101,7 @@ def _moves(ir, mode, schedules, speeds, tool):
 
 
 class AbbRapid:
+    supports_sampled_weave = True
     plugin_id = "abb_rapid"
     display_name = "ABB RAPID (.mod)"
     file_extension = ".mod"
@@ -117,6 +127,10 @@ class AbbRapid:
                  "[0.001,[0,0,0],[1,0,0,0],0,0,0]];",
                  f'    PERS wobjdata {obj} := [FALSE,TRUE,"",[{_pose(ref.user_frame_matrix)}],'
                  "[[0,0,0],[1,0,0,0]]];"]
+        if ir.weave_strategy == "sampled":
+            lines.insert(1, "    ! SOFTWARE WEAVE - CONTROLLER MOTION, VERIFY FEED")
+        if coordination_enabled(ir):
+            lines.append("    ! SOFTWARE COORDINATION - VERIFY ON CONTROLLER")
         events = getattr(ir, "sync_by_point", {})
         if events:
             lines.append('    PERS tasks sync_tasks{2} := [["T_ROB1"],["T_ROB2"]];')

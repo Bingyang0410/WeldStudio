@@ -44,6 +44,13 @@ class ProgramOptions(QDialog):
         self.mode = QComboBox()
         layout.addRow("后处理器", self.plugins)
         layout.addRow("点位模式", self.mode)
+        self.weave_strategy = QComboBox()
+        self.weave_strategy.addItem("控制器原生摆动", "native")
+        self.weave_strategy.addItem("软件采样 · 重新全检", "sampled")
+        layout.addRow("摆焊策略", self.weave_strategy)
+        self.weave_strategy.setEnabled(not self.dual)
+        if not self.dual and getattr(parent.station.solved, "weave_strategy", "native") == "sampled":
+            self.weave_strategy.setCurrentIndex(1)
         self.uframe, self.utool = QSpinBox(), QSpinBox()
         for text, spin in (("UFRAME", self.uframe), ("UTOOL", self.utool)):
             spin.setRange(0, 99)
@@ -310,6 +317,13 @@ def program_dialog(window):
     if not dialog.exec():
         return
     plugin = get_plugin(dialog.plugins.currentData())
+    strategy = dialog.weave_strategy.currentData()
+    if not window.station.is_dual and _ready(window).weave_strategy != strategy:
+        # Never keep a pending write across cancellation or a project change.
+        window.station.start(weave_strategy=strategy)
+        window.diagnostic_bar.message("摆焊复验", "正在后台重新规划摆焊策略",
+                                      "请先检查新的轨迹，全检通过后再次选择导出。")
+        return
     ext = plugin.file_extension
     default = _setup_path(window, "WELD"+ext)
     path = QFileDialog.getSaveFileName(window, "保存机器人程序", str(default),
@@ -318,7 +332,8 @@ def program_dialog(window):
         actual = _setup_path(window, path)
         if plugin.plugin_id == "kuka_krl":
             return window.export_robot_program(path, plugin.plugin_id, confirm_krl=True,
-                                               pose_mode=dialog.mode.currentData())
+                                               pose_mode=dialog.mode.currentData(),
+                                               **({"weave_strategy": strategy} if strategy == "sampled" else {}))
         if window.project.active_setup_id and not actual.suffix:
             actual = actual.with_suffix(ext)
         if not window.station.is_dual and actual != Path(path) and actual.exists():
@@ -333,6 +348,8 @@ def program_dialog(window):
                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     return
         options = dict(uframe_num=dialog.uframe.value(), utool_num=dialog.utool.value())
+        if dialog.weave_strategy.currentIndex():
+            options["weave_strategy"] = "sampled"
         if dialog.mode.isEnabled():
             options["pose_mode"] = dialog.mode.currentData()
             if options["pose_mode"] == "pulse":

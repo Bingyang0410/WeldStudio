@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout,
+    QWidget, QTabWidget, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout,
 )
 
 from weldstudio.cad.importer import Geometry
@@ -15,6 +15,8 @@ from weldstudio.correction import (
 )
 from weldstudio.correction.common import parameters
 from weldstudio.core.models import WeldError
+from weldstudio.sensing.probe_plan import bound_plan, plan_weld_probe
+from weldstudio.sensing import sensing_block, import_measurements, run_sensing_loop
 from .properties import button, label, number
 
 
@@ -55,11 +57,33 @@ class CorrectionDialog(QDialog):
         self.w = window
         self.offsets = {}
         self.cloud = self.cloud_path = None
+        self.sensing_plan = None
         self.revision = 0
         self.preview_result = self.detail = None
         self.setWindowTitle("传感纠偏  ·  离线工作站")
         self.setMinimumWidth(560)
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        base, panel = QWidget(), QWidget()
+        self.tabs.addTab(base, "传感纠偏")
+        self.tabs.addTab(panel, "寻位闭环")
+        layout = QVBoxLayout(base)
+        sensing_layout = QVBoxLayout(panel)
+        self.seam = QComboBox()
+        for weld in window.project.welds:
+            if weld.enabled and weld.part_id:
+                self.seam.addItem(weld.name, weld.id)
+        sensing_layout.addWidget(label("焊缝 · 测量坐标采用世界系 mm", "title"))
+        sensing_layout.addWidget(self.seam)
+        self.sense_mode = QComboBox()
+        self.sense_mode.addItem("自动 (6-DOF 刚体 / 退化时平移)", "auto")
+        self.sense_mode.addItem("贴台面平面约束 (仅 XY + 偏航角，防沉台穿透)", "planar")
+        self.sense_mode.addItem("仅三维平移 (XYZ)", "translation")
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("求解约束"))
+        mode_row.addWidget(self.sense_mode, 1)
+        sensing_layout.addLayout(mode_row)
         layout.setSpacing(12)
         layout.addWidget(label("传感纠偏", "title"))
         form = QGridLayout()
@@ -118,6 +142,27 @@ class CorrectionDialog(QDialog):
         for b in (self.read, self.write, self.preview_button):
             actions.addWidget(b)
         layout.addLayout(actions)
+        sensing = QHBoxLayout()
+        self.sensing_button = button("生成焊缝寻位序列", lambda: window.guard(self.plan_sensing))
+        self.laser_button = button("生成激光标定点", lambda: window.guard(self.plan_laser))
+        sensing.addWidget(self.sensing_button)
+        sensing.addWidget(self.laser_button)
+        sensing_layout.addLayout(sensing)
+        self.sense_info = label("生成计划后导入测量点，或使用模拟触测验证拟合。")
+        self.sense_info.setWordWrap(True)
+        self.sense_info.setTextFormat(Qt.PlainText)
+        self.sense_info.setStyleSheet("background:#e5f2ff;color:#12466b;padding:14px")
+        sensing_layout.addWidget(self.sense_info)
+        sensing_layout.addWidget(button("导入测量 CSV / XYZ / PLY…", lambda: window.guard(self.read_sensing)))
+        sensing_layout.addWidget(button("模拟触测 · 8 mm / 2°", lambda: window.guard(lambda: self.solve_sensing())))
+        self.apply_sense = button("应用并重规划", lambda: window.guard(self.apply_sensing), "primary")
+        sensing_layout.addWidget(self.apply_sense)
+        self.apply_sense.setEnabled(False)
+        sensing_layout.addWidget(label("红色为目标点，绿色为安全点。低命中或退化时请返回手动偏置。"))
+        sensing_layout.addStretch()
+        self.seam.currentIndexChanged.connect(self.clear_sensing)
+        self.finished.connect(lambda: window.viewport.show_probe(None))
+        self.sense_result = None
         self.matrix = QLabel()
         self.matrix.setTextFormat(Qt.PlainText)
         self.matrix.setMinimumHeight(130)
@@ -174,6 +219,101 @@ class CorrectionDialog(QDialog):
         path = QFileDialog.getOpenFileName(self, "载入外部点云", "", "点云 (*.ply *.pcd *.xyz)")[0]
         if path:
             self.load_cloud_file(path, self.cloud_unit.currentText())
+
+    def clear_sensing(self):
+        self.sense_result = self.sensing_plan = None
+        self.apply_sense.setEnabled(False)
+        self.w.viewport.show_probe(None)
+
+    def sense_target(self):
+        weld = next((w for w in self.w.project.welds if w.id == self.seam.currentData()), None)
+        if not weld or not weld.part_id or weld.needs_recompute:
+            raise WeldError("ERR_SENSE", "先选择有效的工件焊缝")
+        part = next(p for p in self.w.project.parts if p.id == weld.part_id)
+        return weld, part, self.w.geometry[part.id]
+
+    def plan_sensing(self, mode="contact"):
+        self.clear_sensing()
+        weld, part, geo = self.sense_target()
+        plan = plan_weld_probe(weld, mode=mode, count=32, part=part, geometry=geo)
+        self.sensing_plan = plan
+        self.sense_source = deepcopy(self.w.project)
+        self.w.viewport.show_probe(plan)
+        self.sense_info.setText(f"{weld.name}  ·  {'激光标定' if mode == 'laser' else '触测'}  "
+                                f"{len(plan.contact_points)} 点  /  退距 {plan.backoff_mm:g} mm"
+                                "  ·  待测量及全检")
+        return plan
+
+    def plan_laser(self):
+        return self.plan_sensing("laser")
+
+    def read_sensing(self):
+        path = QFileDialog.getOpenFileName(self, "导入测量", "", "测量 (*.csv *.ply *.xyz *.pcd)")[0]
+        if path:
+            self.solve_sensing(path)
+
+    def solve_sensing(self, path=None):
+        if self.busy:
+            return
+        weld, part, geo = self.sense_target()
+        plan = self.sensing_plan or self.plan_sensing()
+        if self.sense_source != self.w.project:
+            raise WeldError("ERR_SENSE", "工程已变化，请重新制定触测计划")
+        self.sense_result = None
+        self.apply_sense.setEnabled(False)
+        self.sense_info.setText("正在导入测量并拟合…")
+        self.busy = True
+        self.tabs.setEnabled(False)
+        self.active_probe = job = _ProbeJob(deepcopy(self.w.project), deepcopy(weld), deepcopy(part),
+                        Geometry(geo.mesh.copy(), geo.face_ids.copy()), plan, path,
+                        self.sense_mode.currentData())
+        job.signals.done.connect(self.sensing_finished, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(job)
+
+    def sensing_finished(self, outcome):
+        self.active_probe = None
+        self.busy = False
+        self.tabs.setEnabled(True)
+        if isinstance(outcome, Exception) or self.w.project != self.sense_source:
+            self.sense_info.setText(f"寻位未闭环 · {outcome if isinstance(outcome, Exception) else '工程已变化'}")
+            return
+        self.sense_result = outcome
+        d = outcome.detail
+        existing = bound_plan(self.sense_target()[0])
+        targets = existing or self.sensing_plan
+        origin = "保留原程序" if existing else "采用测量计划"
+        max_rank = 3 if d.mode in ("planar", "translation") else 6
+        mode_note = " · 平面贴台约束" if d.mode == "planar" else ""
+        self.sense_info.setText(f"拟合 {len(outcome.measurements)} 点  ·  {origin} {len(targets.contact_points)} 个寻位目标，待全检{mode_note}\n"
+                                f"RMS  {d.rms_mm:.4f} mm    最大残差 {d.max_residual_mm:.4f} mm\n"
+                                f"命中率 {d.hit_count/len(outcome.measurements):.1%}    "
+                                f"置信度 {d.result.confidence:.1%}    约束秩 {d.rank}/{max_rank}")
+        self.apply_sense.setEnabled(True)
+
+    def apply_sensing(self):
+        weld, _, _ = self.sense_target()
+        if (not self.sense_result or self.w.project != self.sense_source or self.w.station.busy
+                or self.w.station.timer.isActive() or self.w.teach_pendant.busy
+                or self.w.agent_workspace.worker or not self.w.station.kin or self.w.station.is_dual):
+            raise WeldError("ERR_SENSE", "请先在空闲单臂工作站完成当前工程的测量求解")
+        if weld.name == "*" or sum(w.name == weld.name for w in self.w.project.welds) != 1:
+            raise WeldError("ERR_SENSE", "目标焊缝名称须唯一，且不能为 *")
+        # Metrology observations and controller searches may differ. Never
+        # replace an explicitly configured sequence with the fit cloud.
+        original = weld.sensing
+        if not bound_plan(weld):
+            weld.sensing = sensing_block(self.sensing_plan)
+        old = self.w.correction, self.w.correction_weld_ids
+        try:
+            self.w.apply_sensor_correction(self.sense_result.correction, target=weld.name)
+        except Exception:
+            weld.sensing = original
+            self.w.correction, self.w.correction_weld_ids = old
+            raise
+        if original != weld.sensing:
+            self.w.modified()
+        self.w.diagnostic_bar.message("寻位未闭环", "偏移已应用，正在全程复验", "仅全检通过后允许导出")
+        self.accept()
 
     def change_unit(self, unit):
         self.invalidate()
@@ -292,3 +432,20 @@ class CorrectionDialog(QDialog):
     def clear(self):
         self.w.clear_sensor_correction()
         self.accept()
+
+
+class _ProbeJob(QRunnable):
+    def __init__(self, project, weld, part, geometry, plan, path, correction_mode="auto"):
+        super().__init__()
+        self.inputs = project, weld, part, geometry
+        self.plan, self.path, self.correction_mode = plan, path, correction_mode
+        self.signals = _Result()
+
+    def run(self):
+        try:
+            options = (dict(cloud=import_measurements(self.path)) if self.path else
+                       dict(true_offset_matrix=manual_correction(8, 0, 0, 0, 0, 2).offset_matrix, noise_mm=.1))
+            outcome = run_sensing_loop(*self.inputs, plan=self.plan, correction_mode=self.correction_mode, **options)
+        except Exception as exc:
+            outcome = exc
+        self.signals.done.emit(outcome)

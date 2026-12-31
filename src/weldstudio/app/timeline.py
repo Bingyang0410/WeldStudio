@@ -2,7 +2,7 @@ from bisect import bisect_right
 from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal, QSignalBlocker
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QLinearGradient
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QSlider, QVBoxLayout, QWidget
 
 from weldstudio.trajectory.dual_plan import DualSolvedTrajectory, evaluate_dual_timeline
@@ -203,6 +203,10 @@ class PhaseStrip(QWidget):
                 continue
             active = frame is not None and frame.segment_index == i
             color = QColor(COLORS[seg.phase]).lighter(110 if active else 100)
+            if getattr(seg, "positioner_motion", None):
+                color = QLinearGradient(x0, 0, x0+draw_w, 0)
+                color.setColorAt(0., QColor("#007e86"))
+                color.setColorAt(1., QColor("#5f38be"))
             painter.fillRect(x0, 0, draw_w, 24, color)
             if active:
                 painter.fillRect(x0, 21, draw_w, 3, QColor("#ffcc5e"))

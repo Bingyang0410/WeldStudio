@@ -3,7 +3,11 @@ from math import floor
 
 from weldstudio.core.models import WeldError
 from .common import (controller_name, setup_header, draft_lines, dual_header, sync_at, external_values, identifier, number as _number,
-                     process_numbers, result, timestamp_utc)
+                     process_numbers, result, timestamp_utc, motion_notes, coordination_enabled)
+
+
+# Offline review contract. Schedule numbers follow process_numbers(), from 1.
+_WEAVE_SHAPES = {"zigzag": 1, "sinusoid": 2, "circular": 3}
 
 
 def _joint_fields(values, units):
@@ -41,10 +45,16 @@ def _instructions(ir, schedules):
     for warning in draft_lines(ir):
         yield "! "+warning
     yield "! Verify frames and schedules"
+    if coordination_enabled(ir):
+        yield "! SOFTWARE COORDINATION - VERIFY ON CONTROLLER"
     yield f"UFRAME_NUM={ir.frame_ref.uframe_num}"
     yield f"UTOOL_NUM={ir.frame_ref.utool_num}"
     for pt in ir.points:
-        if pt.motion_type == "joint":
+        for row in motion_notes(ir, pt, "FANUC"):
+            yield "! "+row
+        if pt.dwell_s:
+            yield f"WAIT {_number(pt.dwell_s)}(sec)"
+        elif pt.motion_type == "joint":
             yield f"J P[{pt.index}] {pt.speed_pct}% FINE"
         else:
             yield f"L P[{pt.index}] {_number(pt.speed_mm_s)}mm/sec FINE"
@@ -72,6 +82,10 @@ def _instructions(ir, schedules):
             if proc.arc_start_s:
                 yield f"WAIT {_number(proc.arc_start_s)}(sec)"
             if proc.weave:
+                yield f"! WEAVE {schedule}: shape {proc.weave_pattern} width {_number(proc.weave_width_mm)} mm freq {_number(proc.weave_frequency_hz)} Hz dwell {_number(proc.weave_dwell_s)} s"
+                yield (f"! weavedata[{schedule}] = [{_WEAVE_SHAPES[proc.weave_pattern]}, "
+                       f"{_number(proc.weave_width_mm)}, {_number(proc.weave_frequency_hz)}, "
+                       f"{_number(proc.weave_dwell_s)}, {_number(proc.weave_shape_mm)}]")
                 yield f"Weave Sine[{schedule}]"
         if pt.arc_event in ("end", "start_end"):
             if proc.weave:
@@ -81,7 +95,9 @@ def _instructions(ir, schedules):
                 yield f"WAIT {_number(proc.arc_end_s)}(sec)"
 
 
+
 class FanucLS:
+    supports_sampled_weave = True
     plugin_id = "fanuc_ls"
     display_name = "FANUC TP ASCII (.ls)"
     file_extension = ".ls"
@@ -120,8 +136,14 @@ class FanucLS:
         lines.append("/END")
         warnings = ["离散仿真输出，未经实体控制器验证，严禁直接上机。",
                     "按工艺首次出现顺序分配焊接及摆动计划号。电压、电流为注释，需核对控制器计划表与坐标标定。"]
+        if any(proc.weave for proc in schedules):
+            warnings.append("weavedata 从 1 起按工艺编号，依次为形状编号（三角 1、正弦 2、圆 3）、"
+                            "单侧幅值 mm、频率 Hz、停留 s、圆半径 mm。Weave Sine 为计划调用模板，须核对实际波形。")
         if pose_mode == "cartesian":
             warnings.append("CONFIG 默认 N U T，圈数按 J1/J4/J6 估计，需按实际机型核验。")
+        if ir.weave_strategy == "sampled":
+            lines.insert(0, "! SOFTWARE WEAVE - CONTROLLER MOTION, VERIFY FEED")
+            warnings.append("软件摆焊采样点需要在控制器上核验进给")
         if ir.external_units:
             warnings.append("外轴按工程变位机与轴顺序映射为 GP2，需核验运动组配置。")
         return result(self, ir, name, lines, warnings, pose_mode=pose_mode,

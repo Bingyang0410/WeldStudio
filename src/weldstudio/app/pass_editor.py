@@ -11,8 +11,8 @@ from .properties import button, label
 EXAMPLE = (PassSpec("Root", speed_mm_s=12.),
            PassSpec("Fill", 1.5, 2., 1., 1., 10., 23., 175., True, 2.5),
            PassSpec("Cap", -1., 4., -1., -1., 8., 24., 180., False))
-COLUMNS = ("名称", "横移\nmm", "高度\nmm", "Δ工作角\n°", "Δ行走角\n°", "焊速\nmm/s",
-           "电压\nV", "电流\nA", "摆动", "摆幅\nmm")
+COLUMNS = ("名称", "横移\nmm", "高度\nmm", "焊工作角\n°", "焊行走角\n°", "焊速\nmm/s",
+           "电压\nV", "电流\nA", "摆动", "摆幅\nmm", "摆焊形状", "频率\nHz", "停留\ns", "圆摆半径\nmm")
 KEYS = tuple(f.name for f in fields(PassSpec))
 
 
@@ -68,8 +68,16 @@ class PassEditor(QWidget):
                         combo.setCurrentIndex((None, True, False).index(value))
                         combo.currentIndexChanged.connect(lambda index, r=i: self.weave(r, index))
                         table.setCellWidget(i, j, combo)
+                    elif key == "weave_pattern":
+                        combo = QComboBox()
+                        combo.addItems(["zigzag", "sinusoid", "circular", "straight"])
+                        combo.setCurrentText(str(value or "zigzag"))
+                        combo.currentTextChanged.connect(lambda text, r=i: self.pattern(r, text))
+                        table.setCellWidget(i, j, combo)
                     else:
-                        text = "" if value is None else value if j == 0 else f"{value:.12g}"
+                        # Pattern fields are textual while the legacy table
+                        # formats numeric values compactly.
+                        text = "" if value is None else str(value) if (j == 0 or isinstance(value, str)) else f"{value:.12g}"
                         item = QTableWidgetItem(text)
                         item.setTextAlignment(Qt.AlignCenter)
                         table.setItem(i, j, item)
@@ -110,7 +118,16 @@ class PassEditor(QWidget):
         self.change(i, **{KEYS[j]: value})
 
     def weave(self, row, index):
-        self.change(row, weave=(None, True, False)[index])
+        if index == 2:
+            self.change(row, weave=False, weave_width_mm=0., weave_frequency_hz=1.5,
+                        weave_pattern="zigzag", weave_dwell_s=.2, weave_shape_mm=0.)
+        elif index == 1:
+            self.change(row, weave=True, weave_width_mm=self.setting.passes[row].weave_width_mm or 2.)
+        else:
+            self.change(row, weave=None)
+
+    def pattern(self, row, value):
+        self.change(row, weave_pattern=value)
 
     def change(self, row, **values):
         specs = list(self.setting.passes)

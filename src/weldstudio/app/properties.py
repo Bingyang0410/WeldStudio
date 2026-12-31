@@ -139,11 +139,13 @@ class Properties(QScrollArea):
                     with QSignalBlocker(box):
                         box.setValue(getattr(obj, field))
                     return
+            old = getattr(obj, field)
             setattr(obj, field, value)
             self.window.modified()
             if isinstance(obj, WeldProcess):
-                self.window.station.sync_process(w for w in self.window.project.welds
-                                                 if w.settings["weld_process"] == obj.name)
+                self.window.station.sync_process((w for w in self.window.project.welds
+                                                  if w.settings["weld_process"] == obj.name),
+                                                 previous_speed=old if field == "speed_mm_s" else None)
             if physical:
                 self.window.invalidate()
                 if self.window.station.kin:
@@ -507,6 +509,58 @@ class Properties(QScrollArea):
         cell.tcp_matrix = tuple(matrix)
         self.window.geometry_changed()
 
+    def _coordination(self, weld):
+        from weldstudio.trajectory.coordination import bind_motion
+        win = self.window
+        tables = [p for p in win.project.positioners if p.kind == "turntable" and len(p.axes) == 1]
+        if not tables:
+            return
+        form = self._form("焊中变位联动")
+        axes, easing = QComboBox(), QComboBox()
+        for p in tables:
+            axes.addItem(p.name or p.id, p.id)
+        easing.addItem("线性", "linear")
+        easing.addItem("S 曲线", "scurve")
+        segments = [s for pg in win.project.programs for s in pg.segments
+                    if s.weld_id == weld.id and s.positioner_motion]
+        first = segments[0].positioner_motion if segments else {}
+        last = segments[-1].positioner_motion if segments else {}
+        if first:
+            axes.setCurrentIndex(axes.findData(first["axis_id"]))
+            easing.setCurrentIndex(easing.findData(first["smooth"]))
+        start = number(first.get("start_deg", tables[0].axes[0].home), -3600., 3600., "°", 3)
+        end = number(last.get("end_deg", 10.), -3600., 3600., "°", 3)
+        proc = process_for(win.project, weld)
+        speed = proc.passes and proc.passes[0].speed_mm_s or proc.speed_mm_s
+        ratio = number(segments[0].speed_mm_s/speed if segments else 1., .1, 1., "", 2)
+        for title, widget in (("外轴", axes), ("起始角", start), ("终止角", end), ("速度系数", ratio), ("插补", easing)):
+            form.addRow(title, widget)
+
+        def apply(enabled):
+            if enabled:
+                bind_motion(win.project, weld, axes.currentData(), start.value(), end.value(),
+                            easing.currentData(), ratio.value())
+            else:
+                from copy import deepcopy
+                from weldstudio.core.project_io import validate_project
+                candidate = deepcopy(win.project)
+                for pg in candidate.programs:
+                    for seg in pg.segments:
+                        if seg.weld_id == weld.id and seg.positioner_motion:
+                            seg.positioner_motion = None
+                            spec = proc.passes[seg.pass_index] if seg.pass_index is not None else None
+                            seg.speed_mm_s = spec and spec.speed_mm_s or proc.speed_mm_s
+                validate_project(candidate)
+                win.project.programs = candidate.programs
+            win.modified()
+            win.station.edited()
+            win.refresh_tree()
+            win.summary.setText("联动设置已更改，请按 F8 重新全检")
+        enable = button("应用联动", lambda: win.guard(lambda: apply(True)), "primary")
+        self.fields.update(coord_start=start, coord_end=end, coord_ratio=ratio, coord_apply=enable,
+                           coord_axis=axes, coord_smooth=easing)
+        self._row(enable, button("关闭联动", lambda: win.guard(lambda: apply(False))))
+
     def _weld(self, w):
         win = self.window
         report = win.reports.get(w.id)
@@ -533,6 +587,8 @@ class Properties(QScrollArea):
         self.column.addWidget(check)
         if win.station.dual_assignment:
             self._ownership(w)
+        if w.enabled and win.station.kin and not win.station.is_dual:
+            self._coordination(w)
         info = win.classifications[w.id]
         tags = [badge(info.display_label, "#11518e", "#e6f1ff")]
         if info.end_wrap:
@@ -625,6 +681,11 @@ class Properties(QScrollArea):
 
     def _bind(self, w, k, name):
         if k == "weld_process":
+            if self.window.station.has_coordination([w]):
+                with QSignalBlocker(self.fields[k]):
+                    self.fields[k].setCurrentText(w.settings[k])
+                self.window.summary.setText("请先关闭联动再更换工艺")
+                return
             setting = next(s for s in self.window.project.settings if s.kind == k and s.name == name)
             if not self._valid_angles(setting, w.work_angle_deg, w.travel_angle_deg):
                 with QSignalBlocker(self.fields[k]):
@@ -751,6 +812,10 @@ class Properties(QScrollArea):
             self.pass_editor = PassEditor(win, s)
             self.fields["passes"] = self.pass_editor.table
             self.column.addWidget(self.pass_editor)
+            for spec in s.passes:
+                if spec.weave or spec.weave is None and s.weave:
+                    self.column.addWidget(label(f"{spec.name} · {spec.weave_pattern}  ±{spec.weave_width_mm:g} mm"
+                                                f"  {spec.weave_frequency_hz:g} Hz  停留 {spec.weave_dwell_s:g} s"))
         if s.name != DEFAULT:
             self._row(button("重命名", lambda: win.new_setting(kind, s)),
                       button("删除并回退默认", lambda: win.guard(lambda: win.drop_setting(s)), "danger"))

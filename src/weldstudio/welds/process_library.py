@@ -163,8 +163,18 @@ def _entry(raw):
         _number("道次高度", spec.height_offset_mm, -30, 50)
         weave = enabled if spec.weave is None else spec.weave
         _number("道次摆幅", spec.weave_width_mm, *((.1, 20) if weave else (0, 0)))
+        if spec.weave_pattern not in ("zigzag", "sinusoid", "circular", "straight"):
+            _error("道次摆动形状无效")
+        _number("道次摆动频率", spec.weave_frequency_hz, *((.1, 10) if weave else (0, 10)))
+        _number("道次停留", spec.weave_dwell_s, *((0, 2) if weave else (0, 2)))
+        _number("道次圆摆半径", spec.weave_shape_mm, 0, 20)
+        if not weave and (spec.weave_dwell_s not in (0., .2) or spec.weave_frequency_hz != 1.5
+                          or spec.weave_pattern != "zigzag" or spec.weave_shape_mm):
+            _error("关闭摆动时保留默认道次参数或归零")
         if weave and not enabled:
             _error("道次摆动需要启用工艺摆动并注明频率")
+        if weave and "weave_frequency_hz" not in row:
+            spec = replace(spec, weave_frequency_hz=raw["weave_frequency_hz"])
         specs.append(spec)
     return WpsEntry(**{**raw, "passes": tuple(specs)})
 

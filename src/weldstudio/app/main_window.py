@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDockWidget, QTreeWidget, QTreeWidgetItem, QToolBar,
     QHBoxLayout, QVBoxLayout, QLabel, QFileDialog, QMessageBox, QTabWidget,
     QPlainTextEdit, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QComboBox, QDoubleSpinBox, QInputDialog, QMenu,
+    QComboBox, QDoubleSpinBox, QInputDialog, QMenu, QStackedWidget,
 )
 
 from weldstudio import EXAMPLES
@@ -46,6 +46,7 @@ from .timeline import TimelinePanel, PHASE
 from .hecz_view import HeczPreview
 from .workstation import Workstation, load_arm, load_arms
 from .properties import Properties, LABELS, label, button, edit_setting
+from .teach_pendant import TeachPendant
 
 CHECKED = Qt.CheckState.Checked
 UNCHECKED = Qt.CheckState.Unchecked
@@ -63,8 +64,13 @@ class MainWindow(QMainWindow):
         self.path, self.sample = None, None
         self.dirty = False
         self.actions_by_key = {}
+        self.daq_panel = None
         self._menus()
         self._scene()
+        self.teach_pendant = TeachPendant(self)
+        self.pendant_dock = self.teach_pendant
+        self.addDockWidget(Qt.RightDockWidgetArea, self.pendant_dock)
+        self.pendant_dock.hide()
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(15)
@@ -161,6 +167,8 @@ class MainWindow(QMainWindow):
         action(file, "csv", "导入 CSV", "csv", self.csv_dialog)
         action(file, "export", "导出 CSV", "csv", self.export_dialog)
         bar.addSeparator()
+        daq = action(work, "daq", "过程数采 (DAQ)", "path", self.open_daq, toolbar=False)
+        daq.setToolTip("打开离线过程数据采集 (DAQ) 实时看板与工艺闭环复核")
         action(work, "detect", "识别角焊缝", "auto", self.detect, "F6")
         action(work, "advanced", "识别曲面/跨件焊缝", "auto", self.detect_advanced_seams, "Shift+F6", False)
         action(work, "create", "从选中边创建", "seam", self.create_selected, "Ctrl+Return", False)
@@ -238,6 +246,8 @@ class MainWindow(QMainWindow):
         scan = action(robot, "scan", "整机规划与扫描", "check", lambda: self.station.start(), "F8")
         bar.widgetForAction(scan).setObjectName("run")
         action(robot, "cancel_scan", "取消扫描", "stop", lambda: self.station.cancel())
+        bar.addSeparator()
+        bar.addAction(daq)
         action(robot, "optimize", "姿态避碰寻优", "auto", self.optimize_selected_weld_angles, "F9", False)
         action(robot, "optimize_positioner", "优化变位机船形焊姿态", "auto",
                self.optimize_positioner, toolbar=False)
@@ -246,6 +256,7 @@ class MainWindow(QMainWindow):
         for key, title in [("iso", "适应窗口"), ("front", "正视"), ("top", "俯视"), ("end", "端视")]:
             action(view, key, title, "fit", lambda k=key: self.viewport.orient(k),
                    "F" if key == "iso" else None, False)
+        action(view, "teach_pendant", "虚拟示教器", "robot", self.toggle_pendant, toolbar=False)
         for key, title in [("show_paths", "显示焊缝"), ("show_torch", "显示焊枪"), ("show_robot", "显示机器人"),
                            ("show_frames", "显示坐标系 (WCS / 工作台 / 机器人基座)"),
                            ("show_reach", "显示机器人可达参考圈")]:
@@ -313,6 +324,49 @@ class MainWindow(QMainWindow):
         legend.addWidget(self.mouse_hint)
         layout.addLayout(legend)
         self.scene = scene
+
+    def open_daq(self, *, store=None, guard=None):
+        from .daq_panel import DaqPanel
+        if self.agent_workspace.worker or self.station.busy:
+            raise WeldError("ERR_DAQ_STATE", "请先结束当前规划或工单")
+        if self.daq_panel is not None and self.daq_panel.isVisible():
+            return self.daq_panel
+        if self.daq_panel is None:
+            panel = DaqPanel(self.project, store=store, guard=guard)
+            self.daq_panel = panel
+            self.daq_stack = QStackedWidget()
+            self.daq_stack.addWidget(self.takeCentralWidget())
+            self.daq_stack.addWidget(panel)
+            self.setCentralWidget(self.daq_stack)
+            self.daq_stack.show()
+            panel.changed.connect(self._daq_changed)
+            panel.exit_requested.connect(self._leave_daq)
+        else:
+            self.daq_panel.project = self.project
+            self.daq_panel.refresh()
+        self._daq_docks = [d for d in self.findChildren(QDockWidget) if not d.isHidden()]
+        for dock in self._daq_docks:
+            dock.hide()
+        self.engineering_tools.setEnabled(False)
+        self.menuBar().setEnabled(False)
+        self.statusBar().setEnabled(False)
+        self.daq_stack.setCurrentWidget(self.daq_panel)
+        self.daq_panel.show()
+        return self.daq_panel
+
+    def _daq_changed(self, applied):
+        self.modified()
+        if applied:
+            self.invalidate()
+            self.select("weld", self.project.welds[0])
+
+    def _leave_daq(self):
+        self.daq_stack.setCurrentWidget(self.agent_workspace)
+        for dock in self._daq_docks:
+            dock.show()
+        self.engineering_tools.setEnabled(True)
+        self.menuBar().setEnabled(True)
+        self.statusBar().setEnabled(True)
 
     def set_agent_mode(self, enabled=True):
         previous_size = self.size()
@@ -408,6 +462,8 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.Discard or (answer == QMessageBox.Save and bool(self.guard(self.save)))
 
     def set_project(self, project, path=None, *, prepared_kin=None, prepared_geometry=None):
+        if self.daq_panel is not None and self.daq_panel.worker is not None:
+            self.daq_panel.close()
         geometry = ({p.id: read_geometry(p) for p in project.parts}
                     if prepared_geometry is None else prepared_geometry)
         kin = prepared_kin if prepared_kin is not None else load_arms(project)
@@ -419,6 +475,7 @@ class MainWindow(QMainWindow):
         self.operation_note.clear()
         self.project, self.path, self.geometry = project, path, geometry
         self.station.install(kin)
+        self.teach_pendant.bind()
         self._station_labels()
         self.agent_workspace.project_changed()
         self.modified(False)
@@ -1430,6 +1487,8 @@ class MainWindow(QMainWindow):
         position = classify_weld(source)
         targets = [w for w in self.project.welds if classify_weld(w).position_code == position.position_code]
         setting = process_for(self.project, source)
+        if self.station.has_coordination(targets):
+            raise WeldError("ERR_SYNC", "请先关闭联动再批量替换工艺")
         work, travel = source.work_angle_deg, source.travel_angle_deg
         for target in targets:
             for spec in setting.passes:
@@ -1689,9 +1748,14 @@ class MainWindow(QMainWindow):
             for target in bound or [self.project.cell]:
                 validate_pass(asdict(spec), target.work_angle_deg, target.travel_angle_deg)
         if specs != setting.passes:
+            if self.station.has_coordination(bound):
+                raise WeldError("ERR_SYNC", "请先关闭联动再更改道次，避免丢失外轴角度与速率")
             setting.passes = specs
             self.modified()
             self.station.sync_process(bound, passes_changed=True)
+            if self.station.view:
+                self.station.view.replace_welds(self.project)
+            self.draw()
             editor = self.properties.pass_editor
             if editor and editor.setting is setting:
                 editor.refresh(max(0, editor.table.currentRow()))
@@ -1709,6 +1773,8 @@ class MainWindow(QMainWindow):
     def drop_setting(self, s):
         affected = [w for w in self.project.welds if w.settings[s.kind] == s.name]
         if s.kind == "weld_process":
+            if self.station.has_coordination(affected):
+                raise WeldError("ERR_SYNC", "请先关闭联动再删除关联工艺")
             default = next(p for p in self.project.settings if p.kind == s.kind and p.name == DEFAULT)
             for weld in affected:
                 for spec in default.passes:
@@ -1739,6 +1805,10 @@ class MainWindow(QMainWindow):
             self.viewport.render()
             return
         self.draw()
+
+    def toggle_pendant(self):
+        self.pendant_dock.setVisible(not self.pendant_dock.isVisible())
+        return self.pendant_dock.isVisible()
 
     def set_hecz_joints(self, values):
         return self.hecz_preview.set_joints(values)
@@ -2171,6 +2241,8 @@ class MainWindow(QMainWindow):
         self.select("weld", w, sample=index)
 
     def closeEvent(self, event):
+        if self.daq_panel is not None and self.daq_panel.worker is not None:
+            self.daq_panel.close()
         if self.confirm():
             self.copilot.shutdown()
             self.agent_workspace.shutdown()

@@ -48,6 +48,11 @@ def report_data(project, solved, ir):
     for summary in ir.weld_summaries:
         row = asdict(summary)
         process = row.pop("process")
+        # Keep the historical report wire format for projects that never used
+        # M15 weave extensions. New fields are emitted only for an active weave.
+        if not process.get("weave"):
+            for key in ("weave_pattern", "weave_frequency_hz", "weave_dwell_s", "weave_shape_mm"):
+                process.pop(key, None)
         row["process_name"] = process.pop("name")
         details = {**row, **process}
         if summary.pass_index is None:

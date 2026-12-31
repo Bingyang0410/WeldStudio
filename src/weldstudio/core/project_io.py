@@ -55,10 +55,24 @@ def _documents(project):
             raise WeldError("ERR_MISSING_PART", p.name)
         parts.append(dict(id=p.id, name=p.name, format=p.format, visible=p.visible, matrix=p.matrix,
                           file=f"parts/{p.id}.{p.format}", sha256=sha256(p.data).hexdigest()))
+    weld_records = list(map(asdict, project.welds))
+    for record in weld_records:
+        if record.get("sensing") is None:
+            record.pop("sensing", None)
     docs = {"project.json": dict(schema="weldstudio/1", name=project.name, parts=parts,
                                  units=LENGTH_UNIT, angleUnits=ANGLE_UNIT),
-            "welds.json": list(map(asdict, project.welds)),
+            "welds.json": weld_records,
             "settings.json": list(map(asdict, project.settings)), "cell.json": asdict(project.cell)}
+    for record in docs["settings.json"]:
+        for spec in record.get("passes", ()):
+            for key, default in (("weave_pattern", "zigzag"), ("weave_frequency_hz", 1.5),
+                                 ("weave_dwell_s", .2), ("weave_shape_mm", 0.)):
+                if spec[key] == default:
+                    del spec[key]
+    if project.project_id is not None:
+        docs["project.json"]["project_id"] = project.project_id
+    if project.daq_runs:
+        docs["project.json"]["daq_runs"] = _daq_links(project.daq_runs)
     if project.setups:
         docs["project.json"]["setups"] = list(map(asdict, project.setups))
     if project.active_setup_id is not None:
@@ -104,6 +118,8 @@ def _documents(project):
             for segment in program["segments"]:
                 if not segment["positioner_targets"]:
                     del segment["positioner_targets"]
+                if segment.get("positioner_motion") is None:
+                    segment.pop("positioner_motion", None)
                 if segment["pass_index"] is None:
                     del segment["pass_index"]
     return docs
@@ -229,6 +245,8 @@ def _restore(docs, parts, assets):
                                 for s in docs["settings.json"]])
     project.setups = [WeldSetup(**s) for s in docs["project.json"].get("setups", [])]
     project.active_setup_id = docs["project.json"].get("active_setup_id")
+    project.project_id = docs["project.json"].get("project_id")
+    project.daq_runs = _daq_links(docs["project.json"].get("daq_runs", []))
     for w in docs["welds.json"]:
         w["part_ids"] = tuple(w.get("part_ids", ()))
         for p in w["points"]:
@@ -258,9 +276,44 @@ def _restore(docs, parts, assets):
     return project
 
 
-def load_project(path):
+def _daq_links(rows):
+    links = {}
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"run_ref", "manifest_sha256"}
+                or not isinstance(row["run_ref"], str)):
+            raise WeldError("ERR_SCHEMA", "无效的 DAQ 引用")
+        if links.setdefault(row["run_ref"], row) != row:
+            raise WeldError("ERR_SCHEMA", "同一 Run 存在冲突的清单摘要")
+    return list(links.values())
+
+
+def verify_project_daq_links(project, base_dir=None):
+    """Return {run_id: warning} without reading blocks or modifying either store."""
+    from weldstudio.daq.paths import checked, run_path
+    issues = {}
+    for ref in project.daq_runs:
+        rid = ref["run_ref"]
+        try:
+            path = checked(run_path(base_dir, rid)/"manifest.json")
+            with path.open("rb") as stream:
+                digest = sha256()
+                for data in iter(lambda: stream.read(65536), b""):
+                    digest.update(data)
+            if digest.hexdigest() != ref["manifest_sha256"]:
+                issues[rid] = "RUN_DIRTY"
+        except (OSError, ValueError):
+            issues[rid] = "UNLINKED"
+    return issues
+
+
+def load_project(path, *, daq_base_dir=None):
     try:
         with ZipFile(path) as z:
-            return _read_package(z)
+            project = _read_package(z)
+        if project.daq_runs:
+            import logging
+            for rid, issue in verify_project_daq_links(project, daq_base_dir).items():
+                logging.getLogger(__name__).warning("DAQ %s %s", rid, issue)
+        return project
     except (BadZipFile, RuntimeError, ZlibError, EOFError, UnicodeError) as exc:
         raise WeldError("ERR_PACKAGE", str(exc)) from exc

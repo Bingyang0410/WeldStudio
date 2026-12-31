@@ -257,7 +257,12 @@ class Workstation(QObject):
         self.w.refresh_tree()
         self.w.log(f"已生成 {len(new.segments)} 段轨迹。点击整机规划与扫描进行验证。")
 
-    def sync_process(self, welds, *, passes_changed=False):
+    def has_coordination(self, welds):
+        ids = {w.id for w in welds}
+        return any(seg.positioner_motion and seg.weld_id in ids
+                   for pg in self.w.project.programs for seg in pg.segments)
+
+    def sync_process(self, welds, *, passes_changed=False, previous_speed=None):
         """Rebuild only affected runs. Keep order, selected seams, Home and park."""
         project = self.w.project
         affected = {w.id for w in welds}
@@ -273,15 +278,19 @@ class Workstation(QObject):
             if passes_changed:
                 # Avoid silently changing non-standard programs or stale geometry.
                 park = program.segments[-1].phase == "park"
-                phases = [s.phase for s in program.segments]
+                prefix = 1
+                while (prefix < len(program.segments) and program.segments[prefix].phase == "transition"
+                       and program.segments[prefix].joint_mode == "explicit"):
+                    prefix += 1
+                phases = ["home"]+[s.phase for s in program.segments[prefix:]]
                 expected = ["home"]+["transition", "approach", "weld", "retract"]*len(segments)
                 if phases != expected+(["park"] if park else []) or any(w.needs_recompute for w in ordered):
                     project.programs.remove(program)
                     self.w.log("道次已变更，旧程序失效，请重新生成轨迹。")
                     continue
-                rebuilt = [program.segments[0]]
+                rebuilt = list(program.segments[:prefix])
                 for i, segment in enumerate(segments):
-                    group = program.segments[1+4*i:5+4*i]
+                    group = program.segments[prefix+4*i:prefix+4*i+4]
                     if segment.weld_id not in affected:
                         rebuilt.extend(group)
                         continue
@@ -306,7 +315,10 @@ class Workstation(QObject):
                         process = settings[seams[seg.weld_id].settings["weld_process"]]
                         spec = process.passes[seg.pass_index] if seg.pass_index is not None else None
                         seg.process = process.name
-                        seg.speed_mm_s = spec.speed_mm_s if spec and spec.speed_mm_s else process.speed_mm_s
+                        if not seg.positioner_motion:
+                            seg.speed_mm_s = spec.speed_mm_s if spec and spec.speed_mm_s else process.speed_mm_s
+                        elif previous_speed and not (spec and spec.speed_mm_s):
+                            seg.speed_mm_s = process.speed_mm_s * (seg.speed_mm_s / previous_speed)
         if self.is_dual:
             self.w.refresh_dual_assignment()
             return
@@ -470,7 +482,7 @@ class Workstation(QObject):
         self.w.statusBar().showMessage(stage+" · "+label)
         self.w.diagnostic_bar.message(stage, label, "正在工程副本上试算。可随时取消扫描，原工程保持不变。")
 
-    def start(self, *, optimize_id=None, resolve_conflicts=True):
+    def start(self, *, optimize_id=None, resolve_conflicts=True, weave_strategy="native"):
         if self.is_dual:
             if optimize_id:
                 self._require_single()
@@ -510,7 +522,7 @@ class Workstation(QObject):
                 self.w.log(layout+" · "+mode)
         version = self.jobs.start(self.w.project, self.program, self.axes, self.limits,
                                   correction=self.w.correction, targets=self.w.correction_weld_ids,
-                                  optimize_id=optimize_id)
+                                  optimize_id=optimize_id, weave_strategy=weave_strategy)
         if optimize_id:
             self.last_optimization = None
             self.w.summary.setText("正在寻优并复核全轨迹…")

@@ -21,6 +21,7 @@ NAMES = dict(type="array", items=dict(type="string", minLength=1, maxLength=80),
              minItems=1, maxItems=500, uniqueItems=True)
 CODES = dict(NAMES, items=dict(type="string", enum=[*POSITIONS, *POSITIONS.values()]))
 LENGTH = dict(type="number", minimum=0., maximum=1_000_000.)
+INTEGER = dict(type="integer", minimum=0, maximum=128)
 
 
 def _fields(ranges):
@@ -52,6 +53,20 @@ TOOLS = {
     "switch_to_continuous": ("modify", "切为连续运行", {}),
     "cancel_run": ("destructive", "安全停止工单并撤销未提交预览", {}),
     "optimize_weld_angles": ("modify", "调用 F9 姿态避碰寻优并复验全程", dict(names=dict(NAMES, maxItems=1))),
+    "weave": ("modify", "配置单条焊缝的摆焊工艺参数", dict(names=dict(NAMES, maxItems=1), pass_index=dict(INTEGER, minimum=1, maximum=32),
+        enabled=dict(type="boolean"), width_mm=dict(type="number", minimum=.1, maximum=20), frequency_hz=dict(type="number", minimum=.1, maximum=10),
+        dwell_s=dict(type="number", minimum=0, maximum=2), pattern=dict(type="string", enum=["zigzag", "sinusoid", "circular", "straight"]))),
+    "sense": ("modify", "规划或执行焊缝寻位传感闭环", dict(names=dict(NAMES, maxItems=1),
+        mode=dict(type="string", enum=["contact", "laser", "both"]), action=dict(type="string", enum=["on", "off", "plan", "import", "apply"]),
+        path=dict(type="string", maxLength=500))),
+    "jog": ("modify", "示教器点动，需用户显式确认", dict(robot=dict(type="string", minLength=1, maxLength=80),
+        axis=dict(type="string", minLength=1, maxLength=20), delta=dict(type="number", minimum=-1000, maximum=1000),
+        frame=dict(type="string", enum=["joint", "world", "base", "tool"]))),
+    "record": ("modify", "记录示教 Home 或过渡点", dict(robot=dict(type="string", minLength=1, maxLength=80),
+        kind=dict(type="string", enum=["home", "point"]), name=dict(type="string", minLength=1, maxLength=80))),
+    "coord": ("modify", "配置焊中变位机连续协调运动", dict(names=dict(NAMES, maxItems=1), axis=dict(type="string", minLength=1, maxLength=80),
+        start_deg=dict(type="number", minimum=-3600, maximum=3600), end_deg=dict(type="number", minimum=-3600, maximum=3600),
+        speed_ratio=dict(type="number", minimum=.1, maximum=1), smooth=dict(type="string", enum=["linear", "scurve"]))),
 }
 RISK = ("safe", "modify", "destructive")
 SOLO = {"step_next", "switch_to_continuous", "cancel_run", "create_and_start_run", "optimize_weld_angles"}
@@ -60,7 +75,10 @@ SOLO = {"step_next", "switch_to_continuous", "cancel_run", "create_and_start_run
 def tool_schemas():
     result = []
     for name, (_, summary, fields) in TOOLS.items():
-        required = ["names"] if name in ("flip_welds", "set_weld_angles", "optimize_weld_angles") else []
+        required = ["names"] if name in ("flip_welds", "set_weld_angles", "optimize_weld_angles", "weave", "sense", "coord") else []
+        required = {"weave": ["names", "pass_index", "enabled"], "sense": ["names", "action"],
+                    "jog": ["robot", "axis", "delta", "frame"], "record": ["kind"],
+                    "coord": ["names", "axis", "start_deg", "end_deg"]}.get(name, required)
         result.append(dict(type="function", function=dict(name=name, description=summary, parameters=dict(
             type="object", properties=fields, required=required, additionalProperties=False))))
     return result
@@ -107,6 +125,10 @@ def _clean(value, schema):
         if type(value) not in (int, float) or not schema["minimum"] <= value <= schema["maximum"]:
             raise ValueError(f"数值超出范围 {schema['minimum']:g} 至 {schema['maximum']:g}")
         return float(value)
+    if kind == "integer":
+        if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
+            raise ValueError("整数参数超出范围")
+        return value
     if kind == "boolean":
         if type(value) is not bool:
             raise ValueError("开关须为布尔值")
@@ -151,6 +173,31 @@ def validate_action(tool, params):
             cad_path(p["cad_path"])
         if p.get("review_process") and p.get("execution_mode", "gates") != "gates":
             raise ValueError("工艺复核需使用关键关卡模式")
+    if tool == "weave":
+        if (not {"names", "enabled", "pass_index"} <= p.keys() or not 1 <= p["pass_index"] <= 32
+                or not p["enabled"] and len(p) != 3):
+            raise ValueError("摆焊指令需要焊缝名称和参数")
+    if tool == "sense" and ("names" not in p or "action" not in p):
+        raise ValueError("寻位指令需要焊缝名称和模式或动作")
+    if tool == "sense":
+        if (p.get("action") == "import") != ("path" in p):
+            raise ValueError("仅测量导入操作需要文件路径")
+        if "path" in p:
+            path = PureWindowsPath(p["path"])
+            if path.suffix.lower() not in {".xyz", ".ply", ".pcd", ".csv"}:
+                raise ValueError("请指定测量文件")
+            cad_path(str(path.with_suffix(".stp")))
+    if tool == "jog" and p.get("frame", "joint") == "joint" and not re.fullmatch(r"J[1-9][0-9]*", p.get("axis", ""), re.I):
+        raise ValueError("关节点动轴应为 J1、J2 等")
+    if tool == "jog":
+        if not {"axis", "robot", "delta", "frame"} <= p.keys() or not p["delta"]:
+            raise ValueError("点动参数不完整")
+        if p["frame"] != "joint" and (p["axis"] != "TCP" or abs(p["delta"]) > 20):
+            raise ValueError("TCP 点动增量应在 20 mm 内")
+    if tool == "record" and ("kind" not in p or ("robot" if p["kind"] == "home" else "name") not in p):
+        raise ValueError("记录指令需要 home 或 point")
+    if tool == "coord" and not {"names", "axis", "start_deg", "end_deg"} <= p.keys():
+        raise ValueError("协调指令缺少焊缝、外轴或起止角")
     return AgentAction(tool, p, risk, label)
 
 
@@ -161,6 +208,8 @@ def blocked(text, reason, source="offline_parser"):
 def make_plan(text, pairs, source="offline_parser", reasoning="按中文指令中的操作、焊缝编号及物理量解析"):
     check_instruction(text)
     actions = [validate_action(name, params) for name, params in pairs]
+    if len(actions) > 1 and any(a.tool in ("weave", "sense", "jog", "record", "coord") for a in actions):
+        raise ValueError("请逐条确认高阶工程指令")
     if not 1 <= len(actions) <= 12:
         raise ValueError("动作数量无效")
     if len(actions) > 1 and (any(a.tool in SOLO for a in actions) or
@@ -436,6 +485,40 @@ def _question(s):
             or re.search(r"吗$|呢$|有什么影响|会怎样|会怎么样|有什么后果|什么意思", s))
 
 
+def _m15_action(text):
+    """Parse compact M15 command forms before the general Chinese editor parser."""
+    s = unicodedata.normalize("NFKC", text).strip().strip("。.!！")
+    m = re.fullmatch(r"(?i)weave\s+(W\d+)\s+(?:pass\s*)?(\d+)\s+(on|off)(?:\s+([0-9.]+))?(?:\s+([0-9.]+))?(?:\s+([0-9.]+))?(?:\s+(zigzag|sinusoid|circular|straight))?", s)
+    if m:
+        p = {"names": [m[1].upper()], "pass_index": int(m[2]), "enabled": m[3].lower() == "on"}
+        if m[4] is not None: p["width_mm"] = float(m[4])
+        if m[5] is not None: p["frequency_hz"] = float(m[5])
+        if m[6] is not None: p["dwell_s"] = float(m[6])
+        if m[7] is not None: p["pattern"] = m[7].lower()
+        return [("weave", p)]
+    m = re.fullmatch(r"(?i)sense\s+(W\d+)\s+(contact|laser|both|on|off|plan|import|apply)(?:\s+(.+))?", s)
+    if m:
+        action = m[2].lower(); p = {"names": [m[1].upper()]}
+        if action in ("contact", "laser", "both"): p["mode"] = action; p["action"] = "plan"
+        else: p["action"] = action; p["mode"] = "contact"
+        if m[3]: p["path"] = m[3].strip().strip('"')
+        return [("sense", p)]
+    m = re.fullmatch(r"(?i)jog\s+(\S+)\s+(J\d+|tcp)\s+([+-]?[0-9.]+)(?:\s+(world|base|tool|joint))?", s)
+    if m:
+        return [("jog", {"robot": m[1], "axis": m[2].upper(), "delta": float(m[3]), "frame": (m[4] or ("tool" if m[2].lower() == "tcp" else "joint")).lower()})]
+    m = re.fullmatch(r"(?i)record\s+(home|point)\s+(\S+)(?:\s+(\S+))?", s)
+    if m:
+        if m[3]:
+            raise ValueError("记录指令多余参数")
+        p = {"kind": m[1].lower(), "robot" if m[1].lower() == "home" else "name": m[2]}
+        return [("record", p)]
+    m = re.fullmatch(r"(?i)coord\s+(W\d+)\s+(\S+)\s+([+-]?[0-9.]+)(?:\s*(?:to|至)\s*|\s+)([+-]?[0-9.]+)(?:\s+(scurve|linear))?(?:\s+([0-9.]+))?", s)
+    if m:
+        return [("coord", {"names": [m[1].upper()], "axis": m[2], "start_deg": float(m[3]),
+                            "end_deg": float(m[4]), "smooth": (m[5] or "linear").lower(), "speed_ratio": float(m[6] or 1.)})]
+    return None
+
+
 class OfflineCommandParser:
     """Return None for questions. A command must parse fully before any proposal."""
 
@@ -445,6 +528,9 @@ class OfflineCommandParser:
             s = re.sub(r"\s+", "", text)
             if _question(s):
                 return None
+            compact = _m15_action(text)
+            if compact is not None:
+                return make_plan(instruction, compact)
             if re.search(r"\bPE_[A-Z_]+\b", text) and not re.search("删除|禁用|翻转|继续|启动|新建", text):
                 return None
             if re.search(r"新建|创建|启动.{0,12}工单", text):

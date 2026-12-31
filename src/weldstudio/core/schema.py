@@ -33,17 +33,22 @@ part = obj(id=key, name=text, format=dict(enum=["step", "stp", "stl", "igs", "ig
            visible=boolean, file=text, sha256=dict(type="string", pattern="^[a-f0-9]{64}$"))
 point = obj(xyz=vec, direction=vec, groove_angle_deg=num(0, 180), approach_dir=vec,
             optional=("approach_dir",))
+sense_point = obj(xyz=vec, normal=vec)
+sensing = obj(mode=dict(enum=["contact", "laser", "both"]), points=array(sense_point, 0, 64),
+              backoff_mm=num(0), travel_mm=num(0.001), enabled=boolean,
+              optional=("points", "backoff_mm", "travel_mm", "enabled"))
 weld = obj(id=key, name=text, group=text, points=array(point, 2), approach_dir=vec,
            part_id={"anyOf": [key, dict(type="null")]}, settings=obj(**dict.fromkeys(KINDS, text)),
            work_angle_deg=work, travel_angle_deg=travel, part_ids=dict(array(key), uniqueItems=True),
            needs_recompute=boolean, enabled=boolean, robot_id=nullable_id,
-           optional=("part_ids", "needs_recompute", "enabled", "robot_id"))
+           sensing=sensing, optional=("part_ids", "needs_recompute", "enabled", "robot_id", "sensing"))
 pass_fields = dict(lateral_offset_mm=num(), height_offset_mm=num(),
                    work_angle_delta_deg=num(-90, 90), travel_angle_delta_deg=num(-170, 170),
                    speed_mm_s={"anyOf": [num(.001), dict(type="null")]},
                    voltage_v={"anyOf": [num(0), dict(type="null")]},
                    current_a={"anyOf": [num(0), dict(type="null")]},
-                   weave={"anyOf": [boolean, dict(type="null")]}, weave_width_mm=num(0))
+                   weave={"anyOf": [boolean, dict(type="null")]}, weave_width_mm=num(0), weave_pattern=dict(enum=["zigzag", "sinusoid", "circular", "straight"]),
+                    weave_frequency_hz=num(0.1, 10), weave_dwell_s=num(0, 2), weave_shape_mm=num(0, 20))
 pass_spec = obj(name=text, optional=tuple(pass_fields), **pass_fields)
 process = obj(name=text, kind=dict(enum=list(KINDS)), voltage_v=num(0), current_a=num(0),
               speed_mm_s=num(.001), arc_start_s=num(0), arc_end_s=num(0), weave=boolean,
@@ -55,7 +60,10 @@ SCHEMAS = {
     "project.json": obj(schema=dict(const="weldstudio/1"), name=text, units=dict(const=LENGTH_UNIT),
                         angleUnits=dict(const=ANGLE_UNIT), parts=array(part, limit=1000),
                         setups=array(setup, limit=1000), active_setup_id=nullable_id,
-                        optional=("setups", "active_setup_id")),
+                        project_id=key, daq_runs=array(obj(
+                            run_ref=dict(type="string", pattern="^RUN-[0-9]{8}-[0-9]{6}-[a-f0-9]{12}$", maxLength=32),
+                            manifest_sha256=dict(type="string", pattern="^[a-f0-9]{64}$", maxLength=64))),
+                        optional=("setups", "active_setup_id", "project_id", "daq_runs")),
     "welds.json": array(weld), "settings.json": array(process),
     "cell.json": obj(length_mm=num(40, 2000), nozzle_radius_mm=num(.1, 200),
                      body_radius_mm=num(.1, 300), stickout_clearance_mm=num(0, 300),
@@ -88,7 +96,9 @@ segment = obj(id=key, phase=dict(enum=list(PHASES)), weld_id=nullable_id,
               pass_index=dict(type="integer", minimum=0),
               positioner_targets=dict(type="object", propertyNames=key, minProperties=1, maxProperties=1,
                                       additionalProperties=array(num(), 1, 2)),
-              optional=("weld_id", "process", "pass_index", "positioner_targets"))
+              positioner_motion=obj(axis_id=key, start_deg=num(), end_deg=num(),
+                                    smooth=dict(enum=["linear", "scurve"])),
+              optional=("weld_id", "process", "pass_index", "positioner_targets", "positioner_motion"))
 program = obj(id=key, robot_id=key, home_joints=array(num()), segments=array(segment))
 
 ROBOT_SCHEMA = obj(**{"robot-schema": dict(const=ROBOT_VERSION)}, robots=array(robot),
@@ -216,6 +226,8 @@ def _validate_programs(programs, robots, weld_ids, passes, station):
             raise WeldError("ERR_SCHEMA", "home_joints 与 joint_zeros 长度不符")
         _unique_ids(prog["segments"], "segments")
         defined = {}
+        last_angle = {}
+        motions = {}
         tables = {p["id"]: p for p in station.get("positioners", [])}
         for s in prog["segments"]:
             if s.get("weld_id") is not None:
@@ -224,6 +236,24 @@ def _validate_programs(programs, robots, weld_ids, passes, station):
                 targets = s.get("positioner_targets", {})
                 if defined.setdefault(s.get("weld_id"), targets) != targets:
                     raise WeldError("ERR_PROGRAM", "同一焊缝的道次变位角不一致")
+            if "positioner_targets" in s and "positioner_motion" in s:
+                raise WeldError("ERR_PROGRAM", "positioner_targets 与 positioner_motion 互斥")
+            if "positioner_motion" in s:
+                motion = s["positioner_motion"]
+                if s["phase"] != "weld" or not s.get("weld_id"):
+                    raise WeldError("ERR_PROGRAM", "positioner_motion 必须绑定焊接段")
+                _reference(motion["axis_id"], tables, "segment.positioner_motion.axis_id")
+                table = tables[motion["axis_id"]]
+                if table["kind"] != "turntable" or len(table["axes"]) != 1 or table["axes"][0]["kind"] != "revolute":
+                    raise WeldError("ERR_PROGRAM", "焊中协调仅支持单轴旋转变位机")
+                axis = motion["axis_id"]
+                if len(robots) != 1 or motions.setdefault(s["weld_id"], axis) != axis:
+                    raise WeldError("ERR_PROGRAM", "连续协调须使用同一单臂和变位轴")
+                if motion["start_deg"] != last_angle.get(axis, table["axes"][0]["home"]):
+                    raise WeldError("ERR_PROGRAM", "联动起始角与前段或 Home 不连续")
+                for key in ("start_deg", "end_deg"):
+                    validate_rotary_target(table["kind"], None, table["axes"], [motion[key]])
+                last_angle[axis] = motion["end_deg"]
             if "positioner_targets" in s:
                 if s["phase"] != "weld" or not s.get("weld_id"):
                     raise WeldError("ERR_PROGRAM", "分缝目标角必须绑定焊接段")
@@ -231,6 +261,7 @@ def _validate_programs(programs, robots, weld_ids, passes, station):
                     _reference(key, tables, "segment.positioner_targets")
                     table = tables[key]
                     validate_rotary_target(table["kind"], table.get("carries_robot"), table["axes"], q)
+                    last_angle[key] = q[0]
             if "pass_index" in s:
                 index = s["pass_index"]
                 if (type(index) is not int or s["phase"] in ("home", "park")
@@ -246,8 +277,19 @@ def _validate_programs(programs, robots, weld_ids, passes, station):
 def validate_pass(spec, work_angle, travel_angle):
     """Apply wire constraints to unsaved passes too, before generating motion."""
     _check_document("settings.json", spec, pass_spec)
-    if (any(isinstance(v, Real) and not isfinite(v) for v in spec.values())
-            or not 0 <= work_angle + spec.get("work_angle_delta_deg", 0) <= 90
+    pattern = spec.get("weave_pattern", "zigzag")
+    freq = spec.get("weave_frequency_hz", 1.5)
+    dwell = spec.get("weave_dwell_s", 0.2)
+    shape = spec.get("weave_shape_mm", 0.)
+    if pattern not in ("zigzag", "sinusoid", "circular", "straight"):
+        raise WeldError("ERR_SCHEMA", "weave_pattern 无效")
+    if any(isinstance(v, Real) and not isfinite(v) for v in spec.values()) or not (0.1 <= freq <= 10 and 0 <= dwell <= 2 and 0 <= shape <= 20):
+        raise WeldError("ERR_SCHEMA", "摆焊参数必须是有限值并在允许范围内")
+    if spec.get("weave") is False and (shape or dwell not in (0., .2) or freq != 1.5 or pattern != "zigzag"):
+        raise WeldError("ERR_SCHEMA", "关闭摆焊时新增参数必须归零或采用默认值")
+    if spec.get("weave_width_mm", 0) > 20 or 0 < spec.get("weave_width_mm", 0) < .1:
+        raise WeldError("ERR_SCHEMA", "非零摆幅须在 0.1–20 mm 内")
+    if (not 0 <= work_angle + spec.get("work_angle_delta_deg", 0) <= 90
             or not -85 <= travel_angle + spec.get("travel_angle_delta_deg", 0) <= 85):
         raise WeldError("ERR_SCHEMA", "道次参数或枪姿超出范围")
 
@@ -316,6 +358,13 @@ def validate(docs):
             raise WeldError("ERR_REFERENCE", "part_ids 首项与主部件不一致")
         for ref in refs:
             _reference(ref, parts, "weld.part_ids")
+        if "sensing" in w and w["sensing"].get("enabled", True):
+            block = w["sensing"]
+            if not 0 < block.get("backoff_mm", 15.) < block.get("travel_mm", 40.):
+                raise WeldError("ERR_SENSE", "寻位退距必须为正且小于行程")
+            if "points" in block and (len(block["points"]) < 3 or any(
+                    sum(x*x for x in p["normal"]) < 1e-12 for p in block["points"])):
+                raise WeldError("ERR_SENSE", "寻位需要至少三个法向有效的点")
         passes[w["id"]] = library[w["settings"]["weld_process"]]
         for spec in passes[w["id"]]:
             validate_pass(spec, w["work_angle_deg"], w["travel_angle_deg"])

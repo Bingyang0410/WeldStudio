@@ -424,6 +424,11 @@ class CopilotPanel(QWidget):
         current = station.view.project if ws.worker and ws.preview.visible and station.view else self.win.project
         ctx = build_context(current, run, None if ws.worker else station.dual_solved or station.solved,
                             paused=ws.paused)
+        if not ws.worker and not station.is_dual and station.kin:
+            from weldstudio.agents.sim_tools import pendant_state, coord_preview
+            ctx["pendant_state"] = pendant_state(self.win.teach_pendant.pendant_state())
+            if station.solved:
+                ctx["coord_preview"] = coord_preview(station.solved)
         panel = ws.review
         if panel.gate:
             ctx.update(review_gate=panel.gate, revision=panel.revision)

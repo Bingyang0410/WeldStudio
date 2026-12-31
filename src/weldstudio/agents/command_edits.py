@@ -12,6 +12,12 @@ def project_rows(project, geometry):
     labels = classify_project_welds(project, geometry)
     setup = require_setup_scope(project)
     settings = {s.name: s for s in project.settings if s.kind == "weld_process"}
+    motion_by_weld = {}
+    for program in getattr(project, "programs", ()):
+        for segment in getattr(program, "segments", ()):
+            if getattr(segment, "phase", None) == "weld" and getattr(segment, "weld_id", None):
+                if getattr(segment, "positioner_motion", None):
+                    motion_by_weld[segment.weld_id] = deepcopy(segment.positioner_motion)
     rows = []
     for w in project.welds:
         process = settings[w.settings["weld_process"]]
@@ -20,7 +26,8 @@ def project_rows(project, geometry):
                          position=labels[w.id].position_code, end_wrap=bool(labels[w.id].end_wrap),
                          length_mm=w.length, current_a=process.current_a, voltage_v=process.voltage_v,
                          travel_speed_mm_s=process.speed_mm_s, work_angle_deg=w.work_angle_deg,
-                         travel_angle_deg=w.travel_angle_deg))
+                         travel_angle_deg=w.travel_angle_deg, sensing=deepcopy(getattr(w, "sensing", None)),
+                         weave={}, positioner_motion=motion_by_weld.get(w.id)))
     return rows
 
 
@@ -184,9 +191,40 @@ def resolve(plan, source, gate=None):
             else:
                 lines.append(a.summary)
             continue
+        if gate and tool in ("weave", "sense", "jog", "record", "coord"):
+            raise ValueError("高阶指令须在空闲专业工作台上单独确认")
+        if tool in ("jog", "record"):
+            lines.append(a.summary)
+            continue
         if gate and (gate == "process_review") != (tool == "update_process"):
             raise ValueError("当前关卡不允许该操作，请在相应确认表或工程台调整")
-        if tool == "filter_welds":
+        if tool == "weave":
+            targets = _named(rows, p["names"])
+            for row in targets:
+                row["weave"] = dict({k: v for k, v in p.items() if k != "names"})
+            status = "开启" if p["enabled"] else "关闭"
+            details = "".join(f" · {p[k]} {unit}" for k, unit in (("width_mm", "mm"), ("frequency_hz", "Hz"),
+                                                                  ("dwell_s", "s"), ("pattern", "")) if k in p)
+            lines.append(f"摆焊 · {_names(targets)} · 第 {p['pass_index']} 道 · {status}{details}")
+        elif tool == "sense":
+            targets = _named(rows, p["names"])
+            for row in targets:
+                sensing = {k: v for k, v in p.items() if k not in ("names", "action", "path")}
+                sensing["enabled"] = p.get("action", "plan") != "off"
+                sensing.setdefault("mode", "contact")
+                prior = row.get("sensing") or {}
+                if p.get("action") in ("on", "off") and prior:
+                    sensing = {**prior, "enabled": p["action"] == "on"}
+                row["sensing"] = sensing
+            lines.append(f"寻位 · {_names(targets)} · {p.get('action', 'plan')} {p.get('mode', '')} {p.get('path', '')}")
+        elif tool == "coord":
+            targets = _named(rows, p["names"])
+            for row in targets:
+                row["positioner_motion"] = dict({k: v for k, v in p.items()
+                                                  if k in ("axis", "start_deg", "end_deg", "smooth", "speed_ratio")})
+            lines.append(f"焊中协调 · {_names(targets)} · {p['axis']}  {p['start_deg']:g}° → {p['end_deg']:g}°"
+                         f"  ×{p.get('speed_ratio', 1.):g}")
+        elif tool == "filter_welds":
             targets = _filter(p, rows)
             lines.append("  ·  ".join(word+" "+_names(group) for flag, word in ((True, "启用"), (False, "禁用"))
                                      if (group := [r for r in targets if r["enabled"] == flag])))
@@ -241,6 +279,51 @@ def edited_project(project, original, rows):
         if r["flipped"]:
             w.flip()
         w.work_angle_deg, w.travel_angle_deg = r["work_angle_deg"], r["travel_angle_deg"]
+        if "sensing" in r and r.get("sensing") is not None:
+            w.sensing = deepcopy(r["sensing"])
+        elif "sensing" in r and r.get("sensing") is None:
+            w.sensing = None
+        if r.get("weave"):
+            spec_edits = {k: v for k, v in r["weave"].items() if k not in ("enabled", "pass_index")}
+            if "width_mm" in spec_edits:
+                spec_edits["weave_width_mm"] = spec_edits.pop("width_mm")
+            if "frequency_hz" in spec_edits:
+                spec_edits["weave_frequency_hz"] = spec_edits.pop("frequency_hz")
+            if "dwell_s" in spec_edits:
+                spec_edits["weave_dwell_s"] = spec_edits.pop("dwell_s")
+            if "pattern" in spec_edits:
+                spec_edits["weave_pattern"] = spec_edits.pop("pattern")
+            proc = pool[w.settings["weld_process"]]
+            from weldstudio.core.models import PassSpec
+            from weldstudio.core.schema import validate_pass
+            index = r["weave"]["pass_index"]-1
+            passes = list(proc.passes or (PassSpec("Pass 1"),))
+            if not 0 <= index < len(passes):
+                raise ValueError("摆焊道次超出工艺范围")
+            enabled = r["weave"]["enabled"]
+            if enabled:
+                spec_edits.setdefault("weave_width_mm", passes[index].weave_width_mm or 2.)
+            else:
+                spec_edits.update(weave_width_mm=0., weave_pattern="zigzag", weave_shape_mm=0.,
+                                  weave_dwell_s=.2, weave_frequency_hz=1.5)
+            passes[index] = replace(passes[index], weave=enabled, **spec_edits)
+            validate_pass(vars(passes[index]), w.work_angle_deg, w.travel_angle_deg)
+            n = 1
+            while (name := f"摆焊复核-{n:03}") in pool:
+                n += 1
+            new = replace(proc, name=name, passes=tuple(passes))
+            candidate.settings.append(new)
+            pool[name] = bindings[w.id] = new
+            w.settings["weld_process"] = name
+            if not proc.passes:
+                for pg in candidate.programs:
+                    for seg in pg.segments:
+                        if seg.weld_id == w.id:
+                            seg.pass_index = 0
+        if r.get("positioner_motion") != old.get("positioner_motion"):
+            from weldstudio.trajectory.coordination import bind_motion
+            motion = deepcopy(r["positioner_motion"])
+            bind_motion(candidate, w, motion.pop("axis"), **motion)
         fields = {("speed_mm_s" if k == "travel_speed_mm_s" else k): r[k]
                   for k in ("current_a", "voltage_v", "travel_speed_mm_s") if r[k] != old[k]}
         if fields:
@@ -254,7 +337,7 @@ def edited_project(project, original, rows):
             w.settings["weld_process"] = name
             bindings[w.id] = pool[name]
     if changed_scope:
-        if any(s.positioner_targets for pg in candidate.programs for s in pg.segments):
+        if any(s.positioner_targets or s.positioner_motion for pg in candidate.programs for s in pg.segments):
             raise ValueError("工程含分缝外轴目标，请在对应工单关卡中调整，避免丢失外轴绑定")
         _invalidate(candidate)  # retain custom Home, invalidate compiled selection
     else:
@@ -265,7 +348,13 @@ def edited_project(project, original, rows):
                 if s.phase == "weld" and s.weld_id in bindings:
                     proc = bindings[s.weld_id]
                     spec = proc.passes[s.pass_index] if s.pass_index is not None else None
+                    ratio = 1.
+                    if s.positioner_motion:
+                        source = next(w for w in project.welds if w.id == s.weld_id)
+                        previous = pool[s.process or source.settings["weld_process"]]
+                        old_pass = previous.passes[s.pass_index] if previous.passes and s.pass_index is not None else None
+                        ratio = s.speed_mm_s / ((old_pass and old_pass.speed_mm_s) or previous.speed_mm_s)
                     s.process = proc.name
-                    s.speed_mm_s = (spec and spec.speed_mm_s) or proc.speed_mm_s
+                    s.speed_mm_s = ((spec and spec.speed_mm_s) or proc.speed_mm_s)*ratio
     require_setup_scope(candidate)
     return candidate

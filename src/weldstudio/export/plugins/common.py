@@ -138,3 +138,30 @@ def draft_lines(ir):
         yield "SIMULATION ONLY - NEVER RUN"
         for key, n in sorted(ir.code_counts.items()):
             yield f"{re.sub('[^A-Z_0-9]', '_', key)}={n}"
+
+
+def motion_notes(ir, point, brand):
+    """Annotate only verified movements, in order, before the park segment."""
+    if point.coordination:
+        data = point.coordination
+        axis = identifier(data["axis_id"], 20)
+        if point.arc_event in ("start", "start_end"):
+            yield (f"COORD WELD {identifier(point.weld_id, 24)}: positioner {axis} "
+                   f"{number(data['start_deg'])} -> {number(data['end_deg'])} deg, ratio {number(data['ratio'])}")
+        prefix = {"ABB": "extaxis_", "KUKA": "$AX_"}.get(brand, "")
+        yield f"COORD_POINT {point.index} {prefix}{axis}={point.positioner_joints[data['axis_id']][0]:.6f} deg"
+    if point.sense_index is None:
+        return
+    record = next(s for s in ir.sense_instructions if s["weld_id"] == point.weld_id)
+    key = identifier(point.weld_id, 24)
+    if point.sense_index == 0:
+        prefix = "" if brand == "ABB" else "TOUCH "
+        yield (f"{prefix}SENSE WELD {key}: {len(record['points'])} pts, "
+               f"backoff {number(record['backoff_mm'])} mm / {record['mode']}")
+        yield {"ABB": "SearchSense trigger", "KUKA": "$TOUCH offset - verify before use"}.get(
+            brand, "USE TOUCH-SENSE OFFSET")
+    yield f"SENSE_POINT {key}_{point.sense_index+1} P{point.index}"
+
+
+def coordination_enabled(ir):
+    return ir.coordination

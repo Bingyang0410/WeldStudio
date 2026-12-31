@@ -11,6 +11,7 @@ from weldstudio.robot.platforms import ENV_IDS
 from weldstudio.robot.layout import bearing_surface, compute_reach_envelope, rail_geometry
 from vtkmodules.vtkCommonMath import vtkMatrix4x4
 from weldstudio.collision.torch import envelopes, oriented_stations, pose, work_frame
+from weldstudio.welds.weave import pattern_for, sample_weave, envelope_polygon, lateral_frames
 
 RED, GREEN, BLUE, GOLD = "#ef3545", "#05ad79", "#0063dc", "#eb8a08"
 DISABLED = "#a7afb7"
@@ -74,6 +75,7 @@ class Viewport(QtInteractor):
         self.track_guides = {}
         self.parts = {}
         self.weld_actors = {}
+        self.weave_actors = []
         self.weld_pick_points = {}
         self.fixture_actors = {}
         self.floor_actor = self.grid_actor = None
@@ -405,6 +407,53 @@ class Viewport(QtInteractor):
             for actor in group:
                 actor.SetVisibility(visible)
 
+    def show_probe(self, plan):
+        for actor in getattr(self, "probe_actors", []):
+            self.remove_actor(actor, render=False, reset_camera=False)
+        self.probe_actors = []
+        if plan:
+            for point in plan.contact_points:
+                for mesh, color in ((pv.Sphere(radius=3., center=point.xyz), RED),
+                                    (pv.Sphere(radius=2.5, center=point.origin), GREEN),
+                                    (pv.Line(point.xyz, point.origin).tube(radius=.55), GOLD)):
+                    self.probe_actors.append(self.add_mesh(mesh, color=color, render=False, pickable=False))
+        self.render()
+
+    def draw_weave(self, project, weld, *, robot=False):
+        from weldstudio.trajectory.program import pass_weld, process_for
+        if not weld.enabled or weld.needs_recompute:
+            return
+        process = process_for(project, weld)
+        for spec in process.passes:
+            try:
+                pattern = pattern_for(process, spec)
+                if pattern is None:
+                    continue
+                seam = pass_weld(weld, spec)
+                samples = sample_weave(seam.points, pattern, lateral_frames(seam))
+            except ValueError:
+                continue
+            coords = [s.xyz for s in samples if not s.dwell]
+            polygon = envelope_polygon(samples)
+            n = len(coords)
+            faces = [[4, i, i+1, 2*n-2-i, 2*n-1-i] for i in range(n-1)]
+            band = pv.PolyData(np.asarray(polygon), np.asarray(faces))
+            for mesh, color, opacity in ((band, "#16cacf", .46),
+                                          (line(coords).tube(radius=.15), "#f45913", 1.)):
+                if robot:
+                    # The preview lies on the joint faces. Render it as an
+                    # annotation so the part cannot occlude the envelope.
+                    actor = pv.Actor(mapper=pv.DataSetMapper(dataset=mesh))
+                    actor.mapper.scalar_visibility = False
+                    actor.prop.color = color
+                    actor.prop.opacity = opacity
+                    actor.prop.lighting = False
+                    actor.pickable = False
+                    self.overlay.AddActor(actor)
+                else:
+                    actor = self._annotation(mesh, color, opacity)
+                self.weave_actors.append((weld, actor))
+
     def _path(self, weld, report, active):
         radius = self.span*(.005 if active else .0038)
         coords = np.array([p.xyz for p in weld.points])
@@ -467,6 +516,7 @@ class Viewport(QtInteractor):
         self.overlay.RemoveAllViewProps()
         self.parts.clear()
         self.weld_actors.clear()
+        self.weave_actors.clear()
         self.weld_pick_points.clear()
         self.tools.clear()
         self.edge_cells, self.triangle_edges = {}, {}
@@ -545,6 +595,7 @@ class Viewport(QtInteractor):
         reports = reports or {}
         for w in project.welds:
             if self.show_paths:
+                self.draw_weave(project, w)
                 self._path(w, reports.get(w.id), w is active and (w.enabled or not project.active_setup_id))
             if self.show_torch and w is active and w.enabled and not w.needs_recompute:
                 self._preview(project, w, reports.get(w.id), sample)

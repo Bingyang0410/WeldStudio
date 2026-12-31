@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 from weldstudio.core.models import WeldError
 from ..base import ExportResult
 from .common import (check_options, controller_name, dual_header, external_values,
-                     process_numbers, setup_header, sync_at)
+                     process_numbers, setup_header, sync_at, motion_notes, coordination_enabled)
 
 
 _WARNING = "KRL 仅供离线审查，未经实体控制器验证，严禁直接上机。请复核基座、工具、外轴与安全联锁。"
@@ -78,6 +78,10 @@ def _header(ir, project):
     yield "; WeldStudio sampled simulation"
     yield "; NOT VERIFIED ON CONTROLLER"
     yield "; DO NOT RUN ON REAL EQUIPMENT"
+    if coordination_enabled(ir):
+        yield "; SOFTWARE COORDINATION - VERIFY ON CONTROLLER"
+    if ir.weave_strategy == "sampled":
+        yield "; SOFTWARE WEAVE - CONTROLLER MOTION, VERIFY FEED"
     yield "; Offline process placeholders only. No ArcTech or certified interlocks."
     yield "; XYZ mm / ABC deg Z-Y-X / A1..A6 deg / CP m/s"
     yield "; WORLD = simulation world. Verify ROBROOT, TCP and external kinematics."
@@ -104,6 +108,8 @@ def _schedules(data, schedules):
                                  ("END", proc.arc_end_s, "s"), ("WIDTH", proc.weave_width_mm, "mm")):
             data.append(f"DECL REAL WS{key}{n}={_real(value)} ; {unit}")
         data.append(f"DECL BOOL WSWEAVE{n}={'TRUE' if proc.weave else 'FALSE'}")
+        if proc.weave:
+            data.append(f"; WEAVE {n}: shape {_comment(proc.weave_pattern)} width {_real(proc.weave_width_mm)} mm freq {_real(proc.weave_frequency_hz)} Hz dwell {_real(proc.weave_dwell_s)} s")
 
 
 def _arc(src, point, n):
@@ -119,6 +125,7 @@ def _arc(src, point, n):
 
 
 class KukaKRL:
+    supports_sampled_weave = True
     plugin_id = "kuka_krl"
     display_name = "KUKA KRL (.src/.dat)"
     file_extension = ".src"
@@ -142,8 +149,9 @@ class KukaKRL:
         limits = {pos.id: [a.operating_limit for a in pos.axes] for pos in project.positioners}
         percent = speed = None
         for p in ir.points:
+            src.extend("; "+row for row in motion_notes(ir, p, "KUKA"))
             pt = f"WSP{p.index}"
-            if p.motion_type == "joint":
+            if p.motion_type == "joint" or p.coordination or p.sense_index is not None:
                 kind, move = "E6AXIS", "PTP"
                 keys = [f"A{i}" for i in range(1, 7)]
                 values = p.joints_deg
@@ -163,7 +171,7 @@ class KukaKRL:
             axes = external_values(ir, p)
             keys.extend(f"E{i+1}" for i in range(len(axes)))
             data.append(f"DECL {kind} {pt}="+_record(keys, (*values, *axes)))
-            src.append(f"{move} {pt} ; {p.phase}")
+            src.append(f"WAIT SEC {_real(p.dwell_s)}" if p.dwell_s else f"{move} {pt} ; {p.phase}")
             if p.process and p.arc_event != "none":
                 _arc(src, p, schedules[p.process])
             sync = sync_at(ir, p)

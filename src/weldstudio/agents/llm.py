@@ -352,6 +352,11 @@ class OfflineDeterministicDriver:
         if plan:
             return _proposal(plan)
         ctx = context or {}
+        if q.strip().lower() in ("pendant_state", "示教器状态", "coord_preview", "联动预览"):
+            key = "pendant_state" if q.strip().lower() in ("pendant_state", "示教器状态") else "coord_preview"
+            if key in ctx:
+                return CopilotResponse(str(ctx[key]), "当前工作站的只读状态")
+            return CopilotResponse("暂无对应的示教或联动数据。", "当前上下文未提供该状态")
         codes = ctx.get("code_counts") or {}
         requested = [code for code in ERROR_CATALOG_MAP if code in q.upper()]
         state = ctx.get("plan_status", "NOT_CHECKED")

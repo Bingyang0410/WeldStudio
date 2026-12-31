@@ -40,12 +40,14 @@ class SolvedFrame:
     tcp_matrix: np.ndarray
     diagnostics: tuple
     status: str
+    dwell_s: float = field(default=0., kw_only=True)
+    sense_index: int | None = field(default=None, kw_only=True)
 
 
 def _weld_geometry(project, welds):
     settings = {s.name: s for s in project.settings if s.kind == "weld_process"}
     poses = [(w.id, w.part_id, w.part_ids, w.needs_recompute, w.enabled, w.points, w.approach_dir,
-              w.work_angle_deg, w.travel_angle_deg, settings.get(w.settings["weld_process"]))
+              w.work_angle_deg, w.travel_angle_deg, w.sensing, settings.get(w.settings["weld_process"]))
              for w in welds]
     # Also invalidate an enabled-only plan when an excluded seam is switched back on.
     state = poses, tuple((w.id, w.enabled) for w in project.welds)
@@ -75,6 +77,9 @@ class SolvedTrajectory:
 
     routes: tuple = field(default=(), compare=False)
     candidates: tuple = field(default=(), compare=False)
+    weave_strategy: str = "native"
+    verified_motion: tuple = field(default=(), repr=False, compare=False)
+    planning_options: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def planning_details(self):
@@ -83,7 +88,14 @@ class SolvedTrajectory:
     def base_at(self, axes):
         return self.base if self.carrier is None else self.carrier.delta(axes) @ self.base
 
+    def motion_record(self):
+        return (self.weave_strategy, tuple((f.segment_index, f.t_s, f.joints_deg, f.dwell_s, f.sense_index,
+                                           tuple((k, tuple(q)) for k, q in f.positioner_joints.items()))
+                                          for f in self.frames))
+
     def matches_source(self, project, robot):
+        if self.verified_motion and self.verified_motion != self.motion_record():
+            return False
         if not self.source_inputs:
             return False
         if self.checked_axes:
@@ -214,6 +226,8 @@ class _Planner:
         self.max_step, self.speed = max_step, speed
         self.limits, self.stop, self.progress = limits, cancel_check, progress_cb
         self.samples, self.metadata = [], []
+        self.weave_strategy = "native"
+        self.holds, self.sense_indices = {}, {}
         self.retried, self.lifted, self.rrt = [], [], []
         self.routes, self.candidates = [], []
         self.defer_search = False
@@ -462,7 +476,7 @@ class _Planner:
             raise WeldError("ERR_PROGRAM", "焊缝段序与程序不一致，请重新生成轨迹")
         _, approach, welding, retract = segments
         if spec and (welding.process != weld.settings["weld_process"] or
-                     (spec.speed_mm_s is not None and welding.speed_mm_s != spec.speed_mm_s)):
+                     (not welding.positioner_motion and spec.speed_mm_s is not None and welding.speed_mm_s != spec.speed_mm_s)):
             raise WeldError("ERR_PROGRAM", "道次工艺或速度已修改，请重新生成程序")
         seam = pass_weld(weld, spec)
         transforms = self.scene.placement(axes)[1]
@@ -474,27 +488,73 @@ class _Planner:
             if not np.allclose(other, transform, rtol=0, atol=1e-7):
                 raise WeldError("ERR_STALE_WELD", "关联部件转位不同步，须重新识缝")
 
+        from weldstudio.welds.weave import pattern_for
+        from .program import process_for
+        from .weave_points import weave_points
+        pattern = None
+        if self.weave_strategy == "sampled":
+            process = process_for(self.scene.project, weld)
+            if not spec and process.weave:
+                raise WeldError("ERR_WEAVE", "软件摆动须先在道次上指定摆幅")
+            pattern = pattern_for(process, spec, welding.speed_mm_s)
+
         def path(step):
             points = weld_targets(self.scene.project, seam, step)
-            if weld.part_id in self.scene.mounts:
+            if pattern:
+                points, self.holds[index+2] = weave_points(seam, pattern, points)
+            if weld.part_id in self.scene.mounts and not welding.positioner_motion:
                 points = [(d, transform @ pose) for d, pose in points]
             return points
 
         poses = path(self.step_mm)
-        tracking = carrier_tracking(self.scene.project, self.scene.kin, poses) if automatic else None
+        motion = welding.positioner_motion
+        tracking = carrier_tracking(self.scene.project, self.scene.kin, poses) if automatic and not motion else None
         if tracking is not None and self.step_mm > TRACKING_STEP_MM:
             poses = path(TRACKING_STEP_MM)
             tracking = carrier_tracking(self.scene.project, self.scene.kin, poses)
         if tracking is None:
             stations = [axes]*len(poses)
+            if motion:
+                from .coordination import plan_coordination
+                key = motion["axis_id"]
+                table = self.scene.options.get(key)
+                if (not table or table.kind != "turntable" or len(table.axes) != 1
+                        or table.axes[0].kind != "revolute" or len(self.scene.project.robots) != 1):
+                    raise WeldError("ERR_SYNC", "协调运动需要单臂和单旋转轴")
+                follows = self.scene.mounts.get(weld.part_id) == key
+                if not follows and table.carries_robot != self.scene.robot.id:
+                    raise WeldError("ERR_SYNC", "指定轴未承载当前机器人或焊接工件")
+                if follows and any(self.scene.mounts.get(pid) != key for pid in weld.part_ids):
+                    raise WeldError("ERR_SYNC", "多部件装夹不同步")
+                if self.axes[key][0] != motion["start_deg"]:
+                    raise WeldError("ERR_SYNC", "起始角与上一段或 Home 不连续")
+                nominal = spec and spec.speed_mm_s or process_for(self.scene.project, weld).speed_mm_s
+                def placement(angle):
+                    delta = self.scene.placement({**axes, key: (angle,)})[1]
+                    return delta.get(self.scene.mounts.get(weld.part_id), np.eye(4))
+                preview = plan_coordination([p for _, p in poses], table.axes[0], motion["start_deg"],
+                                            motion["end_deg"], welding.speed_mm_s/nominal,
+                                            distances=[d for d, _ in poses], smooth=motion["smooth"],
+                                            transform=placement, speed_mm_s=nominal)
+                poses = [(s.t_s*welding.speed_mm_s, s.tcp) for s in preview.samples]
+                stations = [{**axes, key: (s.positioner_deg,)} for s in preview.samples]
+                if pattern:
+                    self.holds[index+2] = {i: pattern.dwell_s for i in range(1, len(poses))
+                                           if poses[i][0] == poses[i-1][0] and np.array_equal(poses[i][1], poses[i-1][1])}
+                self.tracked = True
         else:
             self.tracked = True
             uid = self.scene.carrier.id
             stations = [{**axes, uid: (x,)} for x in tracking]
         start, end = poses[0][1], poses[-1][1]
         approach_start = _offset(start, approach.approach_mm)
-        preview_axes = stations if tracking is not None else axes
+        preview_axes = stations if tracking is not None or motion else axes
         cands = self._wrist_candidates(approach_start, poses, preview_axes) if not self.cancelled_now() else []
+
+        from weldstudio.sensing.probe_plan import bound_plan
+        last_pass = not any(s.phase == "weld" and s.weld_id == weld.id
+                            for s in self.program.segments[index+4:])
+        probe = bound_plan(weld) if last_pass else None
 
         def run_seam(end_q):
             self.transition(index, approach_start, stations[0], end_q=end_q)
@@ -506,10 +566,36 @@ class _Planner:
                     count = max(1, ceil(distance/self.step_mm))
                     steps = [i*distance/count for i in range(1, count+1)]
                     points = [(d, _offset(start, distance-d) if j == 1 else _offset(end, d)) for d in steps]
+                if j == 3 and probe:
+                    # Keep one verified path through the safety points, target
+                    # and retreat of every search. No postprocessor-only moves.
+                    delta = self.scene.placement(stations[-1])[1].get(
+                        self.scene.mounts.get(weld.part_id), np.eye(4))
+                    markers = self.sense_indices[index+j] = {}
+                    for contact in probe.contact_points:
+                        route = [(contact.origin, None), (contact.xyz, contact.index), (contact.origin, None)]
+                        if contact.kind == "laser":
+                            route = [(contact.origin, contact.index)]
+                        for xyz, marker in route:
+                            d0, initial = points[-1]
+                            diff = (delta @ np.r_[xyz, 1.])[:3]-initial[:3, 3]
+                            length = np.linalg.norm(diff)
+                            if length > 100000:
+                                raise WeldError("ERR_SENSE", "寻位路径超出工作范围")
+                            steps = max(1, ceil(length/min(self.step_mm, 2.)))
+                            for k in range(1, steps+1):
+                                target = initial.copy()
+                                target[:3, 3] += diff*(k/steps)
+                                points.append((d0+length*k/steps, target))
+                            if marker is not None:
+                                markers[len(points)-1] = marker
                 positions = stations if j == 2 else [stations[0 if j == 1 else -1]]*len(points)
                 requests = [Station(p, d, positioner_joints=axis)
                             for (d, p), axis in zip(points, positions, strict=True)]
                 durations = np.diff([0., *(d for d, _ in points)])/segment.speed_mm_s
+                if j == 2 and pattern:
+                    for ordinal, seconds in self.holds[index+2].items():
+                        durations[ordinal] = seconds
                 if j == 2 and tracking is not None:
                     travel = abs(np.diff(tracking, prepend=tracking[0]))
                     if travel.max() > TRACKING_STEP_MM+1e-7:
@@ -630,13 +716,18 @@ class _Planner:
     def finish(self, source_inputs):
         _global_samples(self.samples, self.scene.kin)
         frames = []
+        counts = {}
         for (t, i, axes), sample in zip(self.metadata, self.samples, strict=True):
             seg = self.program.segments[i]
             status = CollisionReport("", [sample]).status
+            ordinal = counts.get(i, 0)
+            counts[i] = ordinal+1
             frames.append(SolvedFrame(t, i, seg.phase, seg.weld_id, sample.joints, axes,
-                                      np.reshape(sample.matrix, (4, 4)), sample.diagnostics, status))
+                                      np.reshape(sample.matrix, (4, 4)), sample.diagnostics, status,
+                                      dwell_s=self.holds.get(i, {}).get(ordinal, 0.),
+                                      sense_index=self.sense_indices.get(i, {}).get(ordinal)))
         checked_axes = ()
-        if self.tracked or any(s.positioner_targets for s in self.program.segments):
+        if self.tracked or any(s.positioner_targets or s.positioner_motion for s in self.program.segments):
             checked_axes = tuple(tuple((k, tuple(q)) for k, q in f.positioner_joints.items()) for f in frames)
         return SolvedTrajectory(self.program, tuple(frames), CollisionReport(self.program.id, self.samples),
                                 self.scene.kin, self.scene.base, self.scene.flange_tcp, self.cancelled,
@@ -650,7 +741,8 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
                  cancel_check=None, progress_cb=None, joint_limits=None, mounts=None,
                  home_joints=None, return_home=False, program=None, use_rrt=True,
                  rrt_seed=20261223, rrt_max_iters=600, static_scene=None, step_mm=10.,
-                 correction: CorrectionResult | None = None, correction_weld_ids=None, use_dls=None):
+                 correction: CorrectionResult | None = None, correction_weld_ids=None, use_dls=None,
+                 weave_strategy="native"):
     """Solve a program using one local scene. Progress counts completed segments.
 
     positioner_joints can be one ID-to-vector mapping or a sequence of mappings
@@ -659,7 +751,10 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
     use_dls overrides automatic selection for repeatable comparisons. Carrier slides use
     millimetres at 500 mm/s, with independent 5 mm collision sampling.
     """
+    if weave_strategy not in ("native", "sampled"):
+        raise WeldError("ERR_WEAVE", "摆动策略无效")
     welds = list(welds)
+    selected_ids = tuple(w.id for w in welds)
     if project.active_setup_id:
         from weldstudio.welds.setups import require_setup_scope
         allowed = set(require_setup_scope(project).weld_ids)
@@ -680,7 +775,11 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
     program = expand_legacy_program(program, runs, len(welds))
     segments = program.segments
     park = bool(segments and segments[-1].phase == "park")
-    if (program.robot_id != robot_model.id or not welds or len(segments) != 1+4*len(runs)+park
+    offset = 1
+    while (offset < len(segments) and segments[offset].phase == "transition"
+           and segments[offset].joint_mode == "explicit" and not segments[offset].weld_id):
+        offset += 1
+    if (program.robot_id != robot_model.id or not welds or len(segments) != offset+4*len(runs)+park
             or segments[0].phase != "home" or segments[0].joints != program.home_joints):
         raise WeldError("ERR_PROGRAM", "仅支持标准段序，请重新生成轨迹")
     home = tuple(joint_vector(kin, program.home_joints).tolist())
@@ -715,6 +814,12 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
     planner = _Planner(scene, program, max_joint_step_deg, transition_speed_deg_s, joint_limits,
                        cancel_check, progress_cb, use_rrt=use_rrt, rrt_seed=rrt_seed,
                        rrt_max_iters=rrt_max_iters, step_mm=step_mm)
+    planner.weave_strategy = weave_strategy
+    options = deepcopy(dict(selected_ids=selected_ids, max_joint_step_deg=max_joint_step_deg,
+                            transition_speed_deg_s=transition_speed_deg_s, positioner_joints=positioner_joints,
+                            joint_limits=joint_limits, mounts=scene.mounts, use_rrt=use_rrt, rrt_seed=rrt_seed,
+                            rrt_max_iters=rrt_max_iters, step_mm=step_mm, use_dls=use_dls,
+                            correction=correction, correction_weld_ids=correction_weld_ids))
     targets = positioner_joints or {}
     automatic = False
     if isinstance(targets, dict):
@@ -744,13 +849,27 @@ def plan_program(project, robot_model, kin, welds, *, approach_mm=30., weld_spee
                     raise WeldError("ERR_REFERENCE", f"{weld.name} 未装夹在指定变位机上")
                 validate_rotary_target(pos.kind, pos.carries_robot, list(map(vars, pos.axes)), q)
                 targets[i][key] = tuple(q)
+    if any(s.positioner_motion for s in segments):
+        if any(s.positioner_targets and s.positioner_motion for s in segments):
+            raise WeldError("ERR_PROGRAM", "positioner_targets 与 positioner_motion 互斥")
+        for segment in segments:
+            if segment.positioner_motion and (segment.phase != "weld" or not segment.weld_id):
+                raise WeldError("ERR_PROGRAM", "positioner_motion 必须绑定焊接段")
     planner.append(0, [_joint_station(scene, home, planner.axes)], [0.])
+    for i in range(1, offset):
+        q = tuple(joint_vector(kin, segments[i].joints))
+        pose = world_tcp(kin, q, scene.base_at(planner.axes), scene.flange_tcp)
+        planner.transition(i, pose, planner.axes, q)
     for i, (source, weld, pass_index, spec) in enumerate(runs):
         axes = {**planner.axes, **{key: tuple(v) for key, v in targets[source].items()}}
         scene.placement(axes)
         # Short programs keep the existing numerical path and byte-stable exports.
         fast = weld.length/planner.step_mm > 32 if use_dls is None else use_dls
         with dls_mode(fast):
-            planner.weld(1+4*i, weld, axes, pass_index, spec, automatic=automatic)
-    return replace(planner.finish(source_inputs), correction=correction,
-                   correction_weld_ids=correction_weld_ids)
+            planner.weld(offset+4*i, weld, axes, pass_index, spec, automatic=automatic)
+    solved = replace(planner.finish(source_inputs), correction=correction, weave_strategy=weave_strategy,
+                     planning_options=options, correction_weld_ids=correction_weld_ids)
+    if (weave_strategy == "sampled" or any(w.sensing for w in welds)
+            or any(s.positioner_motion for s in segments) or offset > 1):
+        solved = replace(solved, verified_motion=solved.motion_record())
+    return solved

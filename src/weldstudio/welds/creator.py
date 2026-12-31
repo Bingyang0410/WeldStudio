@@ -55,6 +55,9 @@ def transform_weld(weld, matrix):
         if p.approach_dir is not None:
             p.approach_dir = unit(m[:3, :3] @ p.approach_dir)
     weld.approach_dir = unit(m[:3, :3] @ weld.approach_dir)
+    for point in (weld.sensing or {}).get("points", ()):
+        point["xyz"] = tuple(map(float, m[:3, :3] @ point["xyz"]+m[:3, 3]))
+        point["normal"] = unit(m[:3, :3] @ point["normal"])
 
 
 def affected_welds(project, previous_matrices):

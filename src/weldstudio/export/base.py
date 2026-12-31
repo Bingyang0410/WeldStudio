@@ -83,7 +83,10 @@ def list_plugins():
 def export_program(plugin_id, project, solved, **options) -> ExportResult:
     plugin = get_plugin(plugin_id)
     ir_keys = ("program_name", "uframe_num", "utool_num", "allow_unsafe", "user_frame_matrix",
-               "joint_speed_pct")
+               "joint_speed_pct", "weave_strategy", "sense_instructions", "coordination")
+    strategy = options.get("weave_strategy") or getattr(solved, "weave_strategy", "native")
+    if strategy == "sampled" and not getattr(plugin, "supports_sampled_weave", False):
+        raise WeldError("ERR_EXPORT_OPTION", "此后处理器不支持软件摆焊")
     strict = not getattr(plugin, "supports_draft", True)
     if strict and options.get("allow_unsafe", False) is not False:
         raise WeldError("ERR_EXPORT_UNSAFE", "该后处理器不允许导出未验证的草稿")

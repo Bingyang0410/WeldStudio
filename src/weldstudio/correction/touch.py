@@ -107,8 +107,20 @@ def simulate_touch_probe(part, geometry, true_offset_matrix, probe_plan, *, nois
     return tuple(samples)
 
 
+def _planar_observability(points, normals):
+    xy = points[:, :2]
+    scale = max(1., float(np.linalg.norm(xy - xy.mean(axis=0), axis=1).max())) if len(xy) else 1.
+    yaw = (points[:, 0] * normals[:, 1] - points[:, 1] * normals[:, 0]) / scale
+    jac = np.column_stack((normals[:, 0], normals[:, 1], yaw))
+    values = np.linalg.svd(jac, compute_uv=False)
+    if not len(values) or values[0] <= 1e-12:
+        return 0, 0.
+    rank = int(np.sum(values > values[0] * 1e-3))
+    return rank, float(values[-1] / values[0])
+
+
 def solve_touch_correction(probe_plan, measurements, *, mode="auto") -> TouchCorrectionDetail:
-    if mode not in ("auto", "translation", "rigid"):
+    if mode not in ("auto", "translation", "rigid", "planar"):
         raise WeldError("ERR_TOUCH", "未知求解模式")
     hits, seen = [], set()
     for value in measurements:
@@ -130,34 +142,56 @@ def solve_touch_correction(probe_plan, measurements, *, mode="auto") -> TouchCor
     if mode == "auto":
         mode = "rigid" if probe_plan.rank == 6 else "translation"
     rigid_mode = mode == "rigid"
-    values = np.linalg.svd(normals, compute_uv=False)
-    if values[-1] < values[0]*1e-3 or (rigid_mode and (rank < 6 or condition < .001)):
-        raise WeldError("ERR_TOUCH_DEGENERATE", f"测点约束退化，秩 {rank}/6")
+    planar_mode = mode == "planar"
+    if planar_mode:
+        p_rank, p_cond = _planar_observability(observed, normals)
+        if p_rank < 3 or p_cond < .001:
+            raise WeldError("ERR_TOUCH_DEGENERATE", f"平面贴台约束退化，秩 {p_rank}/3")
+    else:
+        values = np.linalg.svd(normals, compute_uv=False)
+        if values[-1] < values[0]*1e-3 or (rigid_mode and (rank < 6 or condition < .001)):
+            raise WeldError("ERR_TOUCH_DEGENERATE", f"测点约束退化，秩 {rank}/6")
+
+    def _pose(params):
+        if planar_mode:
+            return Rotation.from_euler("z", params[2]).as_matrix(), np.array([params[0], params[1], 0.])
+        rotation = Rotation.from_rotvec(params[3:]).as_matrix() if rigid_mode else np.eye(3)
+        return rotation, params[:3]
 
     def residual(params):
-        rotation = Rotation.from_rotvec(params[3:]).as_matrix() if rigid_mode else np.eye(3)
-        return np.sum(((observed-params[:3]) @ rotation-points)*normals, axis=1)
+        rotation, shift = _pose(params)
+        return np.sum(((observed-shift) @ rotation-points)*normals, axis=1)
 
     # Front-most ray hits can be on a different face after motion. Keep them
     # in the residual report; robust fitting prevents them dominating the pose.
-    fit = least_squares(residual, np.zeros(6 if rigid_mode else 3), loss="soft_l1", f_scale=.05,
+    dof = 6 if rigid_mode else 3
+    fit = least_squares(residual, np.zeros(dof), loss="soft_l1", f_scale=.05,
                         xtol=1e-12, ftol=1e-12, gtol=1e-12)
     errors = residual(fit.x)
     retained = abs(errors) <= max(.15, 4*np.median(abs(errors)))
-    if retained.sum() < (6 if rigid_mode else 3) or retained.mean() < .7:
+    if retained.sum() < dof or retained.mean() < .7:
         raise WeldError("ERR_TOUCH_DEGENERATE", "一致触点不足")
     if not retained.all():
         fit = least_squares(lambda x: residual(x)[retained], fit.x)
     errors = residual(fit.x)
     rms = float(np.sqrt(np.mean(errors**2)))
     inlier_rms = float(np.sqrt(np.mean(errors[retained]**2)))
-    rotation = Rotation.from_rotvec(fit.x[3:]).as_matrix() if rigid_mode else np.eye(3)
-    rank, condition = observability(observed[retained], normals[retained] @ rotation.T)
-    good = rank == 6 and condition >= .001 if rigid_mode else np.linalg.matrix_rank(normals[retained]) == 3
+    rotation, shift = _pose(fit.x)
+    if planar_mode:
+        # Enforce exact zero Z/Rx/Ry so flush-mounted parts never sink into the bearing surface.
+        rotation = Rotation.from_euler("z", float(fit.x[2])).as_matrix()
+        rotation[2, :] = (0., 0., 1.)
+        rotation[:, 2] = (0., 0., 1.)
+        shift = np.array([float(fit.x[0]), float(fit.x[1]), 0.])
+        rank, condition = _planar_observability(observed[retained], normals[retained] @ rotation.T)
+        good = rank == 3 and condition >= .001
+    else:
+        rank, condition = observability(observed[retained], normals[retained] @ rotation.T)
+        good = rank == 6 and condition >= .001 if rigid_mode else np.linalg.matrix_rank(normals[retained]) == 3
     converged = bool(fit.success and good and inlier_rms <= .5)
     confidence = retained.sum()/len(probe_plan.points)/(1+inlier_rms)
-    if not rigid_mode and probe_plan.rank < 6:
+    if not rigid_mode and not planar_mode and probe_plan.rank < 6:
         confidence *= .5
-    corrected = result(rigid(rotation, fit.x[:3]), "touch", confidence if converged else 0.)
+    corrected = result(rigid(rotation, shift), "touch", confidence if converged else 0.)
     return TouchCorrectionDetail(corrected, rms, float(max(abs(errors))), tuple(map(float, errors)),
                                  count, converged, mode, rank)

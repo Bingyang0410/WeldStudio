@@ -4,7 +4,7 @@ from numbers import Real
 
 from weldstudio.core.models import WeldError
 from .common import (check_options, draft_lines, dual_header, setup_header, sync_at, external_values, controller_name, number,
-                     pass_label, process_numbers, result, schedule_label, timestamp_utc)
+                     pass_label, process_numbers, result, schedule_label, timestamp_utc, motion_notes, coordination_enabled)
 
 
 def _scales(value):
@@ -60,9 +60,13 @@ def _positive(v):
 
 def _instructions(ir, schedules):
     for pt in ir.points:
+        for row in motion_notes(ir, pt, "YASKAWA"):
+            yield "' "+row
         idx = f"{pt.index-1:05d}"
         station = f" +MOVJ EC{idx} VJ={pt.speed_pct:.2f}" if ir.external_units else ""
-        if pt.motion_type == "joint":
+        if pt.dwell_s:
+            yield f"TIMER T={_positive(pt.dwell_s)}"
+        elif pt.motion_type == "joint":
             yield f"MOVJ C{idx} VJ={pt.speed_pct:.2f}{station}"
         else:
             yield f"MOVL C{idx} V={_positive(pt.speed_mm_s)}{station}"
@@ -84,6 +88,7 @@ def _instructions(ir, schedules):
                 yield "' "+pass_label(pt)
             yield "' "+schedule_label(k, proc)
             if proc.weave:
+                yield f"' WEAVE {k}: shape {proc.weave_pattern} width {number(proc.weave_width_mm)} mm freq {number(proc.weave_frequency_hz)} Hz dwell {number(proc.weave_dwell_s)} s"
                 yield f"' Weave width {number(proc.weave_width_mm)} mm"
             yield f"ARCON ASF#({k})"
             if proc.arc_start_s:
@@ -99,6 +104,7 @@ def _instructions(ir, schedules):
 
 
 class YaskawaInform:
+    supports_sampled_weave = True
     plugin_id = "yaskawa_inform"
     display_name = "Yaskawa INFORM (.jbi)"
     file_extension = ".jbi"
@@ -114,14 +120,20 @@ class YaskawaInform:
             raise WeldError("ERR_EXPORT_OPTION", "INFORM 点位索引超过 5 位，请拆分程序")
         schedules = process_numbers(ir)
         group = "RB1,ST1" if ir.external_units else "RB1"
+        if ir.weave_strategy == "sampled":
+            extra_header = ["' SOFTWARE WEAVE - CONTROLLER MOTION, VERIFY FEED"]
+        else:
+            extra_header = []
         lines = ["/JOB", f"//NAME {name}", *("' "+s for s in (*dual_header(ir), *setup_header(ir))), "//POS",
                  f"///NPOS {count},0,{count if ir.external_units else 0},0,0,0",
                  f"///TOOL {ir.frame_ref.utool_num}", *_positions(ir, pulse, scales),
                  "//INST", f"///DATE {timestamp_utc(timestamp):%Y/%m/%d %H:%M}",
                  "///ATTR SC,RW", f"///GROUP1 {group}", "NOP",
-                 "' WeldStudio sampled simulation", "' NOT VERIFIED ON CONTROLLER",
+                 *extra_header, "' WeldStudio sampled simulation", "' NOT VERIFIED ON CONTROLLER",
                  "' DO NOT RUN ON REAL EQUIPMENT", *("' "+s for s in draft_lines(ir)),
                  "' Verify TOOL, ASF, AEF and WEV files"]
+        if coordination_enabled(ir):
+            lines.append("' SOFTWARE COORDINATION - VERIFY ON CONTROLLER")
         warnings = ["仅供离线审查，未经实体控制器验证，严禁直接上机。",
                     "请核对工具与 ASF、AEF、WEV 工艺文件。"]
         if pulse:

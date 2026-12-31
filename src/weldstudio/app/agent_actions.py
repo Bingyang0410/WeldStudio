@@ -234,14 +234,14 @@ class CommandSession(QObject):
 
     def stamp(self):
         ui = self.ui
-        return (self._inline_context(), ui.progress.value(), self.win.path, self.win.dirty, id(self.win.station.timeline.solved),
+        return (self.win.teach_pendant.revision, self._inline_context(), ui.progress.value(), self.win.path, self.win.dirty, id(self.win.station.timeline.solved),
                 deepcopy(ui._source()))
 
     def _check(self, plan):
         w, ui = self.win, self.ui
         if ui.history:
             raise ValueError("历史归档只读，请返回当前工程")
-        if w.station.busy or w.station.timer.isActive() or w.correction is not None:
+        if w.station.busy or w.station.timer.isActive() or w.correction is not None or w.teach_pendant.busy:
             raise ValueError("请先结束规划或清除临时传感纠偏")
         if not plan.actions or plan.blocked_reasons:
             raise ValueError("拒绝空计划或被拦截的操作")
@@ -258,11 +258,35 @@ class CommandSession(QObject):
                 raise ValueError("请等待对应人工关卡或工单结束")
             if not ui.review.welding and not ui.review.confirm.isEnabled():
                 raise ValueError("请先修正工艺表中无效的数值")
+        if tool in ("sense", "coord", "weave") and ui.worker:
+            raise ValueError("请先结束当前工单")
+        if tool in ("jog", "record"):
+            st = w.station
+            params = plan.actions[0].params
+            if (len(plan.actions) != 1 or ui.worker or st.is_dual or not st.kin or w.teach_pendant.busy
+                    or params.get("robot", "robot") not in ("robot", st.kin.model.id, st.kin.model.name)):
+                raise ValueError("需要指定空闲的当前单臂机器人")
+            if tool == "jog" and params["frame"] == "joint" and int(params["axis"][1:]) > st.kin.dof:
+                raise ValueError("机器人轴号超出范围")
         if tool == "optimize_weld_angles" and (not w.station.kin or w.station.is_dual):
             raise ValueError("F9 仅支持单臂工作站")
         run_control = tool in ("create_and_start_run", "step_next", "switch_to_continuous", "cancel_run")
         rows = [] if run_control else ui.review.rows if gate else project_rows(w.project, w.geometry)
         preview, result = resolve(plan, rows, gate)
+        if tool in ("weave", "coord", "sense") and not gate:
+            from weldstudio.core.project_io import validate_project
+            validate_project(edited_project(w.project, rows, result))
+            if tool == "sense" and plan.actions[0].params["action"] == "import":
+                file = Path(plan.actions[0].params["path"])
+                if not file.is_file() or file.resolve() != file.absolute() or file.stat().st_size > 100_000_000:
+                    raise ValueError("请指定可读取的本机测量文件，禁止重定向或超大文件")
+            if tool == "sense" and plan.actions[0].params["action"] == "apply":
+                dialog = getattr(self, "measurement_dialog", None)
+                if (not dialog or not dialog.isVisible() or not dialog.sense_result
+                        or dialog.seam.currentText() != plan.actions[0].params["names"][0]
+                        or dialog.sense_source != w.project):
+                    raise ValueError("请先对当前焊缝导入测量并核对结果")
+                preview = replace(preview, preview_lines=preview.preview_lines+[dialog.sense_info.text()])
         if tool == "create_and_start_run":
             params = plan.actions[0].params
             preset = params.get("workstation", "current")
@@ -290,6 +314,9 @@ class CommandSession(QObject):
                      {"auto": "全自动", "step": "单步确认", "gates": "识缝后确认"}[mode],
                      "工艺推荐后也暂停" if params.get("review_process") else "仅全检 CLEAR 可生成程序"]
             preview = replace(preview, preview_lines=lines)
+        elif tool in ("jog", "record"):
+            preview = replace(preview, preview_lines=[plan.actions[0].summary, str(params),
+                              "沿途逐点检查，失败保留原位姿。TCP 沿所选坐标系 Z 轴移动。"])
         elif not gate and not run_control and tool != "optimize_weld_angles":
             preview = replace(preview, preview_lines=preview.preview_lines+["原求解将失效，须重新规划与全检。"])
         return preview, rows, result
@@ -357,6 +384,34 @@ class CommandSession(QObject):
             elif action.tool in ("step_next", "switch_to_continuous"):
                 ui.advance(action.tool == "switch_to_continuous")
                 receipt.append("已请求"+action.summary)
+            elif action.tool in ("jog", "record"):
+                pendant, p = w.teach_pendant, action.params
+                if action.tool == "jog":
+                    started = (pendant.jog_joint(int(p["axis"][1:])-1, p["delta"]) if p["frame"] == "joint"
+                               else pendant.jog_cartesian(2, p["delta"], p["frame"]))
+                else:
+                    started = pendant.record_home() if p["kind"] == "home" else pendant.record_point(p["name"])
+                if not started:
+                    raise ValueError("点动或示教记录被拒绝")
+                receipt.append("已提交虚拟示教检查，结果请查看诊断栏。")
+            elif action.tool == "sense" and action.params["action"] in ("import", "apply"):
+                from .correction_dialog import CorrectionDialog
+                name = action.params["names"][0]
+                if action.params["action"] == "import":
+                    dialog = CorrectionDialog(w)
+                    dialog.tabs.setCurrentIndex(1)
+                    dialog.seam.setCurrentIndex(dialog.seam.findText(name))
+                    dialog.plan_sensing()
+                    dialog.solve_sensing(action.params["path"])
+                    self.measurement_dialog = dialog
+                    dialog.show()
+                    receipt.append("正在拟合测量数据，请核对命中率与残差。")
+                else:
+                    dialog = getattr(self, "measurement_dialog", None)
+                    if not dialog or dialog.seam.currentText() != name or not dialog.isVisible():
+                        raise ValueError("请先为当前焊缝导入测量并保持复核页面打开")
+                    dialog.apply_sensing()
+                    receipt.append("已应用偏移并启动 F8，须等待整机复验。")
             elif ui.review.gate:
                 panel = ui.review
                 if rows != result:
@@ -390,6 +445,8 @@ class CommandSession(QObject):
                         raise
                     token = self.save_undo("project", old)
                     receipt.append("已更新工程与 3D，旧求解已清除。")
+                    if action.tool in ("weave", "sense", "coord"):
+                        w.diagnostic_bar.message("待复验", action.summary, "请执行 F8 全程扫描后再导出。")
             if not receipt:
                 receipt.append("当前状态已符合要求，无需更改。")
             w.log("智能体 · "+"  ".join(receipt))
@@ -416,7 +473,7 @@ class CommandSession(QObject):
             self.optimization_finished.emit(token, receipt)
 
     def undo(self, token):
-        if self.win.station.busy or self.win.station.timer.isActive():
+        if self.win.station.busy or self.win.station.timer.isActive() or self.win.teach_pendant.busy:
             return ActionResult(False, error="请先结束扫描或回放")
         if not self.rollback or self.rollback[:2] != (token, self.stamp()):
             return ActionResult(False, error="没有可撤销的对应版本，未覆盖当前状态")

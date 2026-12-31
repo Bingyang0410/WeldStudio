@@ -97,6 +97,7 @@ class WeldSeam:
     needs_recompute: bool = False
     enabled: bool = True
     robot_id: str | None = None  # Only explicit user choices persist. None follows the active strategy.
+    sensing: dict | None = None
 
     def __post_init__(self):
         if not self.part_ids and self.part_id is not None:
@@ -126,6 +127,10 @@ class PassSpec:
     current_a: float | None = None
     weave: bool | None = None
     weave_width_mm: float = 0.
+    weave_pattern: str = "zigzag"
+    weave_frequency_hz: float = 1.5
+    weave_dwell_s: float = 0.2
+    weave_shape_mm: float = 0.
 
 
 @dataclass
@@ -216,6 +221,7 @@ class ProgramSegment:
     id: str = field(default_factory=uid)
     pass_index: int | None = None  # zero-based within the bound process
     positioner_targets: dict[str, tuple[float, ...]] = field(default_factory=dict)  # weld dwell, deg
+    positioner_motion: dict | None = None
 
 
 @dataclass
@@ -276,6 +282,22 @@ class Project:
     assets: dict[str, bytes] = field(default_factory=dict)
     setups: list[WeldSetup] = field(default_factory=list)
     active_setup_id: str | None = None
+    project_id: str | None = None
+    daq_runs: list[dict[str, str]] = field(default_factory=list)
+
+    def ensure_project_id(self):
+        if self.project_id is None:
+            self.project_id = uid()
+        return self.project_id
+
+    def attach_daq_run(self, seal):
+        """Explicit attachment replaces the same reference in place, preserving order."""
+        manifest = seal.manifest
+        if self.project_id is None or manifest.primary_key["project_id"] != self.project_id:
+            raise WeldError("ERR_REFERENCE", "采集记录不属于当前工程")
+        links = {r["run_ref"]: r for r in self.daq_runs}
+        links[manifest.run_id] = dict(run_ref=manifest.run_id, manifest_sha256=seal.manifest_sha256)
+        self.daq_runs = list(links.values())
 
     @property
     def asset_records(self) -> list[AssetRecord]:

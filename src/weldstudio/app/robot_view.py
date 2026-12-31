@@ -90,7 +90,10 @@ class RobotView:
         v = self.v
         for _, actor in self.welds:
             v.remove_actor(actor, reset_camera=False, render=False)
+        for _, actor in v.weave_actors:
+            v.overlay.RemoveActor(actor)
         self.welds.clear()
+        v.weave_actors.clear()
         v.weld_actors.clear()
         v.weld_pick_points.clear()
         self.project = project
@@ -100,12 +103,16 @@ class RobotView:
         radius = 2.4 if not self.dual else max(3., min(12., .004*max(k.reach_mm for k in self.kins)))
         for w in project.welds:
             coords = np.asarray([p.xyz for p in w.points], float)
-            path = line(coords).tube(radius=radius if w.enabled else 1.5)
+            from weldstudio.trajectory.program import process_for
+            weaving = any(spec.weave_width_mm and spec.weave is not False
+                          for spec in process_for(project, w).passes)
+            path = line(coords).tube(radius=(.28 if weaving else radius) if w.enabled else 1.5)
             actor = v.add_mesh(path, color="#027ee5" if w.enabled else DISABLED,
                                opacity=1. if w.enabled else .78, lighting=False, render=False, pickable=False)
             v.weld_actors[w.id] = actor
             v.weld_pick_points[w.id] = coords
             self.welds.append((w, actor))
+            v.draw_weave(project, w, robot=True)
 
     def _add_arm(self, slot, kin):
         v, project = self.v, self.project
@@ -206,6 +213,8 @@ class RobotView:
                 groups[b.segment_index, hit].extend((start, end))
         for (idx, hit), pts in groups.items():
             radius = max(3., solved.kin.reach_mm*.003) if rid else 2.
+            if solved.weave_strategy == "sampled" and solved.program.segments[idx].phase == "weld":
+                radius = .24
             mesh = pv.line_segments_from_points(np.array(pts)).tube(radius=radius*(1.5 if hit else 1), n_sides=10)
             color = RED if hit else tint or COLORS[solved.program.segments[idx].phase]
             self.paths.append(((rid, idx) if rid else idx, self.v._annotation(mesh, color), color))
@@ -311,6 +320,9 @@ class RobotView:
             tool["marker"].GetProperty().SetColor(*pv.Color(RED if collision else GOLD).float_rgb)
         self._last_tcp = self.tcps.get(self.kin.model.id)
         self.update_tcp_frame()
+        for weld, actor in v.weave_actors:
+            actor.user_matrix = deltas.get(self.mounts.get(weld.part_id), np.eye(4))
+            actor.visibility = v.show_paths
         for weld, actor in self.welds:
             table = self.mounts.get(weld.part_id)
             actor.user_matrix = deltas.get(table, np.eye(4))

@@ -320,3 +320,37 @@ def simulate_thermal_penetration(process, thickness_mm, position, *, process_typ
                 melt_fraction=fraction, position_factor=factor, status=status, risks=alerts,
                 heat_input_kj_mm=peak["heat_input_kj_mm"], penetration_mm=peak["penetration_mm"],
                 penetration_ratio=peak["penetration_ratio"])
+
+
+def simulate_touch_probe(part, geometry, weld, offset, *, plan=None, noise_mm=0., seed=20261223):
+    """Fit only. The read-only tool never applies a correction or starts a job."""
+    from weldstudio.correction.touch import simulate_touch_probe as measure, solve_touch_correction
+    from weldstudio.sensing import plan_weld_probe
+    if plan is None:
+        plan = plan_weld_probe(weld, part=part, geometry=geometry, count=32)
+    if plan.weld_id != weld.id or weld.part_id != part.id:
+        raise ValueError("测量计划与焊缝或工件不匹配")
+    targets = plan.as_touch_plan(part.id, part.matrix)
+    points = measure(part, geometry, offset, targets, noise_mm=noise_mm, seed=seed)
+    detail = solve_touch_correction(targets, points, mode="auto")
+    return dict(rms_mm=detail.rms_mm, hit_count=detail.hit_count, converged=detail.converged,
+                confidence=detail.result.confidence)
+
+
+def pendant_state(snapshot):
+    return {k: snapshot[k] for k in ("joints", "pose", "status", "checked")}
+
+
+def coord_preview(solved):
+    from weldstudio.robot.jog import limit_margin
+    from weldstudio.trajectory.diagnostics import fully_clear
+    frames = [f for f in solved.frames if solved.program.segments[f.segment_index].positioner_motion]
+    custom = solved.planning_options.get("joint_limits") or {}
+    limits = [custom.get(j.name, (j.lower, j.upper)) for j in solved.kin.active]
+    margins = [min(limit_margin(f.joints_deg, limits)) for f in frames if f.joints_deg]
+    return dict(samples=len(frames), min_margin=min(margins, default=None),
+                clear=bool(frames) and fully_clear(solved) and solved.verified_motion == solved.motion_record())
+
+
+READ_ONLY_TOOLS = {"pendant_state": pendant_state, "coord_preview": coord_preview,
+                   "simulate_touch_probe": simulate_touch_probe}

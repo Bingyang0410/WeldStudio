@@ -364,6 +364,10 @@ def plan_dual_program(project, kins, *, strategy="spatial_split", welds=None, ge
                       min_saddle_gap_mm=None, positioner_joints=None, joint_limits=None,
                       approach_mm=30., step_mm=10., weld_speed_mm_s=None) -> DualSolvedTrajectory:
     """Plan the selected scope. A partial allocation can never authorize CLEAR."""
+    if any(s.positioner_motion for p in project.programs for s in p.segments):
+        raise WeldError("ERR_SYNC", "联合规划不允许混用单臂连续变位联动")
+    if any(w.enabled and w.sensing and w.sensing.get("enabled", True) for w in project.welds):
+        raise WeldError("ERR_SENSE", "含寻位运动时请使用单臂工作站逐点复验")
     chains = _chains(project, kins)
     source = deepcopy(project)
     if not isfinite(dt_s) or dt_s <= 0:

@@ -47,9 +47,10 @@ class ScanWorker(QObject):
     finished = Signal(int, object)
 
     def __init__(self, version, project, program, axes, limits, correction=None, targets=None, optimize_id=None,
-                 heal=False, dual_strategy=None, resolve_conflicts=True, boat=False):
+                 heal=False, dual_strategy=None, resolve_conflicts=True, boat=False, weave_strategy="native"):
         super().__init__()
         self.task_version = version
+        self.weave_strategy = weave_strategy
         self.heal = heal
         self.boat = boat
         self.dual_strategy = dual_strategy
@@ -123,6 +124,7 @@ class ScanWorker(QObject):
                 welds[optimize_id].work_angle_deg = angles.work_angle_deg
                 welds[optimize_id].travel_angle_deg = angles.travel_angle_deg
             result = plan_program(project, model, kin, ordered, program=program, use_rrt=True,
+                                  weave_strategy=self.weave_strategy,
                                   correction=correction, correction_weld_ids=targets,
                                   positioner_joints=planning_axes, joint_limits=limits,
                                   cancel_check=self.stop.is_set,
